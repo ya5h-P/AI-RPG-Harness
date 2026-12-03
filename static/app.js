@@ -1,20 +1,4 @@
 (() => {
-  // Prevent iOS Safari / WKWebView pinch-to-zoom and multi-touch gestures (capture phase)
-  ["gesturestart", "gesturechange", "gestureend"].forEach((evt) => {
-    window.addEventListener(evt, (e) => e.preventDefault(), { passive: false, capture: true });
-  });
-  ["touchstart", "touchmove"].forEach((evt) => {
-    document.addEventListener(
-      evt,
-      (e) => {
-        if (e.touches && e.touches.length > 1) {
-          e.preventDefault();
-        }
-      },
-      { passive: false, capture: true }
-    );
-  });
-
   const state = {
     stories: [],
     scenarios: [],
@@ -27,6 +11,7 @@
     currentStory: null,
     mode: "do",
     isGenerating: false,
+    isMutating: false,
     abortController: null,
     editingSegmentId: null,
     activeToolbarSegmentId: null,
@@ -280,6 +265,7 @@
       btn.classList.toggle("active", btn.dataset.mode === state.mode);
     });
     els.playerInput.placeholder = MODE_META[state.mode].placeholder;
+    updateControlsState();
   }
 
   function setModeExpanded(expanded) {
@@ -299,7 +285,8 @@
   }
 
   function updateControlsState() {
-    const busy = state.isGenerating;
+    const genBusy = state.isGenerating;
+    const busy = state.isGenerating || state.isMutating;
     const segs = state.currentStory?.segments || [];
     const hasStory = Boolean(state.currentStory);
     const lastIsAi = segs.length > 0 && segs[segs.length - 1].kind === "ai";
@@ -308,9 +295,9 @@
     const hasUndoStack = (state.currentStory?.undo_stack || []).length > 0;
     const hasRedoStack = (state.currentStory?.redo_stack || []).length > 0;
 
-    els.btnSend.textContent = busy ? "Stop" : "Send";
-    els.btnSend.classList.toggle("danger", busy);
-    els.btnSend.disabled = !hasStory && !busy;
+    els.btnSend.textContent = genBusy ? "Stop" : "Send";
+    els.btnSend.classList.toggle("danger", genBusy);
+    els.btnSend.disabled = state.isMutating || (!hasStory && !genBusy);
     els.btnAddOnly.disabled = busy || !hasStory || state.mode === "guide";
     els.btnUndo.disabled = busy || !hasStory || (!hasUndoStack && (segs.length === 0 || onlyFixedOpening));
     els.btnRedo.disabled = busy || !hasStory || !hasRedoStack;
@@ -318,6 +305,21 @@
     els.btnRetryChanges.disabled = busy || !hasStory || !lastIsAi;
     els.btnContinue.disabled = busy || !hasStory;
     els.btnErase.disabled = busy || !hasStory || segs.length === 0 || onlyFixedOpening;
+  }
+
+  async function runStoryMutation(fn) {
+    if (!state.currentStory || state.isGenerating || state.isMutating) return;
+    const targetId = state.currentStory.id;
+    state.isMutating = true;
+    updateControlsState();
+    try {
+      await fn(targetId);
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      state.isMutating = false;
+      updateControlsState();
+    }
   }
 
   function scrollFeedToBottom(force = false) {
@@ -884,17 +886,19 @@
   }
 
   async function cycleRetryVariant(dir, variantIdx = null) {
-    if (!state.currentStory || state.isGenerating) return;
-    const payload = variantIdx !== null ? { variant_idx: variantIdx } : { direction: dir };
-    const res = await api(
-      `/api/stories/${encodeURIComponent(state.currentStory.id)}/retry-cycle`,
-      { method: "POST", body: JSON.stringify(payload) }
-    );
-    state.currentStory = res.story;
-    if (variantIdx === null) {
-      renderStoryFeed();
-    }
-    refreshStoriesList();
+    await runStoryMutation(async (targetId) => {
+      const payload = variantIdx !== null ? { variant_idx: variantIdx } : { direction: dir };
+      const res = await api(
+        `/api/stories/${encodeURIComponent(targetId)}/retry-cycle`,
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+      if (state.currentStory?.id !== targetId) return;
+      state.currentStory = res.story;
+      if (variantIdx === null) {
+        renderStoryFeed();
+      }
+      refreshStoriesList();
+    });
   }
 
   function renderSegmentActionBar() {
@@ -930,6 +934,7 @@
       delBtn.className = "seg-action-btn del";
       delBtn.textContent = "Delete";
       delBtn.onclick = async () => {
+        if (state.isGenerating || state.isMutating) return;
         state.activeToolbarSegmentId = null;
         await deleteSegment(seg.id);
       };
@@ -940,14 +945,18 @@
       eraseBtn.title = "Erase this and all following segments (/eth)";
       eraseBtn.textContent = "Erase to Here";
       eraseBtn.onclick = async () => {
+        if (state.isGenerating || state.isMutating) return;
         state.activeToolbarSegmentId = null;
-        const res = await api(
-          `/api/stories/${encodeURIComponent(state.currentStory.id)}/erase-to-here`,
-          { method: "POST", body: JSON.stringify({ seg_id: seg.id }) }
-        );
-        state.currentStory = res.story;
-        renderStoryFeed();
-        refreshStoriesList();
+        await runStoryMutation(async (targetId) => {
+          const res = await api(
+            `/api/stories/${encodeURIComponent(targetId)}/erase-to-here`,
+            { method: "POST", body: JSON.stringify({ seg_id: seg.id }) }
+          );
+          if (state.currentStory?.id !== targetId) return;
+          state.currentStory = res.story;
+          renderStoryFeed();
+          refreshStoriesList();
+        });
       };
 
       bar.append(editBtn, delBtn, eraseBtn);
@@ -1006,16 +1015,19 @@
             state.currentStory?.character_name || ""
           );
           if (next === null) return;
-          const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({
-              character_name: next.trim(),
-              third_person: Boolean(next.trim()) || Boolean(state.currentStory?.third_person),
-            }),
+          await runStoryMutation(async (targetId) => {
+            const data = await api(`/api/stories/${encodeURIComponent(targetId)}`, {
+              method: "PATCH",
+              body: JSON.stringify({
+                character_name: next.trim(),
+                third_person: Boolean(next.trim()) || Boolean(state.currentStory?.third_person),
+              }),
+            });
+            if (state.currentStory?.id !== targetId) return;
+            state.currentStory = data.story;
+            populateSettingsPanel();
+            updateModeUI();
           });
-          state.currentStory = data.story;
-          populateSettingsPanel();
-          updateModeUI();
         };
         bar.appendChild(nameBtn);
       }
@@ -1619,11 +1631,18 @@
     delBtn.textContent = "Delete";
     delBtn.onclick = async (e) => {
       e.stopPropagation();
-      await api(`/api/scenarios/${encodeURIComponent(sc.id)}`, { method: "DELETE" });
-      if (state.editingScenarioId === sc.id) {
-        resetScenarioForm();
+      if (!window.confirm(`Delete scenario "${sc.name || "Untitled Scenario"}"? This cannot be undone.`)) {
+        return;
       }
-      await refreshScenariosList();
+      try {
+        await api(`/api/scenarios/${encodeURIComponent(sc.id)}`, { method: "DELETE" });
+        if (state.editingScenarioId === sc.id) {
+          resetScenarioForm();
+        }
+        await refreshScenariosList();
+      } catch (err) {
+        showError(err.message);
+      }
     };
 
     rightBtns.append(editBtn, delBtn);
@@ -2456,62 +2475,87 @@
   }
 
   async function deleteStoryById(id) {
+    const title =
+      state.stories.find((s) => s.id === id)?.title ||
+      (state.currentStory?.id === id ? state.currentStory.title : "") ||
+      "this adventure";
+    if (!window.confirm(`Delete adventure "${title}"? This cannot be undone.`)) {
+      return;
+    }
     if (state.currentStory?.id === id) {
       abortActiveStream();
       cancelPendingAdventureSave();
     }
-    await api(`/api/stories/${encodeURIComponent(id)}`, { method: "DELETE" });
-    await refreshStoriesList();
-    if (state.currentStory?.id === id) {
-      state.currentStory = null;
-      els.storyTitle.value = "Select a Scenario";
-      setActiveView("home");
-      setHomeTab(state.stories.length > 0 ? "adventures" : "scenarios");
+    try {
+      await api(`/api/stories/${encodeURIComponent(id)}`, { method: "DELETE" });
+      await refreshStoriesList();
+      if (state.currentStory?.id === id) {
+        state.currentStory = null;
+        els.storyTitle.value = "Select a Scenario";
+        setActiveView("home");
+        setHomeTab(state.stories.length > 0 ? "adventures" : "scenarios");
+      }
+    } catch (err) {
+      showError(err.message);
     }
+  }
+
+  async function _performDeleteSegment(targetId, segId) {
+    const data = await api(
+      `/api/stories/${encodeURIComponent(targetId)}/segments/${encodeURIComponent(segId)}`,
+      { method: "DELETE" }
+    );
+    if (state.currentStory?.id !== targetId) return;
+    state.currentStory = data.story;
+    state.editingSegmentId = null;
+    renderStoryFeed();
+    refreshStoriesList();
   }
 
   async function saveEditedSegment(segId, newText) {
-    const trimmed = newText.trim();
-    if (!trimmed) {
-      await deleteSegment(segId);
-      return;
-    }
-    const data = await api(
-      `/api/stories/${encodeURIComponent(state.currentStory.id)}/segments/${encodeURIComponent(segId)}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ text: trimmed }),
+    await runStoryMutation(async (targetId) => {
+      const trimmed = newText.trim();
+      if (!trimmed) {
+        await _performDeleteSegment(targetId, segId);
+        return;
       }
-    );
-    state.currentStory = data.story;
-    state.editingSegmentId = null;
-    renderStoryFeed();
-    refreshStoriesList();
+      const data = await api(
+        `/api/stories/${encodeURIComponent(targetId)}/segments/${encodeURIComponent(segId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ text: trimmed }),
+        }
+      );
+      if (state.currentStory?.id !== targetId) return;
+      state.currentStory = data.story;
+      state.editingSegmentId = null;
+      renderStoryFeed();
+      refreshStoriesList();
+    });
   }
 
   async function deleteSegment(segId) {
-    const data = await api(
-      `/api/stories/${encodeURIComponent(state.currentStory.id)}/segments/${encodeURIComponent(segId)}`,
-      { method: "DELETE" }
-    );
-    state.currentStory = data.story;
-    state.editingSegmentId = null;
-    renderStoryFeed();
-    refreshStoriesList();
+    await runStoryMutation(async (targetId) => {
+      await _performDeleteSegment(targetId, segId);
+    });
   }
 
   async function appendOnly() {
     const text = els.playerInput.value.trim();
-    if (!text || !state.currentStory || state.isGenerating) return;
+    if (!text || !state.currentStory || state.isGenerating || state.isMutating) return;
+    const targetId = state.currentStory.id;
     showError("");
+    state.isMutating = true;
+    updateControlsState();
     try {
       const data = await api(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}/append`,
+        `/api/stories/${encodeURIComponent(targetId)}/append`,
         {
           method: "POST",
           body: JSON.stringify({ mode: state.mode, text }),
         }
       );
+      if (state.currentStory?.id !== targetId) return;
       state.currentStory = data.story;
       els.playerInput.value = "";
       updateModeUI();
@@ -2521,11 +2565,14 @@
       refreshStoriesList();
     } catch (err) {
       showError(err.message);
+    } finally {
+      state.isMutating = false;
+      updateControlsState();
     }
   }
 
   async function streamGenerate({ mode = null, text = "", retry = false, retryInstructions = "" } = {}) {
-    if (!state.currentStory || state.isGenerating) return;
+    if (!state.currentStory || state.isGenerating || state.isMutating) return;
     const streamStoryId = state.currentStory.id;
     showError("");
     if (state.currentStory.script_state?.message) {
@@ -2624,6 +2671,8 @@
       const decoder = new TextDecoder();
       let buffer = "";
       let currentEvent = "message";
+      let sseHadError = false;
+      let receivedTokens = false;
 
       const handleEvent = (eventName, payloadStr) => {
         if (state.currentStory?.id !== streamStoryId) return;
@@ -2665,6 +2714,7 @@
           reasoningPre.textContent += data.token;
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "token" && data.token) {
+          receivedTokens = true;
           ensureStreamAttached();
           if (isContinuingInline && !sepApplied && data.token.trim()) {
             sepNode.textContent = segmentJoinSeparator(streamPrevSeg, {
@@ -2680,10 +2730,35 @@
           }
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "error") {
+          sseHadError = true;
           showError(data.message || "LLM generation error");
         } else if (eventName === "done" && data.story) {
           state.currentStory = data.story;
           populateSettingsPanel();
+        }
+      };
+
+      const processLine = (rawLine) => {
+        const line = rawLine.replace(/\r$/, "");
+        if (line === "") {
+          currentEvent = "message";
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          handleEvent(currentEvent, line.slice(5).trim());
+        }
+      };
+
+      const drainBuffer = (flush = false) => {
+        let newlineIdx;
+        while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          processLine(line);
+        }
+        if (flush && buffer.trim()) {
+          processLine(buffer);
+          buffer = "";
         }
       };
 
@@ -2693,25 +2768,28 @@
           break;
         }
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          drainBuffer(true);
+          break;
+        }
         if (state.currentStory?.id !== streamStoryId) {
           reader.cancel().catch(() => {});
           break;
         }
         buffer += decoder.decode(value, { stream: true });
+        drainBuffer(false);
+      }
 
-        let newlineIdx;
-        while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, newlineIdx).replace(/\r$/, "");
-          buffer = buffer.slice(newlineIdx + 1);
-
-          if (line === "") {
-            currentEvent = "message";
-          } else if (line.startsWith("event:")) {
-            currentEvent = line.slice(6).trim();
-          } else if (line.startsWith("data:")) {
-            handleEvent(currentEvent, line.slice(5).trim());
+      if (sseHadError && state.currentStory?.id === streamStoryId) {
+        try {
+          const fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+          if (state.currentStory?.id === streamStoryId) {
+            state.currentStory = fresh.story;
+            populateSettingsPanel();
           }
+        } catch {
+          // ignore
         }
       }
     } catch (err) {
@@ -2720,8 +2798,19 @@
       }
       // Reload latest persisted state (includes partial tokens if aborted mid-stream)
       if (state.currentStory?.id === streamStoryId) {
+        if (err.name === "AbortError") {
+          await new Promise((r) => setTimeout(r, 250));
+        }
         try {
-          const fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+          let fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+          const partialText = contentSpan.textContent.trim();
+          if (err.name === "AbortError" && receivedTokens && partialText) {
+            const lastText = fresh.story?.segments?.slice(-1)[0]?.text || "";
+            if (!lastText.includes(partialText)) {
+              await new Promise((r) => setTimeout(r, 350));
+              fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+            }
+          }
           if (state.currentStory?.id === streamStoryId) {
             state.currentStory = fresh.story;
           }
@@ -3363,7 +3452,65 @@
       }
     });
 
+    els.errorBanner?.addEventListener("click", () => showError(""));
+
+    const handleEscapeKey = () => {
+      if (!els.scriptEditorModal.classList.contains("hidden")) {
+        els.scriptEditorModal.classList.add("hidden");
+        return true;
+      }
+      if (!els.endpointModal.classList.contains("hidden")) {
+        els.endpointModal.classList.add("hidden");
+        return true;
+      }
+      if (!els.importModal.classList.contains("hidden")) {
+        els.importModal.classList.add("hidden");
+        return true;
+      }
+      if (!els.playSetupModal.classList.contains("hidden")) {
+        els.playSetupModal.classList.add("hidden");
+        state.playSetup = null;
+        return true;
+      }
+      if (!els.contextModal.classList.contains("hidden")) {
+        els.contextModal.classList.add("hidden");
+        return true;
+      }
+      if (!els.scenarioModal.classList.contains("hidden")) {
+        closeScenarioModal();
+        return true;
+      }
+      if (!els.drawerSettings.classList.contains("hidden")) {
+        els.drawerSettings.classList.add("hidden");
+        return true;
+      }
+      if (!els.retryChangesBar.classList.contains("hidden")) {
+        els.retryChangesBar.classList.add("hidden");
+        return true;
+      }
+      if (state.editingSegmentId) {
+        state.editingSegmentId = null;
+        renderStoryFeed();
+        return true;
+      }
+      if (state.activeToolbarSegmentId) {
+        state.activeToolbarSegmentId = null;
+        els.storyFeed.querySelectorAll(".segment.toolbar-open").forEach((node) => {
+          node.classList.remove("toolbar-open");
+        });
+        renderSegmentActionBar();
+        return true;
+      }
+      return false;
+    };
+
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (handleEscapeKey()) {
+          e.preventDefault();
+        }
+        return;
+      }
       if (e.altKey && e.key === "1") {
         e.preventDefault();
         setMode("do");
@@ -3382,16 +3529,18 @@
     els.btnSend.addEventListener("click", handleSend);
     els.btnAddOnly.addEventListener("click", appendOnly);
     els.btnContinue.addEventListener("click", () => streamGenerate({}));
-    els.btnErase.addEventListener("click", async () => {
-      if (!state.currentStory || state.isGenerating) return;
-      const data = await api(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}/erase`,
-        { method: "POST", body: "{}" }
-      );
-      state.currentStory = data.story;
-      renderStoryFeed();
-      refreshStoriesList();
-    });
+    els.btnErase.addEventListener("click", () =>
+      runStoryMutation(async (targetId) => {
+        const data = await api(
+          `/api/stories/${encodeURIComponent(targetId)}/erase`,
+          { method: "POST", body: "{}" }
+        );
+        if (state.currentStory?.id !== targetId) return;
+        state.currentStory = data.story;
+        renderStoryFeed();
+        refreshStoriesList();
+      })
+    );
     els.btnRetry.addEventListener("click", () => streamGenerate({ retry: true }));
     els.btnRetryChanges.addEventListener("click", () => {
       els.retryChangesBar.classList.toggle("hidden");
@@ -3423,27 +3572,31 @@
     els.btnContextNext.addEventListener("click", () => openContextViewer("next"));
     els.btnContextLast.addEventListener("click", () => openContextViewer("last"));
 
-    els.btnUndo.addEventListener("click", async () => {
-      if (!state.currentStory || state.isGenerating) return;
-      const data = await api(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}/undo`,
-        { method: "POST", body: "{}" }
-      );
-      state.currentStory = data.story;
-      renderStoryFeed();
-      refreshStoriesList();
-    });
+    els.btnUndo.addEventListener("click", () =>
+      runStoryMutation(async (targetId) => {
+        const data = await api(
+          `/api/stories/${encodeURIComponent(targetId)}/undo`,
+          { method: "POST", body: "{}" }
+        );
+        if (state.currentStory?.id !== targetId) return;
+        state.currentStory = data.story;
+        renderStoryFeed();
+        refreshStoriesList();
+      })
+    );
 
-    els.btnRedo.addEventListener("click", async () => {
-      if (!state.currentStory || state.isGenerating) return;
-      const data = await api(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}/redo`,
-        { method: "POST", body: "{}" }
-      );
-      state.currentStory = data.story;
-      renderStoryFeed();
-      refreshStoriesList();
-    });
+    els.btnRedo.addEventListener("click", () =>
+      runStoryMutation(async (targetId) => {
+        const data = await api(
+          `/api/stories/${encodeURIComponent(targetId)}/redo`,
+          { method: "POST", body: "{}" }
+        );
+        if (state.currentStory?.id !== targetId) return;
+        state.currentStory = data.story;
+        renderStoryFeed();
+        refreshStoriesList();
+      })
+    );
 
     els.storyTitle.addEventListener("change", async () => {
       if (!state.currentStory) return;
@@ -3653,6 +3806,15 @@
           showError("Story Cards import expects a JSON array.");
           return;
         }
+        const existingCount = (state.currentStory.story_cards || []).length;
+        if (
+          existingCount > 0 &&
+          !window.confirm(
+            `Replace all ${existingCount} existing Story Card(s) with ${parsed.length} imported card(s)?`
+          )
+        ) {
+          return;
+        }
         const res = await api(
           `/api/stories/${encodeURIComponent(state.currentStory.id)}/cards/import`,
           { method: "POST", body: JSON.stringify({ cards: parsed }) }
@@ -3839,28 +4001,9 @@
       await refreshScenariosList();
       els.importModal.classList.add("hidden");
       if (!sc) return;
-      state.editingScenarioId = sc.id;
-      state.editingScenarioChoices = (sc.choices || []).map((c) => ({ ...c }));
-      state.editingScenarioCards = (sc.story_cards || []).map((c) => ({ ...c }));
-      state.editingScenarioBuiltinScript = { ...(sc.builtin_script || { enabled: true, library: "", input: "", context: "", output: "" }) };
-      state.editingScenarioAttachedScripts = (sc.attached_scripts || []).map((x) => ({ ...x }));
-      els.scenarioFormHeading.textContent = `Edit Imported Scenario (${sc.story_cards.length} Cards)`;
-      els.scenarioNameInput.value = sc.name;
-      els.scenarioTypeSelect.value = sc.scenario_type || "story";
-      els.scenarioOpeningInput.value = sc.opening || "";
-      els.scenarioAiInstructions.value = sc.ai_instructions || "";
-      els.scenarioStorySummary.value = sc.story_summary || "";
-      els.scenarioPlotEssentials.value = sc.plot_essentials || "";
-      els.scenarioAuthorsNote.value = sc.authors_note || "";
-      els.scenarioThirdPerson.checked = Boolean(sc.third_person);
-      els.scenarioCharacterName.value = sc.character_name || "";
-      updateScenarioTypeUI();
-      updateScenarioOpeningCounter();
-      updateScenarioThirdPersonUI();
-      renderScenarioChoicesList();
-      renderScenarioCardsList();
-      renderScenarioScriptsPanel();
-      els.btnCancelEditScenario.classList.remove("hidden");
+      loadScenarioIntoEditor(sc);
+      els.scenarioFormHeading.textContent = `Edit Imported Scenario (${(sc.story_cards || []).length} Cards)`;
+      openScenarioModal();
     }
 
     els.btnCloseImport.addEventListener("click", () => els.importModal.classList.add("hidden"));
@@ -4084,6 +4227,15 @@
       els.epKeyInput.value = "";
       els.epKeyInput.placeholder = "Key will be cleared on Save";
       els.btnEpClearKey.classList.add("hidden");
+    });
+    els.epKeyInput.addEventListener("input", () => {
+      if (els.epKeyInput.value.trim()) {
+        epClearKeyFlag = false;
+      }
+    });
+    els.epUrlInput.addEventListener("input", () => {
+      els.epModelInput.value = "";
+      populateEndpointModels([], "");
     });
     els.epModelSelect.addEventListener("change", () => {
       if (els.epModelSelect.value) {

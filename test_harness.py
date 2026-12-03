@@ -1,12 +1,15 @@
+import http.client
 import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import urllib.error
 import urllib.request
 
 import harness
+import script_runner
 import server
 
 
@@ -2108,6 +2111,360 @@ class TestServerAPI(unittest.TestCase):
         self.assertIsNotNone(harness.load_story(story.id))
         self.assertIsNotNone(harness.load_scenario(sc.id))
         self.assertIsNotNone(harness.load_default_settings())
+
+    def test_llm_ssrf_and_api_key_exfiltration_blocked(self):
+        auth_seen_primary = []
+        auth_seen_secondary = []
+
+        class CaptureModelsHandler(BaseHTTPRequestHandler):
+            seen_list = auth_seen_primary
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/redirect-external"):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{secondary.server_address[1]}/v1/models")
+                    self.end_headers()
+                    return
+                if self.path.startswith("/redirect-metadata"):
+                    self.send_response(302)
+                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.end_headers()
+                    return
+                type(self).seen_list.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"data": [{"id": "mock-model"}]}).encode("utf-8"))
+
+        class SecondaryModelsHandler(CaptureModelsHandler):
+            seen_list = auth_seen_secondary
+
+        primary = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModelsHandler)
+        secondary = ThreadingHTTPServer(("127.0.0.1", 0), SecondaryModelsHandler)
+        threading.Thread(target=primary.serve_forever, daemon=True).start()
+        threading.Thread(target=secondary.serve_forever, daemon=True).start()
+        try:
+            primary_url = f"http://127.0.0.1:{primary.server_address[1]}"
+            secondary_url = f"http://127.0.0.1:{secondary.server_address[1]}"
+
+            # Configure primary endpoint with a secret API key
+            st, _ = self._req(
+                "POST",
+                "/api/llm/config",
+                {"llm_url": primary_url, "api_key": "secret-key-123"},
+            )
+            self.assertEqual(st, 200)
+
+            # Same-origin /api/llm/models forwards stored API key
+            auth_seen_primary.clear()
+            st, res = self._req("POST", "/api/llm/models", {"llm_url": primary_url})
+            self.assertEqual(st, 200)
+            self.assertEqual(res["models"], ["mock-model"])
+            self.assertIn("Bearer secret-key-123", auth_seen_primary)
+
+            # Different-origin /api/llm/models MUST NOT forward stored API key
+            auth_seen_secondary.clear()
+            st, res = self._req("POST", "/api/llm/models", {"llm_url": secondary_url})
+            self.assertEqual(st, 200)
+            self.assertEqual(auth_seen_secondary, [None])
+
+            # Redirect across origins strips Authorization header
+            req_redir = urllib.request.Request(
+                f"{primary_url}/redirect-external",
+                headers={"Authorization": "Bearer secret-key-123"},
+                method="GET",
+            )
+            auth_seen_secondary.clear()
+            with server._safe_urlopen(req_redir, timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+            self.assertEqual(auth_seen_secondary, [None])
+
+            # Redirect to link-local metadata IP is blocked
+            req_meta_redir = urllib.request.Request(f"{primary_url}/redirect-metadata", method="GET")
+            with self.assertRaises((ValueError, urllib.error.URLError)):
+                server._safe_urlopen(req_meta_redir, timeout=3.0)
+
+            # Unsafe URL schemes & metadata hosts are rejected with 400
+            for bad_url in (
+                "file:///etc/passwd",
+                "ftp://127.0.0.1/models",
+                "http://169.254.169.254/latest/meta-data",
+                "http://metadata.google.internal/computeMetadata/v1/",
+            ):
+                with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 400 for {bad_url} on /api/llm/config") as cm_cfg:
+                    self._req("POST", "/api/llm/config", {"llm_url": bad_url})
+                self.assertEqual(cm_cfg.exception.code, 400)
+                cm_cfg.exception.close()
+                with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 400 for {bad_url} on /api/llm/models") as cm_mod:
+                    self._req("POST", "/api/llm/models", {"llm_url": bad_url})
+                self.assertEqual(cm_mod.exception.code, 400)
+                cm_mod.exception.close()
+
+            # Changing origin in /api/llm/config without re-entering api_key clears stored key
+            st, cfg_res = self._req("POST", "/api/llm/config", {"llm_url": secondary_url})
+            self.assertEqual(st, 200)
+            self.assertFalse(cfg_res["config"]["has_api_key"])
+            self.assertEqual(harness.load_endpoint_config()["api_key"], "")
+        finally:
+            primary.shutdown()
+            primary.server_close()
+            secondary.shutdown()
+            secondary.server_close()
+
+    def test_start_llm_server_no_deadlock(self):
+        class DummyAliveProc:
+            def poll(self):
+                return None
+
+        tmp_script = Path(self.tmp.name) / "serve.sh"
+        tmp_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        orig_proc = server._llm_proc
+        orig_script = server.SERVE_SCRIPT
+        orig_llm_url = server.LLM_URL
+        result_box = {}
+        err_box = []
+
+        def run_start():
+            try:
+                result_box["res"] = server.start_llm_server()
+            except Exception as e:
+                err_box.append(e)
+
+        server._llm_proc = DummyAliveProc()
+        server.SERVE_SCRIPT = tmp_script
+        server.LLM_URL = "http://127.0.0.1:1"  # unreachable port so check_llm_status sees offline & alive proc
+        try:
+            t = threading.Thread(target=run_start, daemon=True)
+            t.start()
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive(), "start_llm_server() deadlocked!")
+            self.assertEqual(err_box, [])
+            self.assertIn("res", result_box)
+            self.assertFalse(result_box["res"]["started"])
+            self.assertEqual(result_box["res"]["status"]["state"], "loading")
+        finally:
+            server._llm_proc = orig_proc
+            server.SERVE_SCRIPT = orig_script
+            server.LLM_URL = orig_llm_url
+
+    def test_delete_settings_returns_404(self):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._req("DELETE", "/api/settings")
+        self.assertEqual(cm.exception.code, 404)
+        body = json.loads(cm.exception.read().decode("utf-8"))
+        cm.exception.close()
+        self.assertIn("error", body)
+
+    def test_script_output_size_limit_and_body_limit(self):
+        res = script_runner.run_js_hook(
+            hook="output",
+            code="'x'.repeat(9 * 1024 * 1024)",
+            text="hello",
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("exceeded size limit", res["error"])
+        self.assertEqual(res["text"], "hello")
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            conn.request(
+                "POST",
+                "/api/settings",
+                body=b"",
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(server.MAX_JSON_BODY_BYTES + 1),
+                    "Host": f"127.0.0.1:{self.port}",
+                },
+            )
+            resp = conn.getresponse()
+            _ = resp.read()
+            self.assertEqual(resp.status, 413)
+        finally:
+            conn.close()
+
+    def test_core_engine_high_fixes(self):
+        # 1. resolve_context_limit handles max_context_limit < 1024 without falling back to 2_000_000
+        self.assertEqual(harness.resolve_context_limit(16384, 512), 512)
+        self.assertEqual(harness.resolve_context_limit(256, 512), 256)
+
+        # 2. Character Creator quickstart=True substitutes ${character.name} and ${character.gender} in world_description
+        cc_sc = harness.create_scenario(
+            name="Quickstart Hero",
+            scenario_type="character_creator",
+            opening="Welcome ${character.name} (${character.gender}) to the Realm.",
+            story_cards=[
+                {"id": "c1", "title": "Knight", "card_type": "Class", "keys": "knight", "entry": "Armored warrior.", "use_for_character_creation": True},
+            ],
+        )
+        cc_story = harness.create_story_from_scenario(cc_sc.id, quickstart=True)
+        self.assertNotIn("${character.name}", cc_story.world_description)
+        self.assertNotIn("${character.gender}", cc_story.world_description)
+        self.assertTrue(cc_story.character_name)
+
+        # 3. Multiple Choice child node merges story_cards & reconciles community script dedup + 10-script cap
+        orig_fetch = harness._fetch_community_source
+
+        def fake_fetch(raw_base, filename, timeout=20):
+            if "Inner-Self" in raw_base:
+                return "const MainSettings = { InnerSelf: { IS_AC_ENABLED_BY_DEFAULT: false } };" if filename == "library.js" else "text;"
+            return "text;"
+
+        harness._fetch_community_source = fake_fetch
+        try:
+            extra_scripts = [
+                harness.create_script(name=f"Extra {i}", input_code="text;") for i in range(11)
+            ]
+            mc_sc = harness.create_scenario(
+                name="MC Merge",
+                scenario_type="multiple_choice",
+                story_cards=[
+                    {"id": "parent_card", "title": "Parent", "keys": "parent", "entry": "Inherited parent lore."},
+                ],
+                choices=[
+                    {
+                        "id": "branch1",
+                        "label": "Branch One",
+                        "opening": "Opening branch.",
+                        "story_cards": [
+                            {"id": "child_card", "title": "Child", "keys": "child", "entry": "Child lore."},
+                        ],
+                        "attached_scripts": [
+                            {"script_id": "community-inner-self", "enabled": True},
+                            *[{"script_id": s.id, "enabled": True} for s in extra_scripts],
+                        ],
+                    }
+                ],
+            )
+            mc_story = harness.create_story_from_scenario(
+                mc_sc.id, choice_id="branch1", enable_auto_cards=True
+            )
+            card_ids = [c.id for c in mc_story.story_cards]
+            self.assertIn("parent_card", card_ids)
+            self.assertIn("child_card", card_ids)
+            self.assertLessEqual(len(mc_story.attached_scripts), 10)
+            # Reconciled post-choice to coordinated Inner Self + Auto-Cards (unless capped at 10 before append; ensure no duplicate inner-self + auto-cards)
+            comm_ids = [s["script_id"] for s in mc_story.attached_scripts if s["script_id"].startswith("community-")]
+            self.assertLessEqual(len(comm_ids), 1)
+        finally:
+            harness._fetch_community_source = orig_fetch
+
+        # 4. Undo / Erase / Erase-to-here clamp memory indices and prune stale memories
+        mem_story = harness.Story(
+            id="mem_sync_story",
+            title="Memory Sync",
+            segments=[
+                harness.Segment(id="op", kind="opening", text="Start."),
+                harness.Segment(id="u1", kind="do", text="You walk."),
+                harness.Segment(id="a1", kind="ai", text="Wind blows."),
+            ],
+            memories=[
+                harness.MemoryItem(id="m_early", text="Started.", start_idx=0, end_idx=1),
+                harness.MemoryItem(id="m_late", text="Walked and felt wind.", start_idx=1, end_idx=3),
+            ],
+            last_summarized_count=3,
+            last_memory_bank_count=3,
+        )
+        # Calling erase_to_here as a no-op on opening with subsequent segments still erases >1; test erase_last_segment first
+        self.assertTrue(harness.erase_last_segment(mem_story))
+        self.assertEqual(len(mem_story.segments), 2)
+        self.assertEqual(mem_story.last_summarized_count, 2)
+        self.assertEqual(mem_story.last_memory_bank_count, 2)
+        self.assertEqual([m.id for m in mem_story.memories], ["m_early"])
+
+        # erase_to_here on opening keeps opening and prunes/clamps; no-op preserves redo_stack
+        self.assertEqual(harness.erase_to_here(mem_story, "op"), 1)
+        self.assertEqual(len(mem_story.segments), 1)
+        self.assertEqual(mem_story.last_summarized_count, 1)
+        mem_story.redo_stack = [[{"id": "op", "kind": "opening", "text": "Start."}, {"id": "u1", "kind": "do", "text": "You walk."}]]
+        self.assertEqual(harness.erase_to_here(mem_story, "op"), 0)
+        self.assertEqual(len(mem_story.redo_stack), 1)
+
+        # 5. Context script preserves multi-turn roles and doesn't duplicate Plot Essentials
+        ctx_story = harness.Story(
+            id="ctx_roles_story",
+            title="Context Roles",
+            plot_essentials="Hero is tired.",
+            builtin_script={
+                "enabled": True,
+                "library": "",
+                "input": "",
+                "context": "const modifier = (text) => ({ text: text + '\\n[Tag: Stealth]', stop: false }); modifier(text);",
+                "output": "",
+            },
+            segments=[
+                harness.Segment(id="op", kind="opening", text="Rain falls."),
+                harness.Segment(id="a1", kind="ai", text="A guard yawns."),
+                harness.Segment(id="u2", kind="do", text="You duck behind a cart."),
+            ],
+        )
+        ctx_plan = harness.build_context_plan(ctx_story, apply_context_scripts=True)
+        msgs = ctx_plan["messages"]
+        self.assertGreaterEqual(len(msgs), 4)
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertEqual(msgs[1]["role"], "user")
+        self.assertEqual(msgs[2]["role"], "assistant")
+        self.assertEqual(msgs[3]["role"], "user")
+        # Plot Essentials appears in system prompt only, not duplicated in user turn
+        self.assertIn("Hero is tired.", msgs[0]["content"])
+        self.assertNotIn("Hero is tired.", msgs[1]["content"])
+        self.assertIn("[Tag: Stealth]", msgs[-1]["content"])
+
+        # 6. load_* gracefully handles corrupt JSON / invalid IDs, and from_dict handles explicit null fields
+        harness.ensure_scripts_dir()
+        harness.ensure_scenarios_dir()
+        harness.ensure_stories_dir()
+        (harness.SCRIPTS_DIR / "bad_script.json").write_text("{corrupt", encoding="utf-8")
+        (harness.SCENARIOS_DIR / "bad_scen.json").write_text("{corrupt", encoding="utf-8")
+        (harness.STORIES_DIR / "bad_story.json").write_text("{corrupt", encoding="utf-8")
+        self.assertIsNone(harness.load_script("bad_script"))
+        self.assertIsNone(harness.load_scenario("bad_scen"))
+        self.assertIsNone(harness.load_story("bad_story"))
+        self.assertIsNone(harness.load_story("../escape"))
+        self.assertFalse(harness.delete_story("../escape"))
+
+        null_story = harness.Story.from_dict({
+            "id": "null_fields",
+            "title": None,
+            "tags": None,
+            "story_cards": None,
+            "memories": None,
+            "segments": [{"id": "s1", "kind": None, "text": None, "variants": None, "variant_idx": None, "created_at": None}],
+            "last_summarized_count": None,
+            "last_memory_bank_count": None,
+            "settings": {"temperature": None, "max_tokens": None, "follow_latest_text": None},
+            "created_at": None,
+            "updated_at": None,
+        })
+        self.assertEqual(null_story.title, "Untitled Adventure")
+        self.assertEqual(null_story.segments[0].variant_idx, 0)
+        self.assertTrue(null_story.settings.follow_latest_text)
+
+        # 7. find_triggered_story_cards dropped_cards uses consistent scan window when cards_budget > 500
+        scan_story = harness.Story(
+            id="scan_cards",
+            title="Scan Consistency",
+            settings=harness.StorySettings(context_length=4096, max_tokens=200),
+            story_cards=[
+                harness.StoryCard(id="recent_kw", title="Small", keys="recent", entry="Small active note."),
+                harness.StoryCard(id="old_kw", title="Huge Old Relic", keys="relic", entry=("Ancient gold artifact lore. " * 250)),
+            ],
+            segments=[
+                harness.Segment(id="seg0", kind="story", text="You spotted the relic long ago."),
+                *[harness.Segment(id=f"seg{i}", kind="story", text=f"Quiet room {i}.") for i in range(1, 6)],
+                harness.Segment(id="seg_last", kind="story", text="A recent clue shines."),
+            ],
+        )
+        # cards_budget ~ (4096 - 200 - 64 - 90) * 0.25 ~= 935 (> 500 => scan_segments=9, covering seg0)
+        # Unbounded & budgeted both scan 9 segments (2 triggered, 1 fits => exactly 1 dropped warning)
+        scan_plan = harness.build_context_plan(scan_story)
+        self.assertIn("1 triggered Story Card(s) omitted due to context budget.", scan_plan["warnings"])
+        card_sec = next(s for s in scan_plan["sections"] if s["key"] == "story_cards")
+        self.assertIn("1/2 triggered", card_sec["label"])
 
 
 if __name__ == "__main__":

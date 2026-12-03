@@ -10,6 +10,7 @@ NODE_SANDBOX_SCRIPT = r"""
 const vm = require("vm");
 
 const MAX_STDIN_BYTES = 8 * 1024 * 1024;
+const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
 let rawInput = "";
 let stdinExceeded = false;
 
@@ -343,17 +344,33 @@ process.stdin.on("end", () => {
     return;
   }
 
+  const writeBoundedOutput = (jsonStr) => {
+    const out = String(jsonStr || "");
+    if (Buffer.byteLength(out, "utf8") > MAX_STDOUT_BYTES) {
+      process.stdout.write(JSON.stringify({
+        ok: false,
+        error: "Script output exceeded size limit",
+        text: input.text,
+        stop: false,
+        state: input.state && typeof input.state === "object" ? input.state : {},
+        storyCards: Array.isArray(input.storyCards) ? input.storyCards : [],
+        quests: Array.isArray(input.quests) ? input.quests : [],
+        logs: [],
+      }));
+      return;
+    }
+    process.stdout.write(out);
+  };
+
   try {
     if (input.library && String(input.library).trim()) {
       vm.runInContext(String(input.library), ctx, { timeout: 2500, filename: "library.js" });
     }
     const result = vm.runInContext(String(input.code), ctx, { timeout: 3000, filename: `${input.hook || "hook"}.js` });
-    const outJson = String(guestFinish(result));
-    process.stdout.write(outJson);
+    writeBoundedOutput(guestFinish(result));
   } catch (err) {
     try {
-      const failJson = String(guestFail(safeErrorText(err)));
-      process.stdout.write(failJson);
+      writeBoundedOutput(guestFail(safeErrorText(err)));
     } catch {
       process.stdout.write(JSON.stringify({
         ok: false,
@@ -440,16 +457,30 @@ def run_js_hook(
             "logs": [f"[error] {e}"],
         }
 
+    MAX_SCRIPT_STDOUT_BYTES = 8 * 1024 * 1024
     if proc.returncode != 0 and not proc.stdout.strip():
+        err_msg = proc.stderr.strip()[:2000]
         return {
             "ok": False,
-            "error": proc.stderr.strip() or f"Node exited with code {proc.returncode}",
+            "error": err_msg or f"Node exited with code {proc.returncode}",
             "text": text,
             "stop": False,
             "state": payload["state"],
             "storyCards": payload["storyCards"],
             "quests": payload["quests"],
-            "logs": [f"[error] {proc.stderr.strip()}"],
+            "logs": [f"[error] {err_msg}"],
+        }
+
+    if len(proc.stdout.encode("utf-8", errors="replace")) > MAX_SCRIPT_STDOUT_BYTES:
+        return {
+            "ok": False,
+            "error": "Script output exceeded size limit",
+            "text": text,
+            "stop": False,
+            "state": payload["state"],
+            "storyCards": payload["storyCards"],
+            "quests": payload["quests"],
+            "logs": ["[error] Script output exceeded size limit"],
         }
 
     try:

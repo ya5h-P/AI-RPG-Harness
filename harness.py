@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import math
 import os
 import random
 import re
+import socket
 import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -151,6 +154,25 @@ def format_player_text(
     raise ValueError(f"Unsupported player mode: {mode!r}")
 
 
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(val: Any, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        out = float(val)
+        return default if math.isnan(out) or math.isinf(out) else out
+    except (TypeError, ValueError):
+        return default
+
+
 @dataclass
 class Segment:
     id: str
@@ -163,16 +185,25 @@ class Segment:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Segment:
-        raw_vars = [str(v) for v in (data.get("variants") or []) if str(v).strip()]
-        idx = int(data.get("variant_idx", max(0, len(raw_vars) - 1)))
+        if not isinstance(data, dict):
+            raise TypeError("Segment data must be a dict")
+        raw_vars_src = data.get("variants")
+        raw_vars = [
+            str(v)
+            for v in (raw_vars_src if isinstance(raw_vars_src, list) else [])
+            if v is not None and str(v).strip()
+        ]
+        idx = _safe_int(data.get("variant_idx"), max(0, len(raw_vars) - 1))
         if raw_vars:
             idx = max(0, min(len(raw_vars) - 1, idx))
+        else:
+            idx = 0
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
             kind=str(data.get("kind") or "story"),
             text=str(data.get("text") or ""),
             raw_input=str(data.get("raw_input") or ""),
-            created_at=float(data.get("created_at") or time.time()),
+            created_at=_safe_float(data.get("created_at"), time.time()),
             variants=raw_vars,
             variant_idx=idx,
         )
@@ -185,13 +216,13 @@ def resolve_context_limit(
     configured: int | None,
     max_context_limit: int | None = None,
 ) -> int:
-    ctx = int(configured or 16384)
-    upper = (
-        max(1024, int(max_context_limit))
-        if max_context_limit is not None and int(max_context_limit) >= 1024
-        else MAX_FALLBACK_CONTEXT_LENGTH
-    )
-    return max(1024, min(upper, ctx))
+    ctx = max(1, _safe_int(configured, 16384))
+    parsed_limit = _safe_int(max_context_limit, 0)
+    if max_context_limit is not None and parsed_limit > 0:
+        if parsed_limit < 1024:
+            return min(parsed_limit, ctx)
+        return max(1024, min(parsed_limit, ctx))
+    return max(1024, min(MAX_FALLBACK_CONTEXT_LENGTH, ctx))
 
 
 REASONING_EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh")
@@ -229,29 +260,30 @@ class StorySettings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> StorySettings:
-        if not data:
+        if not isinstance(data, dict) or not data:
             return cls()
-        ctx_len = int(data.get("context_length", 16384))
+        ctx_len = _safe_int(data.get("context_length"), 16384)
         ctx_len = max(1024, min(MAX_FALLBACK_CONTEXT_LENGTH, ctx_len))
         effort = normalize_reasoning_effort(
             data.get("reasoning_effort"),
             data.get("enable_thinking"),
         )
+        flt = data.get("follow_latest_text")
         return cls(
-            temperature=float(data.get("temperature", 0.85)),
-            top_p=float(data.get("top_p", 0.95)),
-            top_k=int(data.get("top_k", 64)),
-            max_tokens=int(data.get("max_tokens", 320)),
-            repeat_penalty=float(data.get("repeat_penalty", 1.05)),
-            presence_penalty=float(data.get("presence_penalty", 0.0)),
-            frequency_penalty=float(data.get("frequency_penalty", 0.0)),
+            temperature=_safe_float(data.get("temperature"), 0.85),
+            top_p=_safe_float(data.get("top_p"), 0.95),
+            top_k=_safe_int(data.get("top_k"), 64),
+            max_tokens=_safe_int(data.get("max_tokens"), 320),
+            repeat_penalty=_safe_float(data.get("repeat_penalty"), 1.05),
+            presence_penalty=_safe_float(data.get("presence_penalty"), 0.0),
+            frequency_penalty=_safe_float(data.get("frequency_penalty"), 0.0),
             context_length=ctx_len,
             reasoning_effort=effort,
             enable_thinking=(effort != "off"),
-            auto_summarize=bool(data.get("auto_summarize", False)),
-            memory_bank_enabled=bool(data.get("memory_bank_enabled", False)),
-            raw_model_output=bool(data.get("raw_model_output", False)),
-            follow_latest_text=bool(data.get("follow_latest_text", True)),
+            auto_summarize=bool(data.get("auto_summarize")),
+            memory_bank_enabled=bool(data.get("memory_bank_enabled")),
+            raw_model_output=bool(data.get("raw_model_output")),
+            follow_latest_text=(True if flt is None else bool(flt)),
         )
 
 
@@ -344,6 +376,79 @@ def save_default_settings(settings: StorySettings) -> StorySettings:
         return settings
 
 
+_METADATA_HOSTNAMES = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+}
+
+
+def url_origin(url: str) -> tuple[str, str, int]:
+    """Return normalized (scheme, hostname, port) origin tuple for a URL."""
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, host, port)
+
+
+def validate_llm_url(url: str) -> str:
+    """Validate an LLM endpoint URL against unsafe schemes, credentials, and metadata/link-local IPs."""
+    cleaned = str(url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("LLM URL is required")
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("LLM URL must use http:// or https://")
+    if parsed.username or parsed.password:
+        raise ValueError("LLM URL must not contain embedded credentials")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("LLM URL must include a valid host")
+    if host in _METADATA_HOSTNAMES:
+        raise ValueError("Blocked cloud metadata host in LLM URL")
+
+    def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise ValueError(f"Blocked unsafe IP address in LLM URL: {ip_obj}")
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+            mapped = ip_obj.ipv4_mapped
+            if mapped.is_link_local or mapped.is_multicast or mapped.is_unspecified:
+                raise ValueError(f"Blocked unsafe IPv4-mapped address in LLM URL: {ip_obj}")
+
+    host_no_zone = host.split("%", 1)[0]
+    try:
+        ip_literal = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        _check_ip(ip_literal)
+    else:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            addr_str = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(addr_str)
+            except ValueError:
+                continue
+            _check_ip(resolved_ip)
+
+    return cleaned
+
+
 def default_endpoint_config() -> dict[str, Any]:
     return {
         "llm_url": os.environ.get("LLM_URL", "http://127.0.0.1:8080").strip().rstrip("/") or "http://127.0.0.1:8080",
@@ -362,10 +467,14 @@ def _normalize_presets(raw_presets: Any) -> list[dict[str, str]]:
     for p in raw_presets[:20]:
         if not isinstance(p, dict):
             continue
-        url = str(p.get("llm_url") or "").strip().rstrip("/")
-        name = str(p.get("name") or url or "Custom Endpoint").strip()
-        if not url:
+        raw_url = str(p.get("llm_url") or "").strip().rstrip("/")
+        if not raw_url:
             continue
+        try:
+            url = validate_llm_url(raw_url)
+        except ValueError:
+            continue
+        name = str(p.get("name") or url or "Custom Endpoint").strip()
         pid = str(p.get("id") or uuid.uuid4().hex[:8])
         if pid in seen_ids:
             pid = uuid.uuid4().hex[:8]
@@ -425,16 +534,20 @@ def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
                     "clear_api_key": not bool(match["api_key"]),
                 }
 
-        url = str(cfg.get("llm_url") or cur["llm_url"]).strip().rstrip("/") or cur["llm_url"]
+        raw_url = str(cfg.get("llm_url") or cur["llm_url"]).strip().rstrip("/") or cur["llm_url"]
+        url = validate_llm_url(raw_url)
         ptype = str(cfg.get("provider_type") or cur["provider_type"]).strip()
         if ptype not in ("auto", "llama_cpp", "openai_compat"):
             ptype = "auto"
+        same_origin = url_origin(url) == url_origin(cur["llm_url"])
         if cfg.get("clear_api_key"):
             api_key = ""
         elif "api_key" in cfg and str(cfg["api_key"]).strip():
             api_key = str(cfg["api_key"]).strip()
-        else:
+        elif same_origin:
             api_key = cur["api_key"]
+        else:
+            api_key = ""
         model = str(cfg["model"]).strip() if "model" in cfg else cur["model"]
 
         preset_name = str(cfg.get("save_preset_name") or "").strip()
@@ -506,13 +619,15 @@ class MemoryItem:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MemoryItem:
+        if not isinstance(data, dict):
+            raise TypeError("MemoryItem data must be a dict")
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
             text=str(data.get("text") or ""),
-            start_idx=int(data.get("start_idx", 0)),
-            end_idx=int(data.get("end_idx", 0)),
-            uses=int(data.get("uses", 0)),
-            created_at=float(data.get("created_at") or time.time()),
+            start_idx=_safe_int(data.get("start_idx"), 0),
+            end_idx=_safe_int(data.get("end_idx"), 0),
+            uses=_safe_int(data.get("uses"), 0),
+            created_at=_safe_float(data.get("created_at"), time.time()),
         )
 
 
@@ -529,9 +644,17 @@ class StoryCard:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> StoryCard:
+        if not isinstance(data, dict):
+            raise TypeError("StoryCard data must be a dict")
         entry = data.get("entry")
         if entry is None:
             entry = data.get("value")
+        raw_pinned = data.get("is_pinned")
+        if raw_pinned is None:
+            raw_pinned = data.get("isPinned")
+        raw_cc = data.get("use_for_character_creation")
+        if raw_cc is None:
+            raw_cc = data.get("useForCharacterCreation")
         return cls(
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
             title=str(data.get("title") or "Untitled Card"),
@@ -539,10 +662,8 @@ class StoryCard:
             keys=str(data.get("keys") or ""),
             entry=str(entry or ""),
             description=str(data.get("description") or ""),
-            is_pinned=bool(data.get("is_pinned", data.get("isPinned", False))),
-            use_for_character_creation=bool(
-                data.get("use_for_character_creation", data.get("useForCharacterCreation", False))
-            ),
+            is_pinned=bool(raw_pinned),
+            use_for_character_creation=bool(raw_cc),
         )
 
 
@@ -596,8 +717,10 @@ class Script:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Script:
+        if not isinstance(data, dict) or not str(data.get("id") or "").strip():
+            raise ValueError("Script data missing valid id")
         return cls(
-            id=str(data["id"]),
+            id=str(data["id"]).strip(),
             name=str(data.get("name") or "Untitled Script"),
             description=str(data.get("description") or ""),
             version=str(data.get("version") or "1.0"),
@@ -605,8 +728,8 @@ class Script:
             input=str(data.get("input") or ""),
             context=str(data.get("context") or ""),
             output=str(data.get("output") or ""),
-            created_at=float(data.get("created_at") or time.time()),
-            updated_at=float(data.get("updated_at") or time.time()),
+            created_at=_safe_float(data.get("created_at"), time.time()),
+            updated_at=_safe_float(data.get("updated_at"), time.time()),
         )
 
 
@@ -726,12 +849,16 @@ class Scenario:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Scenario:
+        if not isinstance(data, dict) or not str(data.get("id") or "").strip():
+            raise ValueError("Scenario data missing valid id")
         stype = str(data.get("scenario_type") or "story")
         if stype not in ("story", "multiple_choice", "character_creator"):
             stype = "story"
         choices = _normalize_choices_tree(data.get("choices") or [])
+        raw_cards = data.get("story_cards")
+        cards_list = raw_cards if isinstance(raw_cards, list) else []
         return cls(
-            id=str(data["id"]),
+            id=str(data["id"]).strip(),
             name=str(data.get("name") or data.get("title") or "Untitled Scenario"),
             description=str(data.get("description") or ""),
             scenario_type=stype,
@@ -741,13 +868,13 @@ class Scenario:
             story_summary=str(data.get("story_summary") or ""),
             plot_essentials=str(data.get("plot_essentials") or ""),
             authors_note=str(data.get("authors_note") or ""),
-            third_person=bool(data.get("third_person", False)),
+            third_person=bool(data.get("third_person")),
             character_name=str(data.get("character_name") or ""),
-            story_cards=[StoryCard.from_dict(c) for c in data.get("story_cards", [])],
+            story_cards=[StoryCard.from_dict(c) for c in cards_list if isinstance(c, dict)],
             builtin_script=_normalize_builtin_script(data.get("builtin_script")),
             attached_scripts=_normalize_attached_scripts(data.get("attached_scripts")),
-            created_at=float(data.get("created_at") or time.time()),
-            updated_at=float(data.get("updated_at") or time.time()),
+            created_at=_safe_float(data.get("created_at"), time.time()),
+            updated_at=_safe_float(data.get("updated_at"), time.time()),
         )
 
 
@@ -818,50 +945,60 @@ class Story:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Story:
+        if not isinstance(data, dict) or not str(data.get("id") or "").strip():
+            raise ValueError("Story data missing valid id")
         ai_instructions = data.get("ai_instructions")
         if ai_instructions is None:
             ai_instructions = data.get("system_prompt")
         plot_essentials = data.get("plot_essentials")
         if plot_essentials is None:
             plot_essentials = data.get("memory")
+        raw_tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+        raw_cards = data.get("story_cards") if isinstance(data.get("story_cards"), list) else []
+        raw_mems = data.get("memories") if isinstance(data.get("memories"), list) else []
+        raw_quests = data.get("quests") if isinstance(data.get("quests"), list) else []
+        raw_logs = data.get("script_logs") if isinstance(data.get("script_logs"), list) else []
+        raw_segs = data.get("segments") if isinstance(data.get("segments"), list) else []
+        raw_undo = data.get("undo_stack") if isinstance(data.get("undo_stack"), list) else []
+        raw_redo = data.get("redo_stack") if isinstance(data.get("redo_stack"), list) else []
         return cls(
-            id=str(data["id"]),
+            id=str(data["id"]).strip(),
             title=str(data.get("title") or "Untitled Adventure"),
             scenario_id=str(data.get("scenario_id") or ""),
             description=str(data.get("description") or ""),
             world_description=str(data.get("world_description") or ""),
-            tags=[str(t) for t in (data.get("tags") or []) if str(t).strip()],
+            tags=[str(t) for t in raw_tags if t is not None and str(t).strip()],
             ai_instructions=str(ai_instructions if ai_instructions is not None else DEFAULT_AI_INSTRUCTIONS),
             story_summary=str(data.get("story_summary") or ""),
             plot_essentials=str(plot_essentials or ""),
             authors_note=str(data.get("authors_note") or ""),
-            third_person=bool(data.get("third_person", False)),
+            third_person=bool(data.get("third_person")),
             character_name=str(data.get("character_name") or ""),
-            story_cards=[StoryCard.from_dict(c) for c in data.get("story_cards", [])],
-            memories=[MemoryItem.from_dict(m) for m in data.get("memories", [])],
-            last_summarized_count=int(data.get("last_summarized_count", 0)),
-            last_memory_bank_count=int(data.get("last_memory_bank_count", 0)),
+            story_cards=[StoryCard.from_dict(c) for c in raw_cards if isinstance(c, dict)],
+            memories=[MemoryItem.from_dict(m) for m in raw_mems if isinstance(m, dict)],
+            last_summarized_count=_safe_int(data.get("last_summarized_count"), 0),
+            last_memory_bank_count=_safe_int(data.get("last_memory_bank_count"), 0),
             builtin_script=_normalize_builtin_script(data.get("builtin_script")),
             attached_scripts=_normalize_attached_scripts(data.get("attached_scripts")),
-            script_state=dict(data.get("script_state") or {}),
+            script_state=dict(data["script_state"]) if isinstance(data.get("script_state"), dict) else {},
             dismissed_script_message=(
                 str(data["dismissed_script_message"])
                 if data.get("dismissed_script_message") is not None
                 else None
             ),
-            quests=list(data.get("quests") or []),
-            script_logs=list(data.get("script_logs") or [])[-60:],
-            segments=[Segment.from_dict(s) for s in data.get("segments", [])],
-            undo_stack=list(data.get("undo_stack") or [])[-25:],
-            redo_stack=list(data.get("redo_stack") or [])[-25:],
+            quests=list(raw_quests),
+            script_logs=list(raw_logs)[-60:],
+            segments=[Segment.from_dict(s) for s in raw_segs if isinstance(s, dict)],
+            undo_stack=list(raw_undo)[-25:],
+            redo_stack=list(raw_redo)[-25:],
             last_generation_context=(
                 data.get("last_generation_context")
                 if isinstance(data.get("last_generation_context"), dict)
                 else None
             ),
             settings=StorySettings.from_dict(data.get("settings")),
-            created_at=float(data.get("created_at") or time.time()),
-            updated_at=float(data.get("updated_at") or time.time()),
+            created_at=_safe_float(data.get("created_at"), time.time()),
+            updated_at=_safe_float(data.get("updated_at"), time.time()),
         )
 
 
@@ -1152,6 +1289,14 @@ def find_triggered_story_cards(
     return selected
 
 
+def _sync_memory_bounds(story: Story) -> None:
+    seg_count = len(story.segments)
+    story.last_summarized_count = min(max(0, story.last_summarized_count), seg_count)
+    story.last_memory_bank_count = min(max(0, story.last_memory_bank_count), seg_count)
+    if story.memories:
+        story.memories = [m for m in story.memories if m.end_idx <= seg_count]
+
+
 def push_undo_snapshot(story: Story) -> None:
     snap = [asdict(s) for s in story.segments]
     story.undo_stack.append(snap)
@@ -1165,11 +1310,13 @@ def undo_story(story: Story) -> bool:
         story.redo_stack = story.redo_stack[-25:]
         prev = story.undo_stack.pop()
         story.segments = [Segment.from_dict(s) for s in prev]
+        _sync_memory_bounds(story)
         return True
     if story.segments and not (len(story.segments) == 1 and story.segments[0].kind == "opening"):
         story.redo_stack.append([asdict(s) for s in story.segments])
         story.redo_stack = story.redo_stack[-25:]
         story.segments.pop()
+        _sync_memory_bounds(story)
         return True
     return False
 
@@ -1181,6 +1328,7 @@ def redo_story(story: Story) -> bool:
     story.undo_stack = story.undo_stack[-25:]
     nxt = story.redo_stack.pop()
     story.segments = [Segment.from_dict(s) for s in nxt]
+    _sync_memory_bounds(story)
     return True
 
 
@@ -1189,6 +1337,7 @@ def erase_last_segment(story: Story) -> bool:
         return False
     push_undo_snapshot(story)
     story.segments.pop()
+    _sync_memory_bounds(story)
     return True
 
 
@@ -1218,14 +1367,14 @@ def erase_to_here(story: Story, seg_id: str) -> int:
     idx = next((i for i, s in enumerate(story.segments) if s.id == seg_id), -1)
     if idx < 0:
         return 0
-    push_undo_snapshot(story)
     # Keep fixed opening if user triggered erase-to-here on the opening segment itself.
     cut_idx = 1 if (idx == 0 and story.segments[0].kind == "opening") else idx
     erased = len(story.segments) - cut_idx
     if erased <= 0:
-        story.undo_stack.pop()
         return 0
+    push_undo_snapshot(story)
     story.segments = story.segments[:cut_idx]
+    _sync_memory_bounds(story)
     return erased
 
 
@@ -1519,9 +1668,14 @@ def build_context_plan(
     cards_budget = int(dynamic_budget * 0.25)
     mem_budget = int(dynamic_budget * 0.25) if story.settings.memory_bank_enabled else 0
 
-    # Dynamically select triggered Story Cards within cards_budget
-    all_triggered_unbounded = find_triggered_story_cards(story, card_budget_tokens=None)
-    triggered_cards = find_triggered_story_cards(story, card_budget_tokens=cards_budget)
+    # Dynamically select triggered Story Cards within cards_budget using the same scan window
+    card_scan_segments = max(4, cards_budget // 100) if cards_budget > 500 else 4
+    all_triggered_unbounded = find_triggered_story_cards(
+        story, scan_segments=card_scan_segments, card_budget_tokens=None
+    )
+    triggered_cards = find_triggered_story_cards(
+        story, scan_segments=card_scan_segments, card_budget_tokens=cards_budget
+    )
     dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
     cards_used_toks = sum(estimate_tokens(c.entry) for c in triggered_cards)
 
@@ -1753,10 +1907,42 @@ def build_context_plan(
             )
             if replaced_wholesale:
                 messages = [{"role": "user", "content": modified_ctx}]
-            elif len(messages) > 2:
-                messages = [messages[0], {"role": "user", "content": modified_ctx}]
             else:
-                messages[-1]["content"] = modified_ctx
+                modified_body = modified_ctx
+                if mem_prefix:
+                    if modified_ctx.startswith(mem_prefix):
+                        modified_body = modified_ctx[len(mem_prefix):]
+                    elif body_text and body_text in modified_ctx:
+                        sep_idx = modified_ctx.find(body_text)
+                        new_plot = modified_ctx[:sep_idx].strip()
+                        modified_body = modified_ctx[sep_idx:]
+                        old_section = f"## Plot Essentials\n{used_plot}"
+                        if old_section in messages[0]["content"]:
+                            replacement_sec = f"## Plot Essentials\n{new_plot}" if new_plot else ""
+                            messages[0]["content"] = (
+                                messages[0]["content"].replace(old_section, replacement_sec, 1).strip()
+                            )
+                        elif new_plot:
+                            messages[0]["content"] = (
+                                messages[0]["content"] + f"\n\n## Plot Essentials\n{new_plot}"
+                            )
+                if len(messages) > 2:
+                    if body_text and body_text in modified_body:
+                        pos = modified_body.find(body_text)
+                        prefix_added = modified_body[:pos]
+                        suffix_added = modified_body[pos + len(body_text):]
+                        if prefix_added:
+                            messages[1]["content"] = prefix_added + messages[1]["content"]
+                        if suffix_added:
+                            messages[-1]["content"] = messages[-1]["content"] + suffix_added
+                    else:
+                        earlier_body = "\n\n".join(m["content"] for m in messages[1:-1])
+                        if earlier_body and modified_body.startswith(earlier_body + "\n\n"):
+                            messages[-1]["content"] = modified_body[len(earlier_body) + 2:]
+                        else:
+                            messages = [messages[0], {"role": "user", "content": modified_body}]
+                else:
+                    messages[-1]["content"] = modified_body
 
     history_parts: list[str] = []
     for seg in kept_segments:
@@ -1980,16 +2166,22 @@ def create_script(
 
 def load_script(script_id: str) -> Script | None:
     ensure_scripts_dir()
-    path = _script_path(script_id)
-    if not path.exists():
+    try:
+        path = _script_path(script_id)
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return Script.from_dict(data)
+    except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError):
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return Script.from_dict(data)
 
 
 def delete_script(script_id: str) -> bool:
     ensure_scripts_dir()
-    path = _script_path(script_id)
+    try:
+        path = _script_path(script_id)
+    except ValueError:
+        return False
     if path.exists():
         path.unlink()
         return True
@@ -2092,16 +2284,22 @@ def create_scenario(
 
 def load_scenario(scenario_id: str) -> Scenario | None:
     ensure_scenarios_dir()
-    path = _scenario_path(scenario_id)
-    if not path.exists():
+    try:
+        path = _scenario_path(scenario_id)
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return Scenario.from_dict(data)
+    except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError):
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return Scenario.from_dict(data)
 
 
 def delete_scenario(scenario_id: str) -> bool:
     ensure_scenarios_dir()
-    path = _scenario_path(scenario_id)
+    try:
+        path = _scenario_path(scenario_id)
+    except ValueError:
+        return False
     if path.exists():
         path.unlink()
         return True
@@ -2287,15 +2485,21 @@ def save_story(story: Story) -> Story:
 
 
 def load_story(story_id: str) -> Story | None:
-    path = _story_path(story_id)
-    if not path.exists():
+    try:
+        path = _story_path(story_id)
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return Story.from_dict(data)
+    except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError):
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    return Story.from_dict(data)
 
 
 def delete_story(story_id: str) -> bool:
-    path = _story_path(story_id)
+    try:
+        path = _story_path(story_id)
+    except ValueError:
+        return False
     if path.exists():
         path.unlink()
         return True
@@ -2369,6 +2573,79 @@ def create_story_from_scenario(
         if scenario
         else []
     )
+    resolved_mc_title: str | None = None
+
+    world_desc = ""
+    if scenario and scenario.scenario_type == "multiple_choice" and scenario.choices:
+        chain = _resolve_choice_chain(scenario.choices, choice_path=choice_path, choice_id=choice_id)
+        for node in chain:
+            if str(node.get("opening") or "").strip():
+                raw_opening = str(node["opening"])
+            if str(node.get("plot_essentials") or "").strip():
+                extra_plot_parts.append(str(node["plot_essentials"]).strip())
+            if str(node.get("ai_instructions") or "").strip():
+                eff_ai_instructions = str(node["ai_instructions"])
+            if str(node.get("story_summary") or "").strip():
+                eff_story_summary = str(node["story_summary"])
+            if str(node.get("authors_note") or "").strip():
+                eff_authors_note = str(node["authors_note"])
+            if node.get("third_person") is not None:
+                eff_third_person = bool(node["third_person"])
+            if str(node.get("character_name") or "").strip():
+                eff_char_name = str(node["character_name"])
+            if isinstance(node.get("story_cards"), list) and len(node["story_cards"]) > 0:
+                for raw_c in node["story_cards"]:
+                    if not isinstance(raw_c, dict):
+                        continue
+                    child_card = StoryCard.from_dict(raw_c)
+                    child_sig = (child_card.title.strip().lower(), child_card.keys.strip().lower())
+                    replaced = False
+                    for idx, existing_card in enumerate(eff_cards_raw):
+                        existing_sig = (
+                            existing_card.title.strip().lower(),
+                            existing_card.keys.strip().lower(),
+                        )
+                        if (child_card.id and existing_card.id == child_card.id) or (
+                            child_sig != ("", "") and existing_sig == child_sig
+                        ):
+                            eff_cards_raw[idx] = child_card
+                            replaced = True
+                            break
+                    if not replaced:
+                        eff_cards_raw.append(child_card)
+            if node.get("builtin_script") and any(
+                str(node["builtin_script"].get(k) or "").strip()
+                for k in ("input", "context", "output")
+            ):
+                story_builtin_script = _normalize_builtin_script(node["builtin_script"])
+            if node.get("attached_scripts"):
+                seen_sids = {x["script_id"] for x in story_attached_scripts}
+                for item in _normalize_attached_scripts(node["attached_scripts"]):
+                    if len(story_attached_scripts) >= 10:
+                        break
+                    if item["script_id"] not in seen_sids:
+                        story_attached_scripts.append(item)
+                        seen_sids.add(item["script_id"])
+            lbl = str(node.get("label") or "").strip()
+            if lbl and lbl != "Option":
+                resolved_mc_title = lbl
+    elif scenario and scenario.scenario_type == "character_creator":
+        if quickstart:
+            if not str(answers.get("character.name") or "").strip():
+                answers["character.name"] = random.choice(_QUICKSTART_NAMES)
+            if not str(answers.get("character.gender") or "").strip():
+                answers["character.gender"] = random.choice(_QUICKSTART_GENDERS)
+            if not selected_card_ids and scenario.story_cards:
+                cc_pool = [c for c in scenario.story_cards if c.use_for_character_creation] or scenario.story_cards
+                by_cat: dict[str, list[StoryCard]] = {}
+                for c in cc_pool:
+                    cat = (c.card_type or "Custom").strip().lower()
+                    by_cat.setdefault(cat, []).append(c)
+                selected_card_ids = [random.choice(group).id for group in by_cat.values()]
+        # Character Creator displays world description before the AI-generated starting prompt.
+        world_desc = apply_placeholders(raw_opening, answers).strip()
+        raw_opening = ""
+
     if enable_inner_self or enable_auto_cards:
         target_script = (
             ensure_community_script("inner_self", include_ac=bool(enable_auto_cards))
@@ -2394,58 +2671,6 @@ def create_story_from_scenario(
         if not any(s.get("script_id") == target_script.id for s in story_attached_scripts):
             if len(story_attached_scripts) < 10:
                 story_attached_scripts.append({"script_id": target_script.id, "enabled": True})
-    resolved_mc_title: str | None = None
-
-    world_desc = ""
-    if scenario and scenario.scenario_type == "multiple_choice" and scenario.choices:
-        chain = _resolve_choice_chain(scenario.choices, choice_path=choice_path, choice_id=choice_id)
-        for node in chain:
-            if str(node.get("opening") or "").strip():
-                raw_opening = str(node["opening"])
-            if str(node.get("plot_essentials") or "").strip():
-                extra_plot_parts.append(str(node["plot_essentials"]).strip())
-            if str(node.get("ai_instructions") or "").strip():
-                eff_ai_instructions = str(node["ai_instructions"])
-            if str(node.get("story_summary") or "").strip():
-                eff_story_summary = str(node["story_summary"])
-            if str(node.get("authors_note") or "").strip():
-                eff_authors_note = str(node["authors_note"])
-            if node.get("third_person") is not None:
-                eff_third_person = bool(node["third_person"])
-            if str(node.get("character_name") or "").strip():
-                eff_char_name = str(node["character_name"])
-            if isinstance(node.get("story_cards"), list) and len(node["story_cards"]) > 0:
-                eff_cards_raw = [StoryCard.from_dict(c) for c in node["story_cards"] if isinstance(c, dict)]
-            if node.get("builtin_script") and any(
-                str(node["builtin_script"].get(k) or "").strip()
-                for k in ("input", "context", "output")
-            ):
-                story_builtin_script = _normalize_builtin_script(node["builtin_script"])
-            if node.get("attached_scripts"):
-                seen_sids = {x["script_id"] for x in story_attached_scripts}
-                for item in _normalize_attached_scripts(node["attached_scripts"]):
-                    if item["script_id"] not in seen_sids:
-                        story_attached_scripts.append(item)
-                        seen_sids.add(item["script_id"])
-            lbl = str(node.get("label") or "").strip()
-            if lbl and lbl != "Option":
-                resolved_mc_title = lbl
-    elif scenario and scenario.scenario_type == "character_creator":
-        # Character Creator displays world description before the AI-generated starting prompt.
-        world_desc = apply_placeholders(raw_opening, answers).strip()
-        raw_opening = ""
-        if quickstart:
-            if not str(answers.get("character.name") or "").strip():
-                answers["character.name"] = random.choice(_QUICKSTART_NAMES)
-            if not str(answers.get("character.gender") or "").strip():
-                answers["character.gender"] = random.choice(_QUICKSTART_GENDERS)
-            if not selected_card_ids and scenario.story_cards:
-                cc_pool = [c for c in scenario.story_cards if c.use_for_character_creation] or scenario.story_cards
-                by_cat: dict[str, list[StoryCard]] = {}
-                for c in cc_pool:
-                    cat = (c.card_type or "Custom").strip().lower()
-                    by_cat.setdefault(cat, []).append(c)
-                selected_card_ids = [random.choice(group).id for group in by_cat.values()]
 
     resolved_opening = apply_placeholders(raw_opening, answers).strip()
     story_id = uuid.uuid4().hex[:12]

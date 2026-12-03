@@ -75,6 +75,8 @@ from harness import (
     save_story,
     trim_incomplete_sentence,
     undo_story,
+    url_origin,
+    validate_llm_url,
 )
 from script_runner import run_js_hook
 
@@ -121,6 +123,26 @@ def _llm_headers(api_key: str = "") -> dict[str, str]:
     return headers
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            validate_llm_url(newurl)
+        except ValueError as e:
+            raise urllib.error.URLError(str(e)) from e
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and url_origin(newurl) != url_origin(req.full_url):
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+_SAFE_URL_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+
+
+def _safe_urlopen(req: urllib.request.Request, timeout: float = 3.0):
+    validate_llm_url(req.full_url)
+    return _SAFE_URL_OPENER.open(req, timeout=timeout)
+
+
 def _is_llama_cpp(cfg: dict[str, Any]) -> bool:
     ptype = str(cfg.get("provider_type") or "auto")
     if ptype == "llama_cpp":
@@ -153,7 +175,7 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
             headers=_llm_headers(str(cfg.get("api_key") or "")),
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
+        with _safe_urlopen(req, timeout=2.0) as resp:
             mdata = json.loads(resp.read().decode("utf-8", errors="replace"))
             ids = [str(m.get("id")) for m in (mdata.get("data") or []) if m.get("id")]
             if ids:
@@ -251,7 +273,7 @@ SERVE_SCRIPT = _resolve_serve_script()
 APP_HOST = os.environ.get("HOST", "127.0.0.1")
 APP_PORT = int(os.environ.get("PORT", "7860"))
 
-_llm_lock = threading.Lock()
+_llm_lock = threading.RLock()
 _llm_proc: subprocess.Popen[bytes] | None = None
 _story_locks: dict[str, threading.Lock] = {}
 _story_locks_guard = threading.Lock()
@@ -327,7 +349,7 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
     for path in ("/props", "/slots"):
         try:
             req = urllib.request.Request(f"{base}{path}", headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with _safe_urlopen(req, timeout=1.5) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
         except Exception:
             continue
@@ -472,7 +494,7 @@ def check_llm_status() -> dict[str, Any]:
     if probe_health:
         try:
             req = urllib.request.Request(f"{active_url}/health", method="GET")
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with _safe_urlopen(req, timeout=1.5) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 data = json.loads(body) if body.strip() else {}
                 status_val = data.get("status", "ok")
@@ -511,7 +533,7 @@ def check_llm_status() -> dict[str, Any]:
             headers=_llm_headers(api_key),
             method="GET",
         )
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
+        with _safe_urlopen(req, timeout=3.0) as resp:
             mdata = json.loads(resp.read().decode("utf-8", errors="replace"))
             models = _cache_models_payload(active_url, mdata)
             status_info["available_models"] = models[:100]
@@ -591,25 +613,28 @@ def start_llm_server() -> dict[str, Any]:
             "status": status,
         }
 
+    already_starting = False
     with _llm_lock:
         if _llm_proc is not None and _llm_proc.poll() is None:
-            return {
-                "started": False,
-                "message": "LLM server process is already starting",
-                "status": check_llm_status(),
-            }
+            already_starting = True
+        else:
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            log_path = LOGS_DIR / "llama-server.log"
+            with open(log_path, "ab") as log_file:
+                _llm_proc = subprocess.Popen(
+                    ["bash", str(SERVE_SCRIPT)],
+                    cwd=str(SERVE_SCRIPT.parent),
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
 
-        LOGS_DIR.mkdir(parents=True, exist_ok=True)
-        log_path = LOGS_DIR / "llama-server.log"
-        log_file = open(log_path, "ab")
-        _llm_proc = subprocess.Popen(
-            ["bash", str(SERVE_SCRIPT)],
-            cwd=str(SERVE_SCRIPT.parent),
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        log_file.close()
+    if already_starting:
+        return {
+            "started": False,
+            "message": "LLM server process is already starting",
+            "status": check_llm_status(),
+        }
 
     return {
         "started": True,
@@ -852,7 +877,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/llm/config":
-            saved = save_endpoint_config(body)
+            try:
+                saved = save_endpoint_config(body)
+            except ValueError as e:
+                self._send_error_json(400, str(e))
+                return
             saved_url = str(saved.get("llm_url") or "").rstrip("/")
             _discovered_models_cache.pop(saved_url, None)
             _discovered_max_ctx_cache.pop(saved_url, None)
@@ -868,22 +897,36 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/llm/models":
             cur = _active_endpoint()
-            probe_url = str(body.get("llm_url") or cur.get("llm_url") or LLM_URL).strip().rstrip("/")
+            raw_probe = str(body.get("llm_url") or cur.get("llm_url") or LLM_URL).strip().rstrip("/")
+            try:
+                probe_url = validate_llm_url(raw_probe)
+            except ValueError as e:
+                self._send_error_json(400, str(e))
+                return
             typed_key = str(body.get("api_key") or "").strip()
-            use_key = typed_key or ("" if body.get("clear_api_key") else str(cur.get("api_key") or ""))
+            same_origin = url_origin(probe_url) == url_origin(str(cur.get("llm_url") or ""))
+            if typed_key:
+                use_key = typed_key
+            elif not body.get("clear_api_key") and same_origin:
+                use_key = str(cur.get("api_key") or "")
+            else:
+                use_key = ""
             try:
                 req = urllib.request.Request(
                     _v1_url(probe_url, "/models"),
                     headers=_llm_headers(use_key),
                     method="GET",
                 )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                with _safe_urlopen(req, timeout=4.0) as resp:
                     mdata = json.loads(resp.read().decode("utf-8", errors="replace"))
-                    models = [str(m.get("id")) for m in (mdata.get("data") or []) if m.get("id")]
-                    _discovered_models_cache[probe_url] = models
+                    models = _cache_models_payload(probe_url, mdata)
                     self._send_json(200, {"models": models[:100]})
-            except Exception as e:
-                self._send_error_json(502, f"Could not fetch models from {probe_url}: {e}")
+            except urllib.error.HTTPError as e:
+                self._send_error_json(502, f"Could not fetch models from {probe_url}: HTTP {e.code}")
+            except urllib.error.URLError:
+                self._send_error_json(502, f"Could not fetch models from {probe_url}: Connection failed")
+            except Exception:
+                self._send_error_json(502, f"Could not fetch models from {probe_url}: Could not fetch models")
             return
 
         if path == "/api/scripts/test":
@@ -1252,13 +1295,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
 
         if not self._check_csrf_and_auth():
-            return
-
-        if parts == ["api", "settings"]:
-            raw_settings = body.get("settings") if isinstance(body.get("settings"), dict) else body
-            merged = {**asdict(load_default_settings()), **raw_settings}
-            saved = save_default_settings(StorySettings.from_dict(merged))
-            self._send_json(200, {"settings": asdict(saved)})
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scripts":

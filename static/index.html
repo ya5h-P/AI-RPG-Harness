@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
     <meta name="theme-color" content="#000000" />
     <title>AI RPG Harness</title>
@@ -52,6 +52,8 @@
         </div>
       </header>
 
+      <div id="error-banner" class="error-banner hidden" role="alert" aria-live="assertive" title="Click to dismiss"></div>
+
       <div class="workspace">
         <!-- Main Home Page: Adventures & Scenarios Tabs -->
         <section id="home-view" class="home-view">
@@ -92,7 +94,6 @@
           </div>
 
           <div id="script-message-banner" class="script-message-banner hidden"></div>
-          <div id="error-banner" class="error-banner hidden"></div>
           <div id="segment-action-bar" class="segment-action-bar hidden"></div>
 
           <section class="composer">

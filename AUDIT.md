@@ -49,121 +49,121 @@
 
 ### Backend & Security
 
-- [ ] **SSRF & stored API key exfiltration via `/api/llm/models` and `/api/llm/config`**
+- [x] **SSRF & stored API key exfiltration via `/api/llm/models` and `/api/llm/config`**
   - **Locations:** `server.py:147-153, 314-325, 464-508, 804-837, 1705-1718`; `harness.py:380-385`
   - **Issue:** `POST /api/llm/models` and `POST /api/llm/config` automatically forward the stored `api_key` in `Authorization: Bearer` to any newly supplied `llm_url` when `api_key` and `clear_api_key` are omitted. `urllib.request.urlopen` also performs unvalidated requests with no scheme allowlist (`http`/`https`), redirect checks, or metadata-IP blocking (`169.254.169.254`), returning raw errors.
   - **Fix:** Never forward a stored `api_key` when `llm_url` origin (`scheme://host:port`) changes unless explicitly re-entered; restrict `llm_url` to `http`/`https` and block link-local/metadata IPs where appropriate.
 
-- [ ] **Permanent deadlock in `start_llm_server()`**
+- [x] **Permanent deadlock in `start_llm_server()`**
   - **Locations:** `server.py:250, 459, 563-565, 587-593`
   - **Issue:** Non-reentrant `_llm_lock` (`threading.Lock`) is held at `587` while calling `check_llm_status()` (`592`), which calls `_is_managed_proc_alive()` (`459`), which tries to acquire `_llm_lock` (`565`), permanently hanging all subsequent `/api/llm/status` and `/api/llm/start` requests.
   - **Fix:** Release `_llm_lock` before calling `check_llm_status()` (or switch `_llm_lock` to `threading.RLock()`).
 
-- [ ] **Unhandled `NameError` crash on `DELETE /api/settings`**
+- [x] **Unhandled `NameError` crash on `DELETE /api/settings`**
   - **Location:** `server.py:1188-1197`
   - **Issue:** `do_DELETE` contains a copy-pasted block from `do_PATCH` (`if parts == ["api", "settings"]:`) referencing undefined `body`.
   - **Fix:** Remove the broken `DELETE /api/settings` branch (or implement a proper reset-to-defaults handler without `body`).
 
-- [ ] **Script sandbox & request body memory exhaustion (DoS)**
+- [x] **Script sandbox & request body memory exhaustion (DoS)**
   - **Locations:** `script_runner.py:12, 18-23, 218-220, 299-305`; `server.py:642-649`
   - **Issue:** `script_runner.py` spawns `node` with no `--max-old-space-size`, no cap on `logs` array, and unbounded `capture_output=True`; `_read_json_body()` reads arbitrary `Content-Length` into memory with no size limit.
   - **Fix:** Pass `--max-old-space-size=128` to Node, cap `logs`/stdout sizes, and enforce a max request body limit (e.g. 10 MB -> `413 Payload Too Large`) in `_read_json_body()`.
 
 ### Core Engine (`harness.py`)
 
-- [ ] **`resolve_context_limit` treats `max_context_limit < 1024` as 2,000,000**
+- [x] **`resolve_context_limit` treats `max_context_limit < 1024` as 2,000,000**
   - **Location:** `harness.py:182-192`
   - **Issue:** Line `189` checks `if max_context_limit is not None and int(max_context_limit) >= 1024 else MAX_FALLBACK_CONTEXT_LENGTH`, so a smaller reported limit silently expands to `2_000_000`.
   - **Fix:** Use `int(max_context_limit)` whenever `max_context_limit is not None and int(max_context_limit) > 0`.
 
-- [ ] **Character Creator `quickstart=True` leaves `${character.name}` / `${character.gender}` unsubstituted in `world_description`**
+- [x] **Character Creator `quickstart=True` leaves `${character.name}` / `${character.gender}` unsubstituted in `world_description`**
   - **Location:** `harness.py:2361-2377`
   - **Issue:** `world_desc = apply_placeholders(raw_opening, answers).strip()` (`2363`) runs before `if quickstart:` sets `answers["character.name"]` and `answers["character.gender"]` (`2365-2369`).
   - **Fix:** Populate `quickstart` defaults before computing `world_desc`.
 
-- [ ] **Multiple Choice child nodes overwrite inherited `story_cards` & bypass community script deduplication**
+- [x] **Multiple Choice child nodes overwrite inherited `story_cards` & bypass community script deduplication**
   - **Location:** `harness.py:2300-2357`
   - **Issue:** Child node `story_cards` replace all root/parent `eff_cards_raw` (`2345-2346`), and `enable_inner_self` / `enable_auto_cards` deduplication runs (`2300-2324`) before choice-node `attached_scripts` are appended (`2352-2357`, which also lacks the 10-script cap).
   - **Fix:** Merge choice-node `story_cards` into `eff_cards_raw` (deduplicating), enforce the 10-script cap, and run community script reconciliation after resolving choice-node scripts.
 
-- [ ] **Undo / Redo / Erase / Erase-to-Here desync `last_summarized_count`, `last_memory_bank_count`, and `memories`**
+- [x] **Undo / Redo / Erase / Erase-to-Here desync `last_summarized_count`, `last_memory_bank_count`, and `memories`**
   - **Location:** `harness.py:1110-1140, 1165-1177`
   - **Issue:** Undoing or erasing segments never adjusts `last_summarized_count`, `last_memory_bank_count`, or `story.memories`, stalling future summarization/memory extraction and leaving memories from erased segments (`end_idx > len(story.segments)`) active.
   - **Fix:** Clamp `last_summarized_count` / `last_memory_bank_count` (or snapshot them in undo/redo) and prune memories whose `end_idx > len(story.segments)`.
 
-- [ ] **Context scripts duplicate `Plot Essentials` and flatten multi-turn history roles**
+- [x] **Context scripts duplicate `Plot Essentials` and flatten multi-turn history roles**
   - **Location:** `harness.py:1651-1682`
   - **Issue:** `full_ctx` prepends `mem_prefix = used_plot + "\n\n"` even though `used_plot` is already in `messages[0]`. When a context script modifies `full_ctx` (non-wholesale), lines `1678-1681` keep `messages[0]` and dump all history into one `user` message.
   - **Fix:** Strip `mem_prefix` back out (or update `messages[0]`'s Plot Essentials section) and preserve `user`/`assistant` turn boundaries unless wholesale replacement occurred.
 
-- [ ] **`load_story`, `load_scenario`, `load_script`, and `from_dict` crash on corrupt JSON or explicit `null` fields**
+- [x] **`load_story`, `load_scenario`, `load_script`, and `from_dict` crash on corrupt JSON or explicit `null` fields**
   - **Locations:** `harness.py:165, 232, 239-245, 460-462, 694, 788-791, 802, 1267, 1905-1911, 2019-2025, 2217-2222`
   - **Issue:** `load_*` functions do not catch `JSONDecodeError`, `KeyError`, `TypeError`, or `_safe_id` `ValueError` (one corrupt attached script breaks every turn of stories referencing it). `from_dict` methods raise `TypeError` when JSON keys are explicitly `null`.
   - **Fix:** Handle corrupt/invalid files gracefully in `load_*` and guard against `None` in `from_dict` (`data.get("x") if data.get("x") is not None else default`, `data.get("list") or []`).
 
-- [ ] **`find_triggered_story_cards` `dropped_cards` compares mismatched scan windows**
+- [x] **`find_triggered_story_cards` `dropped_cards` compares mismatched scan windows**
   - **Locations:** `harness.py:1060-1061, 1445-1447`
   - **Issue:** Unbounded check scans `scan_segments=4`, while budgeted check expands `scan_segments` to `cards_budget // 100` when `cards_budget > 500`, making `dropped_cards` inaccurate.
   - **Fix:** Pass the same `scan_segments` to both calls or return `(selected, dropped_count)` from one call.
 
 ### Frontend UI, UX & Features
 
-- [ ] **CSS cascade bug breaks mobile (`<=720px`) Home layout**
+- [x] **CSS cascade bug breaks mobile (`<=720px`) Home layout**
   - **Location:** `static/style.css:2708-2737` vs `2740-2801`
   - **Issue:** Base desktop `.home-view`, `.home-toolbar`, `.home-tabs`, `.home-tab`, `.home-actions`, and `.home-grid` rules appear *after* `@media (max-width: 720px)` with equal specificity, overriding all mobile Home rules.
   - **Fix:** Move the base `.home-*` styles above `@media (max-width: 720px)`.
 
-- [ ] **`.error-banner` and `.script-message-banner` overflow horizontally on `< 820px` viewports**
+- [x] **`.error-banner` and `.script-message-banner` overflow horizontally on `< 820px` viewports**
   - **Location:** `static/style.css:798-808, 1724-1735`
   - **Issue:** Combining `width: 100%` with `margin: 0 24px 8px` makes the outer box 48px wider than the stage/viewport, clipping left/right edges on mobile.
   - **Fix:** Use `width: calc(100% - 48px); max-width: 772px; margin: 0 auto 8px;` (and `calc(100% - 24px)` on `<=720px`).
 
-- [ ] **`.chip-btn.active` has no CSS styling**
+- [x] **`.chip-btn.active` has no CSS styling**
   - **Locations:** `static/style.css:1243-1258`; `static/index.html:738-739`; `static/app.js:1934, 2399-2400`
   - **Issue:** Context Viewer mode tabs (`#btn-context-next`, `#btn-context-last`) and Character Creator gender presets toggle `.active` on `.chip-btn`, but no `.chip-btn.active` rule exists.
   - **Fix:** Add `.chip-btn.active { border-color: var(--accent); color: var(--accent-strong); background: rgba(217, 155, 82, 0.14); }`.
 
-- [ ] **Global `#error-banner` is invisible on Home view and covered by the mobile Settings drawer**
+- [x] **Global `#error-banner` is invisible on Home view and covered by the mobile Settings drawer**
   - **Locations:** `static/index.html:95`; `static/app.js:256-264, 3368, 4052, 4085-4087`
   - **Issue:** `#error-banner` lives inside `#stage-view` (`.hidden` on Home), so Home/startup/Play Setup errors are never displayed, and the full-width mobile drawer (`z-index: 20`) covers it.
   - **Fix:** Move `#error-banner` (or add a fixed toast/alert banner with high `z-index` and `role="alert"`) to `.app-shell` outside `#stage-view`.
 
-- [ ] **Destructive Delete & Card Import overwrite actions have no confirmation**
+- [x] **Destructive Delete & Card Import overwrite actions have no confirmation**
   - **Locations:** `static/app.js:1305-1308, 1605-1612, 2439-2448, 3420-3438`
   - **Issue:** Adventure Delete, Scenario Delete, and Story Card JSON Import (which replaces all existing cards) execute immediately without confirmation or undo.
   - **Fix:** Add confirmation before deleting adventures/scenarios or overwriting non-empty Story Cards on import.
 
-- [ ] **Pinch-to-zoom is globally disabled (WCAG 1.4.4 violation)**
+- [x] **Pinch-to-zoom is globally disabled (WCAG 1.4.4 violation)**
   - **Locations:** `static/index.html:7`; `static/app.js:3-16`
   - **Issue:** `maximum-scale=1.0, user-scalable=no` plus global `gesture*` and multi-touch `touchstart`/`touchmove` `preventDefault()` listeners block accessibility zoom on mobile.
   - **Fix:** Remove `maximum-scale=1.0, user-scalable=no` and the global pinch-blocking listeners.
 
-- [ ] **No `Escape` key support to close modals, drawer, or inline bars**
+- [x] **No `Escape` key support to close modals, drawer, or inline bars**
   - **Location:** `static/app.js:3145-3159`
   - **Issue:** Pressing `Escape` does not dismiss any of the 6 modals, `#drawer-settings`, `#retry-changes-bar`, or inline segment edit mode.
   - **Fix:** Handle `Escape` globally to close the topmost open modal/drawer/bar.
 
-- [ ] **`setMode()` / `updateModeUI()` never calls `updateControlsState()`, desyncing `+ Add` in `guide` mode**
+- [x] **`setMode()` / `updateModeUI()` never calls `updateControlsState()`, desyncing `+ Add` in `guide` mode**
   - **Locations:** `static/app.js:278-299, 314`; `server.py:1370`
   - **Issue:** Switching to `Guide` leaves `#btn-add-only` enabled (sending `mode: "guide"` to `/append`, returning HTTP 400); switching back from `Guide` after a turn can leave `#btn-add-only` stuck disabled.
   - **Fix:** Call `updateControlsState()` at the end of `updateModeUI()` or `setMode()`.
 
-- [ ] **Imported scenarios populate `#scenario-modal` without opening it + shallow-copy choices & null-deref**
+- [x] **Imported scenarios populate `#scenario-modal` without opening it + shallow-copy choices & null-deref**
   - **Location:** `static/app.js:3603-3629`
   - **Issue:** `applyImportedScenarioToEditor(sc)` hides `#import-modal` and populates `#scenario-modal` fields, but never calls `openScenarioModal()`. It also shallow-copies `sc.choices` (mutating nested sub-choices in `state.scenarios` on Cancel) and reads `sc.story_cards.length` without a null guard.
   - **Fix:** Call `loadScenarioIntoEditor(sc)` + `openScenarioModal()` and guard `(sc.story_cards || []).length`.
 
-- [ ] **Rapid Undo / Redo / Erase / Delete-Segment / Retry-Cycle clicks lack concurrency locks & error handling**
+- [x] **Rapid Undo / Redo / Erase / Delete-Segment / Retry-Cycle clicks lack concurrency locks & error handling**
   - **Locations:** `static/app.js:871-883, 917-936, 965, 977, 1091-1093, 2450-2478, 3164-3173, 3205-3225`
   - **Issue:** Concurrent POST mutations resolve out of order, `delBtn`/`eraseBtn` don't check `state.isGenerating`, and missing `try/catch` blocks produce unhandled promise rejections.
   - **Fix:** Add an in-flight mutation guard (`state.isMutating`), check `state.currentStory?.id === targetId`, and wrap handlers in `try/catch` calling `showError(err.message)`.
 
-- [ ] **Endpoint modal: `epClearKeyFlag` not reset when typing a new key, and stale `epModelInput` persists across Base URI edits**
+- [x] **Endpoint modal: `epClearKeyFlag` not reset when typing a new key, and stale `epModelInput` persists across Base URI edits**
   - **Locations:** `static/app.js:3952-3957, 3974-3981, 4009-4016`; `harness.py:380-385`
   - **Issue:** Typing a new API key after clicking "Clear" leaves `epClearKeyFlag = true`, causing `harness.py:380` to clear the new key on Save; changing Base URI leaves the previous endpoint's hidden `epModelInput` value intact.
   - **Fix:** Reset `epClearKeyFlag = false` on `epKeyInput` `input` when non-empty, and clear `epModelInput.value` / reset `#ep-model-static` on `epUrlInput` `input`.
 
-- [ ] **SSE client edge cases: un-flushed tail buffer, stale state on SSE `error`, and Stop/Abort race with server save**
+- [x] **SSE client edge cases: un-flushed tail buffer, stale state on SSE `error`, and Stop/Abort race with server save**
   - **Locations:** `static/app.js:2650-2689`; `server.py:1622-1625, 1769-1844`
   - **Issue:** `decoder.decode()` (final flush) and trailing `buffer` lines without `\n` are ignored at EOF; SSE `error` after `user_segment`/`story_sync` leaves client `undo_stack` stale; `AbortError` immediately `GET`s the story before the server detects `BrokenPipeError` and persists partial text.
   - **Fix:** Flush `decoder.decode()` + remaining `buffer` on EOF, sync story state on SSE `error`, and retain/re-sync partial text after abort settles.
