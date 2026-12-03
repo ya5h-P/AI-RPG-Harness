@@ -312,6 +312,12 @@
 - [ ] **Overlapping `pollLlmStatus()` intervals if server responds slowly** (`app.js:3058-3069, 4082`)
 - [ ] **Minor UX polish: silent 10-script cap / empty script dropdown feedback, blank Home grids during initial load, blocking `window.prompt()` for Character Name, and 12 `<button>` tags missing `type="button"`** (`app.js:989-992, 3493, 3501`; `index.html:20, 34, 37, 46, 49, 78-84, 199, 559, 736, 754, 798, 856, 902`)
 
+### Documentation (`README.md`)
+
+- [ ] **Document new security hardening under `Security & Trust Model`** (`README.md:275-278`): mention same-origin CSRF protection, SSRF/redirect hardening (blocking link-local/cloud metadata URLs and scoping saved API keys to their origin), and `128 MB` / `8 MB` I/O caps on the Node.js script runner (while keeping the `vm` trust warning).
+- [ ] **Document `Escape` key shortcut in `How to Play`** (`README.md:164-179`): note that `Escape` closes open modals, the Settings drawer, the Retry-with-changes bar, and inline editing.
+- [ ] **Fix per-message action wording** (`README.md:43, 179`): update *"Hover over a message on desktop"* to reflect clicking/tapping a message to open the action bar.
+
 ---
 
 ## Test Coverage Gaps (`test_harness.py`)
