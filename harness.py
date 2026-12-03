@@ -7,6 +7,8 @@ import os
 import random
 import re
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.request
 import uuid
@@ -253,27 +255,75 @@ class StorySettings:
         )
 
 
+_SETTINGS_LOCK = threading.RLock()
+_ENTITY_LOCK_GUARD = threading.Lock()
+_SCRIPT_LOCKS: dict[str, threading.RLock] = {}
+_SCENARIO_LOCKS: dict[str, threading.RLock] = {}
+
+
+def get_script_lock(script_id: str) -> threading.RLock:
+    with _ENTITY_LOCK_GUARD:
+        lock = _SCRIPT_LOCKS.get(script_id)
+        if lock is None:
+            lock = threading.RLock()
+            _SCRIPT_LOCKS[script_id] = lock
+        return lock
+
+
+def get_scenario_lock(scenario_id: str) -> threading.RLock:
+    with _ENTITY_LOCK_GUARD:
+        lock = _SCENARIO_LOCKS.get(scenario_id)
+        if lock is None:
+            lock = threading.RLock()
+            _SCENARIO_LOCKS[scenario_id] = lock
+        return lock
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a unique temp file in the target directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_name = tf.name
+            tf.write(text)
+            tf.flush()
+        os.replace(tmp_name, path)
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
 def _settings_file() -> Path:
     return STORIES_DIR.parent / "settings.json"
 
 
 def _read_settings_doc() -> dict[str, Any]:
-    p = _settings_file()
-    if not p.exists():
-        return {}
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with _SETTINGS_LOCK:
+        p = _settings_file()
+        if not p.exists():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def _write_settings_doc(doc: dict[str, Any]) -> None:
-    p = _settings_file()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    tmp.replace(p)
+    with _SETTINGS_LOCK:
+        _atomic_write_text(_settings_file(), json.dumps(doc, indent=2))
 
 
 def load_default_settings() -> StorySettings:
@@ -284,13 +334,14 @@ def load_default_settings() -> StorySettings:
 
 def save_default_settings(settings: StorySettings) -> StorySettings:
     """Persist user default AI settings atomically to settings.json (preserving endpoint config)."""
-    doc = _read_settings_doc()
-    endpoint = doc.get("endpoint")
-    new_doc = asdict(settings)
-    if isinstance(endpoint, dict):
-        new_doc["endpoint"] = endpoint
-    _write_settings_doc(new_doc)
-    return settings
+    with _SETTINGS_LOCK:
+        doc = _read_settings_doc()
+        endpoint = doc.get("endpoint")
+        new_doc = asdict(settings)
+        if isinstance(endpoint, dict):
+            new_doc["endpoint"] = endpoint
+        _write_settings_doc(new_doc)
+        return settings
 
 
 def default_endpoint_config() -> dict[str, Any]:
@@ -353,65 +404,66 @@ def load_endpoint_config() -> dict[str, Any]:
 
 def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Persist active LLM endpoint & saved presets atomically to settings.json."""
-    cur = load_endpoint_config()
-    presets = _normalize_presets(cfg["presets"]) if "presets" in cfg else list(cur["presets"])
+    with _SETTINGS_LOCK:
+        cur = load_endpoint_config()
+        presets = _normalize_presets(cfg["presets"]) if "presets" in cfg else list(cur["presets"])
 
-    delete_id = str(cfg.get("delete_preset_id") or "").strip()
-    if delete_id:
-        presets = [p for p in presets if p["id"] != delete_id]
+        delete_id = str(cfg.get("delete_preset_id") or "").strip()
+        if delete_id:
+            presets = [p for p in presets if p["id"] != delete_id]
 
-    activate_id = str(cfg.get("activate_preset_id") or "").strip()
-    if activate_id:
-        match = next((p for p in presets if p["id"] == activate_id), None)
-        if match:
-            cfg = {
-                **cfg,
-                "llm_url": match["llm_url"],
-                "model": match["model"],
-                "provider_type": match["provider_type"],
-                "api_key": match["api_key"],
-                "clear_api_key": not bool(match["api_key"]),
+        activate_id = str(cfg.get("activate_preset_id") or "").strip()
+        if activate_id:
+            match = next((p for p in presets if p["id"] == activate_id), None)
+            if match:
+                cfg = {
+                    **cfg,
+                    "llm_url": match["llm_url"],
+                    "model": match["model"],
+                    "provider_type": match["provider_type"],
+                    "api_key": match["api_key"],
+                    "clear_api_key": not bool(match["api_key"]),
+                }
+
+        url = str(cfg.get("llm_url") or cur["llm_url"]).strip().rstrip("/") or cur["llm_url"]
+        ptype = str(cfg.get("provider_type") or cur["provider_type"]).strip()
+        if ptype not in ("auto", "llama_cpp", "openai_compat"):
+            ptype = "auto"
+        if cfg.get("clear_api_key"):
+            api_key = ""
+        elif "api_key" in cfg and str(cfg["api_key"]).strip():
+            api_key = str(cfg["api_key"]).strip()
+        else:
+            api_key = cur["api_key"]
+        model = str(cfg["model"]).strip() if "model" in cfg else cur["model"]
+
+        preset_name = str(cfg.get("save_preset_name") or "").strip()
+        if preset_name:
+            existing = next((p for p in presets if p["name"].lower() == preset_name.lower()), None)
+            entry = {
+                "id": existing["id"] if existing else uuid.uuid4().hex[:8],
+                "name": preset_name,
+                "llm_url": url,
+                "model": model,
+                "provider_type": ptype,
+                "api_key": api_key,
             }
+            if existing:
+                presets = [entry if p["id"] == existing["id"] else p for p in presets]
+            else:
+                presets.append(entry)
 
-    url = str(cfg.get("llm_url") or cur["llm_url"]).strip().rstrip("/") or cur["llm_url"]
-    ptype = str(cfg.get("provider_type") or cur["provider_type"]).strip()
-    if ptype not in ("auto", "llama_cpp", "openai_compat"):
-        ptype = "auto"
-    if cfg.get("clear_api_key"):
-        api_key = ""
-    elif "api_key" in cfg and str(cfg["api_key"]).strip():
-        api_key = str(cfg["api_key"]).strip()
-    else:
-        api_key = cur["api_key"]
-    model = str(cfg["model"]).strip() if "model" in cfg else cur["model"]
-
-    preset_name = str(cfg.get("save_preset_name") or "").strip()
-    if preset_name:
-        existing = next((p for p in presets if p["name"].lower() == preset_name.lower()), None)
-        entry = {
-            "id": existing["id"] if existing else uuid.uuid4().hex[:8],
-            "name": preset_name,
+        saved = {
             "llm_url": url,
+            "api_key": api_key,
             "model": model,
             "provider_type": ptype,
-            "api_key": api_key,
+            "presets": presets,
         }
-        if existing:
-            presets = [entry if p["id"] == existing["id"] else p for p in presets]
-        else:
-            presets.append(entry)
-
-    saved = {
-        "llm_url": url,
-        "api_key": api_key,
-        "model": model,
-        "provider_type": ptype,
-        "presets": presets,
-    }
-    doc = _read_settings_doc()
-    doc["endpoint"] = saved
-    _write_settings_doc(doc)
-    return saved
+        doc = _read_settings_doc()
+        doc["endpoint"] = saved
+        _write_settings_doc(doc)
+        return saved
 
 
 def public_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -1396,18 +1448,43 @@ def build_context_plan(
     context priority rules.
     """
     ctx_limit = resolve_context_limit(story.settings.context_length, max_context_limit)
-    req_cap = int(ctx_limit * 0.70)
+    reserved_response = max(0, int(story.settings.max_tokens))
+    overhead = min(64, max(16, ctx_limit // 16))
+    prompt_budget = max(64, ctx_limit - reserved_response - overhead)
+    req_cap = int(prompt_budget * 0.70)
 
     raw_instructions = story.ai_instructions.strip() or DEFAULT_AI_INSTRUCTIONS
     raw_summary = story.story_summary.strip()
+    raw_world_desc = story.world_description.strip()
     raw_plot = _effective_plot_essentials(story)
     raw_authors = _effective_authors_note(story)
     raw_front = _effective_front_memory(story)
     last_seg_text = story.segments[-1].text.strip() if story.segments else ""
+    guide_block = (
+        f"[Player Guidance (steer this response accordingly without quoting this instruction): {guide_text.strip()}]"
+        if guide_text.strip()
+        else ""
+    )
+    if retry_instructions.strip():
+        draft_note = (
+            f"\nPrevious response to revise:\n{previous_draft.strip()}"
+            if previous_draft.strip()
+            else ""
+        )
+        retry_block = (
+            f"[Retry Instructions (rewrite/adjust response according to): {retry_instructions.strip()}{draft_note}]"
+        )
+    else:
+        retry_block = ""
 
-    # Required elements priority (never cut Front Memory or Last Action):
-    # 1. Front Memory & Last Action -> 2. Author's Note -> 3. Plot Essentials -> 4. AI Instructions -> 5. Story Summary
-    reserved_req = estimate_tokens(raw_front) + estimate_tokens(last_seg_text)
+    # Required elements priority (never cut Front Memory, Last Action, or active Guide/Retry instructions):
+    # 1. Front Memory & Last Action -> 2. Author's Note -> 3. Plot Essentials -> 4. World Description -> 5. AI Instructions -> 6. Story Summary
+    reserved_req = (
+        estimate_tokens(raw_front)
+        + estimate_tokens(last_seg_text)
+        + estimate_tokens(guide_block)
+        + estimate_tokens(retry_block)
+    )
     rem_req = max(0, req_cap - reserved_req)
 
     def alloc_req(txt: str) -> str:
@@ -1424,6 +1501,7 @@ def build_context_plan(
 
     used_authors = alloc_req(raw_authors)
     used_plot = alloc_req(raw_plot)
+    used_world_desc = alloc_req(raw_world_desc)
     used_instructions = alloc_req(raw_instructions)
     used_summary = alloc_req(raw_summary)
 
@@ -1431,29 +1509,30 @@ def build_context_plan(
         reserved_req
         + estimate_tokens(used_authors)
         + estimate_tokens(used_plot)
+        + estimate_tokens(used_world_desc)
         + estimate_tokens(used_instructions)
         + estimate_tokens(used_summary)
     )
-    dynamic_budget = max(256, ctx_limit - req_used_tokens)
+    dynamic_budget = max(0, prompt_budget - req_used_tokens)
 
-    # Dynamic allocation: ~25% Story Cards, ~25% Memory Bank (if enabled), ~50% (or ~75%) History
+    # Dynamic allocation: ~25% Story Cards, ~25% Memory Bank (if enabled), remainder + unused budget -> History
     cards_budget = int(dynamic_budget * 0.25)
     mem_budget = int(dynamic_budget * 0.25) if story.settings.memory_bank_enabled else 0
-    history_budget = max(128, dynamic_budget - cards_budget - mem_budget)
 
     # Dynamically select triggered Story Cards within cards_budget
     all_triggered_unbounded = find_triggered_story_cards(story, card_budget_tokens=None)
     triggered_cards = find_triggered_story_cards(story, card_budget_tokens=cards_budget)
     dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
+    cards_used_toks = sum(estimate_tokens(c.entry) for c in triggered_cards)
 
     # Memory Bank retrieval
     used_memories: list[dict[str, Any]] = []
     stored_memories: list[dict[str, Any]] = []
     dropped_memories = 0
+    mem_toks = 0
     if story.settings.memory_bank_enabled and story.memories:
         query = "\n".join(s.text for s in story.segments[-3:]) if story.segments else ""
         ranked = rank_memories(story.memories, query)
-        mem_toks = 0
         for mem, score in ranked:
             t = estimate_tokens(mem.text)
             entry = {**asdict(mem), "score": score, "used": False}
@@ -1469,13 +1548,20 @@ def build_context_plan(
     elif story.memories:
         stored_memories = [{**asdict(m), "score": 0.0, "used": False} for m in story.memories]
 
-    # Select History segments from newest backward within history_budget (always keep last segment)
+    history_budget = max(0, dynamic_budget - cards_used_toks - mem_toks)
+
+    # Select History segments from newest backward within history_budget
+    # (Last segment is always kept and already counted in reserved_req)
     kept_segments: list[Segment] = []
     hist_toks = 0
-    for idx in range(len(story.segments) - 1, -1, -1):
+    last_idx = len(story.segments) - 1
+    for idx in range(last_idx, -1, -1):
         seg = story.segments[idx]
+        if idx == last_idx:
+            kept_segments.append(seg)
+            continue
         t = estimate_tokens(seg.text)
-        if kept_segments and hist_toks + t > history_budget:
+        if hist_toks + t > history_budget:
             break
         kept_segments.append(seg)
         hist_toks += t
@@ -1487,6 +1573,8 @@ def build_context_plan(
         warnings.append("Story Summary truncated to fit Required context limit.")
     if raw_instructions and len(used_instructions) < len(raw_instructions):
         warnings.append("AI Instructions truncated to fit Required context limit.")
+    if raw_world_desc and len(used_world_desc) < len(raw_world_desc):
+        warnings.append("World Description truncated to fit Required context limit.")
     if raw_plot and len(used_plot) < len(raw_plot):
         warnings.append("Plot Essentials truncated to fit Required context limit.")
     if raw_authors and len(used_authors) < len(raw_authors):
@@ -1498,14 +1586,13 @@ def build_context_plan(
     if dropped_segments > 0:
         warnings.append(f"{dropped_segments} older story segment(s) trimmed to fit context length.")
 
-    world_desc = story.world_description.strip()
     system_parts = []
     if used_instructions:
         system_parts.append(used_instructions)
     if used_summary:
         system_parts.append(f"## Story Summary\n{used_summary}")
-    if world_desc:
-        system_parts.append(f"## World Description\n{world_desc}")
+    if used_world_desc:
+        system_parts.append(f"## World Description\n{used_world_desc}")
     if used_plot:
         system_parts.append(f"## Plot Essentials\n{used_plot}")
 
@@ -1625,19 +1712,10 @@ def build_context_plan(
         tail_additions.append(f"## Memories\n{memories_text}")
     if used_authors:
         tail_additions.append(f"[Author's Note: {used_authors}]")
-    if guide_text.strip():
-        tail_additions.append(
-            f"[Player Guidance (steer this response accordingly without quoting this instruction): {guide_text.strip()}]"
-        )
-    if retry_instructions.strip():
-        draft_note = (
-            f"\nPrevious response to revise:\n{previous_draft.strip()}"
-            if previous_draft.strip()
-            else ""
-        )
-        tail_additions.append(
-            f"[Retry Instructions (rewrite/adjust response according to): {retry_instructions.strip()}{draft_note}]"
-        )
+    if guide_block:
+        tail_additions.append(guide_block)
+    if retry_block:
+        tail_additions.append(retry_block)
     if raw_front:
         tail_additions.append(raw_front)
 
@@ -1708,8 +1786,8 @@ def build_context_plan(
                 "text": used_plot,
             },
             *(
-                [{"key": "world_description", "label": "World Description", "text": world_desc}]
-                if world_desc
+                [{"key": "world_description", "label": "World Description", "text": used_world_desc}]
+                if used_world_desc
                 else []
             ),
             {
@@ -1794,9 +1872,7 @@ def save_script(script: Script) -> Script:
     ensure_scripts_dir()
     script.updated_at = time.time()
     path = _script_path(script.id)
-    tmp_path = path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(script.to_dict(), indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    _atomic_write_text(path, json.dumps(script.to_dict(), indent=2))
     return script
 
 
@@ -1953,9 +2029,7 @@ def save_scenario(scenario: Scenario) -> Scenario:
     SCENARIOS_DIR.mkdir(parents=True, exist_ok=True)
     scenario.updated_at = time.time()
     path = _scenario_path(scenario.id)
-    tmp_path = path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(scenario.to_dict(), indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    _atomic_write_text(path, json.dumps(scenario.to_dict(), indent=2))
     return scenario
 
 
@@ -2208,9 +2282,7 @@ def save_story(story: Story) -> Story:
     ensure_stories_dir()
     story.updated_at = time.time()
     path = _story_path(story.id)
-    tmp_path = path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(story.to_dict(), indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    _atomic_write_text(path, json.dumps(story.to_dict(), indent=2))
     return story
 
 

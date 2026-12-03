@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
 import mimetypes
@@ -27,6 +28,7 @@ from harness import (
     Story,
     StoryCard,
     StorySettings,
+    _SETTINGS_LOCK,
     _normalize_attached_scripts,
     _normalize_builtin_script,
     _normalize_choices_tree,
@@ -48,6 +50,8 @@ from harness import (
     export_story_cards_aidungeon,
     fetch_aidungeon_url_payload,
     format_player_text,
+    get_scenario_lock,
+    get_script_lock,
     import_aidungeon_json,
     import_story_cards_aidungeon,
     inspect_story_context,
@@ -251,6 +255,9 @@ _llm_lock = threading.Lock()
 _llm_proc: subprocess.Popen[bytes] | None = None
 _story_locks: dict[str, threading.Lock] = {}
 _story_locks_guard = threading.Lock()
+_maintenance_lock = threading.Lock()
+_maintenance_inflight: set[str] = set()
+MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
 
 
 def get_story_lock(story_id: str) -> threading.Lock:
@@ -629,6 +636,10 @@ class RPGHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+class _PayloadTooLargeError(ValueError):
+    pass
+
+
 class RPGRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # Don't keep idle keep-alive connections open forever; browsers (especially
@@ -639,8 +650,41 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         # Keep terminal output clean; log errors or API calls concisely.
         pass
 
+    def _check_csrf_and_auth(self) -> bool:
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            origin_netloc = urllib.parse.urlparse(origin).netloc.lower()
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if not origin_netloc or origin_netloc != host_hdr:
+                self._send_error_json(403, "Cross-origin request blocked")
+                return False
+
+        sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            self._send_error_json(403, "Cross-site request blocked")
+            return False
+
+        raw_len = (self.headers.get("Content-Length") or "").strip()
+        has_body = bool(self.headers.get("Transfer-Encoding")) or (raw_len.isdigit() and int(raw_len) > 0)
+        if has_body:
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._send_error_json(415, "Content-Type must be application/json")
+                return False
+
+        expected_token = os.environ.get("APP_AUTH_TOKEN", "").strip()
+        if expected_token and self.path.startswith("/api/"):
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            expected_hdr = f"Bearer {expected_token}"
+            if not hmac.compare_digest(auth_hdr.encode("utf-8"), expected_hdr.encode("utf-8")):
+                self._send_error_json(401, "Unauthorized")
+                return False
+        return True
+
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > MAX_JSON_BODY_BYTES:
+            raise _PayloadTooLargeError("Request body too large")
         if length <= 0:
             return {}
         raw = self.rfile.read(length)
@@ -791,8 +835,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if not self._check_csrf_and_auth():
+            return
+
         try:
             body = self._read_json_body()
+        except _PayloadTooLargeError as e:
+            self._send_error_json(413, str(e))
+            return
         except Exception as e:
             self._send_error_json(400, f"Invalid JSON body: {e}")
             return
@@ -1033,78 +1083,90 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+
+        if not self._check_csrf_and_auth():
+            return
+
         try:
             body = self._read_json_body()
+        except _PayloadTooLargeError as e:
+            self._send_error_json(413, str(e))
+            return
         except Exception as e:
             self._send_error_json(400, f"Invalid JSON body: {e}")
             return
 
         if parts == ["api", "settings"]:
             raw_settings = body.get("settings") if isinstance(body.get("settings"), dict) else body
-            merged = {**asdict(load_default_settings()), **raw_settings}
-            saved = save_default_settings(StorySettings.from_dict(merged))
+            with _SETTINGS_LOCK:
+                merged = {**asdict(load_default_settings()), **raw_settings}
+                saved = save_default_settings(StorySettings.from_dict(merged))
             self._send_json(200, {"settings": asdict(saved)})
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scripts":
             script_id = parts[2]
-            sc = load_script(script_id)
-            if sc is None:
-                self._send_error_json(404, "Script not found")
-                return
-            if "name" in body:
-                name = str(body["name"]).strip()
-                if not name:
-                    self._send_error_json(400, "Script name cannot be empty")
+            with get_script_lock(script_id):
+                sc = load_script(script_id)
+                if sc is None:
+                    self._send_error_json(404, "Script not found")
                     return
-                sc.name = name
-            for fld in ("description", "version", "library", "input", "context", "output"):
-                if fld in body:
-                    setattr(sc, fld, str(body[fld]))
-            save_script(sc)
-            self._send_json(200, {"script": sc.to_dict()})
+                if "name" in body:
+                    name = str(body["name"]).strip()
+                    if not name:
+                        self._send_error_json(400, "Script name cannot be empty")
+                        return
+                    sc.name = name
+                for fld in ("description", "version", "library", "input", "context", "output"):
+                    if fld in body:
+                        setattr(sc, fld, str(body[fld]))
+                save_script(sc)
+                sc_dict = sc.to_dict()
+            self._send_json(200, {"script": sc_dict})
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scenarios":
             scenario_id = parts[2]
-            sc = load_scenario(scenario_id)
-            if sc is None:
-                self._send_error_json(404, "Scenario not found")
-                return
-            if "name" in body:
-                name = str(body["name"]).strip()
-                if not name:
-                    self._send_error_json(400, "Scenario name cannot be empty")
+            with get_scenario_lock(scenario_id):
+                sc = load_scenario(scenario_id)
+                if sc is None:
+                    self._send_error_json(404, "Scenario not found")
                     return
-                sc.name = name
-            if "description" in body:
-                sc.description = str(body["description"]).strip()
-            if "scenario_type" in body and body["scenario_type"] in ("story", "multiple_choice", "character_creator"):
-                sc.scenario_type = str(body["scenario_type"])
-            if "opening" in body:
-                sc.opening = str(body["opening"]).strip()
-            if "choices" in body and isinstance(body["choices"], list):
-                sc.choices = _normalize_choices_tree(body["choices"])
-            if "ai_instructions" in body:
-                sc.ai_instructions = str(body["ai_instructions"]).strip()
-            if "story_summary" in body:
-                sc.story_summary = str(body["story_summary"]).strip()
-            if "plot_essentials" in body:
-                sc.plot_essentials = str(body["plot_essentials"]).strip()
-            if "authors_note" in body:
-                sc.authors_note = str(body["authors_note"]).strip()
-            if "third_person" in body:
-                sc.third_person = bool(body["third_person"])
-            if "character_name" in body:
-                sc.character_name = str(body["character_name"]).strip()
-            if "story_cards" in body and isinstance(body["story_cards"], list):
-                sc.story_cards = [StoryCard.from_dict(c) for c in body["story_cards"]]
-            if "builtin_script" in body and isinstance(body["builtin_script"], dict):
-                sc.builtin_script = _normalize_builtin_script(body["builtin_script"])
-            if "attached_scripts" in body and isinstance(body["attached_scripts"], list):
-                sc.attached_scripts = _normalize_attached_scripts(body["attached_scripts"])
-            save_scenario(sc)
-            self._send_json(200, {"scenario": sc.to_dict()})
+                if "name" in body:
+                    name = str(body["name"]).strip()
+                    if not name:
+                        self._send_error_json(400, "Scenario name cannot be empty")
+                        return
+                    sc.name = name
+                if "description" in body:
+                    sc.description = str(body["description"]).strip()
+                if "scenario_type" in body and body["scenario_type"] in ("story", "multiple_choice", "character_creator"):
+                    sc.scenario_type = str(body["scenario_type"])
+                if "opening" in body:
+                    sc.opening = str(body["opening"]).strip()
+                if "choices" in body and isinstance(body["choices"], list):
+                    sc.choices = _normalize_choices_tree(body["choices"])
+                if "ai_instructions" in body:
+                    sc.ai_instructions = str(body["ai_instructions"]).strip()
+                if "story_summary" in body:
+                    sc.story_summary = str(body["story_summary"]).strip()
+                if "plot_essentials" in body:
+                    sc.plot_essentials = str(body["plot_essentials"]).strip()
+                if "authors_note" in body:
+                    sc.authors_note = str(body["authors_note"]).strip()
+                if "third_person" in body:
+                    sc.third_person = bool(body["third_person"])
+                if "character_name" in body:
+                    sc.character_name = str(body["character_name"]).strip()
+                if "story_cards" in body and isinstance(body["story_cards"], list):
+                    sc.story_cards = [StoryCard.from_dict(c) for c in body["story_cards"]]
+                if "builtin_script" in body and isinstance(body["builtin_script"], dict):
+                    sc.builtin_script = _normalize_builtin_script(body["builtin_script"])
+                if "attached_scripts" in body and isinstance(body["attached_scripts"], list):
+                    sc.attached_scripts = _normalize_attached_scripts(body["attached_scripts"])
+                save_scenario(sc)
+                sc_dict = sc.to_dict()
+            self._send_json(200, {"scenario": sc_dict})
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "stories":
@@ -1189,6 +1251,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
 
+        if not self._check_csrf_and_auth():
+            return
+
         if parts == ["api", "settings"]:
             raw_settings = body.get("settings") if isinstance(body.get("settings"), dict) else body
             merged = {**asdict(load_default_settings()), **raw_settings}
@@ -1198,7 +1263,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scripts":
             script_id = parts[2]
-            deleted = delete_script(script_id)
+            with get_script_lock(script_id):
+                deleted = delete_script(script_id)
             if not deleted:
                 self._send_error_json(404, "Script not found")
                 return
@@ -1207,7 +1273,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scenarios":
             scenario_id = parts[2]
-            deleted = delete_scenario(scenario_id)
+            with get_scenario_lock(scenario_id):
+                deleted = delete_scenario(scenario_id)
             if not deleted:
                 self._send_error_json(404, "Scenario not found")
                 return
@@ -1825,11 +1892,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     save_story(latest)
                     story = latest
             if story.settings.auto_summarize or story.settings.memory_bank_enabled:
-                threading.Thread(
-                    target=_run_memory_maintenance,
-                    args=(story_id,),
-                    daemon=True,
-                ).start()
+                _schedule_memory_maintenance(story_id)
         elif full_text:
             with get_story_lock(story_id):
                 latest = load_story(story_id)
@@ -1885,80 +1948,112 @@ def _call_llm_oneshot(system_prompt: str, user_prompt: str, max_tokens: int = 20
         ).strip()
 
 
+def _schedule_memory_maintenance(story_id: str) -> None:
+    with _maintenance_lock:
+        if story_id in _maintenance_inflight:
+            return
+        _maintenance_inflight.add(story_id)
+    threading.Thread(
+        target=_run_memory_maintenance,
+        args=(story_id,),
+        daemon=True,
+    ).start()
+
+
 def _run_memory_maintenance(story_id: str) -> None:
     """
     Run Memory Bank (every 6 actions starting at 12, keeping newest 6 unsummarized)
     and Auto Summarization (every 15 actions) per AI Dungeon's Memory System spec.
     """
-    story = load_story(story_id)
-    if story is None:
-        return
-    n_segs = len(story.segments)
+    try:
+        with get_story_lock(story_id):
+            story = load_story(story_id)
+        if story is None:
+            return
+        n_segs = len(story.segments)
 
-    # 1. Memory Bank: compress oldest unsummarized 6-segment chunk once >= 12 segments exist
-    if story.settings.memory_bank_enabled:
-        while n_segs - story.last_memory_bank_count >= 12:
-            start = story.last_memory_bank_count
-            end = start + 6
-            chunk_text = "\n\n".join(s.text for s in story.segments[start:end] if s.text.strip())
-            if not chunk_text:
-                story.last_memory_bank_count = end
-                continue
+        # 1. Memory Bank: compress oldest unsummarized 6-segment chunk once >= 12 segments exist
+        if story.settings.memory_bank_enabled:
+            while n_segs - story.last_memory_bank_count >= 12:
+                start = story.last_memory_bank_count
+                end = start + 6
+                chunk_text = "\n\n".join(s.text for s in story.segments[start:end] if s.text.strip())
+                if not chunk_text:
+                    with get_story_lock(story_id):
+                        latest = load_story(story_id)
+                        if latest is None:
+                            return
+                        if latest.last_memory_bank_count == start:
+                            latest.last_memory_bank_count = end
+                            save_story(latest)
+                        story = latest
+                    n_segs = len(story.segments)
+                    continue
+                try:
+                    mem_text = _call_llm_oneshot(
+                        "Compress RPG events into a dense 1-3 sentence memory preserving specific names, items, locations, and promises.",
+                        chunk_text,
+                        max_tokens=160,
+                    )
+                except Exception:
+                    break
+                if mem_text:
+                    with get_story_lock(story_id):
+                        latest = load_story(story_id)
+                        if latest is None:
+                            return
+                        if latest.last_memory_bank_count != start:
+                            story = latest
+                            n_segs = len(story.segments)
+                            continue
+                        latest.memories.append(
+                            MemoryItem(
+                                id=uuid.uuid4().hex[:10],
+                                text=mem_text,
+                                start_idx=start,
+                                end_idx=end,
+                            )
+                        )
+                        latest.last_memory_bank_count = end
+                        save_story(latest)
+                        story = latest
+                        n_segs = len(story.segments)
+                else:
+                    break
+
+        # 2. Auto Summarization: update Story Summary every 15 actions
+        if story.settings.auto_summarize and n_segs >= 15 and (n_segs - story.last_summarized_count >= 15):
+            last_sum_at_snap = story.last_summarized_count
+            recent_slice = "\n\n".join(
+                s.text for s in story.segments[last_sum_at_snap:] if s.text.strip()
+            )
+            parts = []
+            if story.story_summary.strip():
+                parts.append(f"Current Story Summary (incorporate user edits):\n{story.story_summary.strip()}")
+            parts.append(f"New story events:\n{recent_slice}")
+            parts.append(
+                "Produce an updated, concise 3-5 sentence Story Summary capturing the overarching plot, goals, and key events."
+            )
             try:
-                mem_text = _call_llm_oneshot(
-                    "Compress RPG events into a dense 1-3 sentence memory preserving specific names, items, locations, and promises.",
-                    chunk_text,
-                    max_tokens=160,
+                new_summary = _call_llm_oneshot(
+                    "You summarize RPG adventures concisely and accurately.",
+                    "\n\n".join(parts),
+                    max_tokens=220,
                 )
             except Exception:
-                break
-            if mem_text:
+                return
+            if new_summary:
                 with get_story_lock(story_id):
                     latest = load_story(story_id)
                     if latest is None:
                         return
-                    latest.memories.append(
-                        MemoryItem(
-                            id=uuid.uuid4().hex[:10],
-                            text=mem_text,
-                            start_idx=start,
-                            end_idx=end,
-                        )
-                    )
-                    latest.last_memory_bank_count = end
-                    save_story(latest)
-                    story = latest
-            else:
-                break
-
-    # 2. Auto Summarization: update Story Summary every 15 actions
-    if story.settings.auto_summarize and n_segs >= 15 and (n_segs - story.last_summarized_count >= 15):
-        recent_slice = "\n\n".join(
-            s.text for s in story.segments[story.last_summarized_count :] if s.text.strip()
-        )
-        parts = []
-        if story.story_summary.strip():
-            parts.append(f"Current Story Summary (incorporate user edits):\n{story.story_summary.strip()}")
-        parts.append(f"New story events:\n{recent_slice}")
-        parts.append(
-            "Produce an updated, concise 3-5 sentence Story Summary capturing the overarching plot, goals, and key events."
-        )
-        try:
-            new_summary = _call_llm_oneshot(
-                "You summarize RPG adventures concisely and accurately.",
-                "\n\n".join(parts),
-                max_tokens=220,
-            )
-        except Exception:
-            return
-        if new_summary:
-            with get_story_lock(story_id):
-                latest = load_story(story_id)
-                if latest is None:
-                    return
-                latest.story_summary = new_summary
-                latest.last_summarized_count = len(latest.segments)
-                save_story(latest)
+                    if latest.last_summarized_count == last_sum_at_snap and len(latest.segments) - latest.last_summarized_count >= 15:
+                        latest.story_summary = new_summary
+                        latest.last_summarized_count = len(latest.segments)
+                        save_story(latest)
+    finally:
+        with _maintenance_lock:
+            _maintenance_inflight.discard(story_id)
 
 
 def _get_tailscale_info() -> tuple[str | None, str | None]:
@@ -2010,6 +2105,8 @@ def main() -> None:
         print(f"Tailscale IP URL:  http://{ts_ip}:{APP_PORT}", flush=True)
     if ts_dns and ("0.0.0.0" in bind_hosts or ts_ip in bind_hosts):
         print(f"Tailscale DNS URL: http://{ts_dns}:{APP_PORT}", flush=True)
+    if any(h in {"0.0.0.0", "::"} for h in bind_hosts) and not os.environ.get("APP_AUTH_TOKEN", "").strip():
+        print("Warning: Binding beyond loopback without APP_AUTH_TOKEN set.", flush=True)
     print(f"Expecting llama-server at {LLM_URL}", flush=True)
 
     for srv in servers[1:]:

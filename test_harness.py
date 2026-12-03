@@ -1991,6 +1991,124 @@ class TestServerAPI(unittest.TestCase):
             mock_llm.shutdown()
             mock_llm.server_close()
 
+    def test_script_sandbox_blocks_host_escape(self):
+        probes = [
+            "this.constructor.constructor('return typeof process')()",
+            "storyCards.constructor.constructor('return typeof process')()",
+            "addStoryCard.constructor('return typeof process')()",
+            "console.log.constructor('return typeof process')()",
+            "(() => { try { return typeof require; } catch { return 'blocked'; } })()",
+        ]
+        for code in probes:
+            st, res = self._req("POST", "/api/scripts/test", {"hook": "input", "code": code, "text": "seed"})
+            self.assertEqual(st, 200)
+            self.assertNotEqual(res.get("text"), "object")
+            self.assertIn(res.get("text"), ("undefined", "blocked", "seed"))
+
+    def test_csrf_and_content_type_protection(self):
+        # Cross-origin Origin header -> 403
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/scripts/test",
+            data=json.dumps({"hook": "input", "code": "text"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as cm1:
+            urllib.request.urlopen(req1, timeout=5)
+        self.assertEqual(cm1.exception.code, 403)
+        cm1.exception.close()
+
+        # Sec-Fetch-Site: cross-site -> 403
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/scripts/test",
+            data=json.dumps({"hook": "input", "code": "text"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Sec-Fetch-Site": "cross-site"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as cm2:
+            urllib.request.urlopen(req2, timeout=5)
+        self.assertEqual(cm2.exception.code, 403)
+        cm2.exception.close()
+
+        # Content-Type: text/plain with body -> 415
+        req3 = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/scripts/test",
+            data=json.dumps({"hook": "input", "code": "text"}).encode("utf-8"),
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as cm3:
+            urllib.request.urlopen(req3, timeout=5)
+        self.assertEqual(cm3.exception.code, 415)
+        cm3.exception.close()
+
+    def test_context_budget_respects_max_tokens_world_desc_and_reclaims_unused(self):
+        # Test 1: Prompt tokens stay under ctx_limit - max_tokens and huge world_description is truncated
+        story = harness.Story(
+            id="ctx_cap",
+            title="Cap",
+            world_description="A vast kingdom " + ("full of ancient marble towers " * 400),
+            settings=harness.StorySettings(context_length=1024, max_tokens=256),
+            segments=[
+                harness.Segment(id="s1", kind="story", text="Older segment " + ("alpha beta " * 40)),
+                harness.Segment(id="s2", kind="do", text="You inspect the gate."),
+            ],
+        )
+        plan = harness.build_context_plan(story)
+        sec = {s["key"]: s["text"] for s in plan["sections"]}
+        self.assertLess(len(sec["world_description"]), len(story.world_description))
+        self.assertIn("World Description truncated to fit Required context limit.", plan["warnings"])
+        total_msg_toks = sum(harness.estimate_tokens(m["content"]) for m in plan["messages"])
+        self.assertLessEqual(total_msg_toks, 1024 - 256)
+
+        # Test 2: Unused card/memory dynamic budget rolls into history_budget, and last segment isn't double-counted
+        history_story = harness.Story(
+            id="ctx_reclaim",
+            title="Reclaim",
+            ai_instructions="Be concise.",
+            settings=harness.StorySettings(context_length=1024, max_tokens=200, memory_bank_enabled=True),
+            segments=[
+                harness.Segment(id="h1", kind="story", text="First beat. " + ("stone archway " * 35)),
+                harness.Segment(id="h2", kind="story", text="Second beat. " + ("bronze bell " * 35)),
+                harness.Segment(id="h3", kind="do", text="Final action. " + ("silver lantern " * 30)),
+            ],
+        )
+        plan2 = harness.build_context_plan(history_story)
+        sec2 = {s["key"]: s["text"] for s in plan2["sections"]}
+        # Dynamic budget ~ (1024 - 200 - 64 - ~150) = ~610; reclaiming unused cards & memory allows h1 + h2 + h3 to fit
+        self.assertIn("First beat.", sec2["history"])
+        self.assertIn("Second beat.", sec2["history"])
+        self.assertIn("Final action.", sec2["history"])
+
+    def test_concurrent_atomic_saves(self):
+        import concurrent.futures
+
+        story = harness.create_story_from_scenario("tavern")
+        sc = harness.create_scenario(name="Concurrent Test", opening="A busy hall.")
+        errors = []
+
+        def worker(i: int):
+            try:
+                s_copy = harness.Story.from_dict(story.to_dict())
+                s_copy.title = f"Concurrent {i}"
+                harness.save_story(s_copy)
+
+                sc_copy = harness.Scenario.from_dict(sc.to_dict())
+                sc_copy.description = f"Desc {i}"
+                harness.save_scenario(sc_copy)
+
+                harness.save_default_settings(harness.StorySettings(temperature=0.7 + (i % 3) * 0.05))
+            except Exception as e:
+                errors.append(e)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(worker, range(24)))
+
+        self.assertEqual(errors, [])
+        self.assertIsNotNone(harness.load_story(story.id))
+        self.assertIsNotNone(harness.load_scenario(sc.id))
+        self.assertIsNotNone(harness.load_default_settings())
+
 
 if __name__ == "__main__":
     unittest.main()

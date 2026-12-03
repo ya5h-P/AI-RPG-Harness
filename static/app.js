@@ -58,9 +58,13 @@
     epKeyInput: document.getElementById("ep-key-input"),
     btnEpClearKey: document.getElementById("btn-ep-clear-key"),
     epModelInput: document.getElementById("ep-model-input"),
+    epModelStatic: document.getElementById("ep-model-static"),
     btnEpRefreshModels: document.getElementById("btn-ep-refresh-models"),
     epModelSelect: document.getElementById("ep-model-select"),
-    epModelsDatalist: document.getElementById("ep-models-datalist"),
+    epModelInfo: document.getElementById("ep-model-info"),
+    epInfoStatus: document.getElementById("ep-info-status"),
+    epInfoContext: document.getElementById("ep-info-context"),
+    epInfoThinking: document.getElementById("ep-info-thinking"),
     epStatusMsg: document.getElementById("ep-status-msg"),
 
     homeView: document.getElementById("home-view"),
@@ -75,8 +79,7 @@
 
     scenarioModal: document.getElementById("scenario-modal"),
     btnCloseScenarios: document.getElementById("btn-close-scenarios"),
-    scenariosGrid: document.getElementById("scenarios-grid"),
-    scenarioFormHeading: document.getElementById("scenario-form-heading"),
+    scenarioFormHeading: document.getElementById("scenario-modal-title"),
     scenarioNameInput: document.getElementById("scenario-name-input"),
     scenarioTypeSelect: document.getElementById("scenario-type-select"),
     scenarioOpeningWrap: document.getElementById("scenario-opening-wrap"),
@@ -213,13 +216,12 @@
     btnCancelScriptEditor: document.getElementById("btn-cancel-script-editor"),
     btnSaveScriptEditor: document.getElementById("btn-save-script-editor"),
 
-    btnOpenImport: document.getElementById("btn-open-import"),
     importModal: document.getElementById("import-modal"),
     btnCloseImport: document.getElementById("btn-close-import"),
-    btnCancelImport: document.getElementById("btn-cancel-import"),
     importUrlInput: document.getElementById("import-url-input"),
     btnImportUrl: document.getElementById("btn-import-url"),
     importFileInput: document.getElementById("import-file-input"),
+    importFileName: document.getElementById("import-file-name"),
     importJsonInput: document.getElementById("import-json-input"),
     importError: document.getElementById("import-error"),
     btnConfirmImport: document.getElementById("btn-confirm-import"),
@@ -426,6 +428,7 @@
       search = "",
       cardType = "",
       onChange,
+      onInput,
       allowAiGenerate = false,
       showCcFields = false,
     } = {}
@@ -468,6 +471,7 @@
       titleInput.value = card.title || "";
       titleInput.oninput = () => {
         card.title = titleInput.value;
+        if (onInput) onInput();
       };
 
       const typeInput = document.createElement("input");
@@ -478,6 +482,7 @@
       typeInput.value = card.card_type || "Custom";
       typeInput.oninput = () => {
         card.card_type = typeInput.value;
+        if (onInput) onInput();
       };
 
       const delBtn = document.createElement("button");
@@ -498,6 +503,7 @@
       keysInput.value = card.keys || "";
       keysInput.oninput = () => {
         card.keys = keysInput.value;
+        if (onInput) onInput();
       };
 
       const entryInput = document.createElement("textarea");
@@ -506,6 +512,7 @@
       entryInput.value = card.entry || "";
       entryInput.oninput = () => {
         card.entry = entryInput.value;
+        if (onInput) onInput();
       };
 
       const pinLabel = document.createElement("label");
@@ -516,6 +523,7 @@
       pinCb.checked = Boolean(card.is_pinned);
       pinCb.onchange = () => {
         card.is_pinned = pinCb.checked;
+        if (onChange) onChange();
       };
       const pinTxt = document.createElement("span");
       pinTxt.textContent = "Pinned (always active in context)";
@@ -560,6 +568,7 @@
               card.keys = title;
               keysInput.value = card.keys;
             }
+            if (onChange) onChange();
           } catch (err) {
             showError(err.message);
           } finally {
@@ -578,6 +587,7 @@
       descInput.value = card.description || "";
       descInput.oninput = () => {
         card.description = descInput.value;
+        if (onInput) onInput();
       };
       box.append(descInput);
 
@@ -619,7 +629,11 @@
       search: els.storyCardsSearch.value,
       cardType: els.storyCardsTypeFilter.value,
       allowAiGenerate: true,
-      onChange: renderStoryCardsList,
+      onInput: () => scheduleAdventureSave(),
+      onChange: () => {
+        renderStoryCardsList();
+        persistAdventureSettings().catch((err) => showError(err.message));
+      },
     });
   }
 
@@ -779,7 +793,10 @@
     els.storyBuiltinEnabled.checked = s.builtin_script.enabled !== false;
     els.storyBuiltinStatus.textContent = hasAnyScriptCode(s.builtin_script) ? "Active" : "Empty";
     renderScriptSelectOptions(els.storyAttachScriptSelect);
-    renderAttachedScripts(els.storyAttachedScriptsList, s.attached_scripts, renderStoryScriptsPanel);
+    renderAttachedScripts(els.storyAttachedScriptsList, s.attached_scripts, () => {
+      renderStoryScriptsPanel();
+      persistAdventureSettings().catch((err) => showError(err.message));
+    });
     const logs = s.script_logs || [];
     els.storyScriptLogs.textContent = logs.length > 0 ? logs.join("\n") : "(No logs yet)";
   }
@@ -1625,14 +1642,8 @@
   }
 
   function renderScenariosGrid() {
-    els.scenariosGrid.innerHTML = "";
     els.homeScenariosGrid.innerHTML = "";
     if (state.scenarios.length === 0) {
-      const e1 = document.createElement("div");
-      e1.className = "empty-state";
-      e1.textContent = "No scenarios yet. Create one on the right!";
-      els.scenariosGrid.appendChild(e1);
-
       const e2 = document.createElement("div");
       e2.className = "empty-state";
       e2.textContent = "No scenarios yet. Click + Create Scenario or Import!";
@@ -1641,7 +1652,6 @@
     }
 
     for (const sc of state.scenarios) {
-      els.scenariosGrid.appendChild(buildScenarioCardElement(sc, { isHome: false }));
       els.homeScenariosGrid.appendChild(buildScenarioCardElement(sc, { isHome: true }));
     }
   }
@@ -2202,6 +2212,8 @@
       enableAutoCards = false,
     } = {}
   ) {
+    abortActiveStream();
+    await flushPendingAdventureSave();
     const data = await api("/api/stories", {
       method: "POST",
       body: JSON.stringify({
@@ -2430,6 +2442,8 @@
   }
 
   async function loadStoryById(id) {
+    abortActiveStream();
+    await flushPendingAdventureSave();
     showError("");
     const data = await api(`/api/stories/${encodeURIComponent(id)}`);
     state.currentStory = data.story;
@@ -2442,6 +2456,10 @@
   }
 
   async function deleteStoryById(id) {
+    if (state.currentStory?.id === id) {
+      abortActiveStream();
+      cancelPendingAdventureSave();
+    }
     await api(`/api/stories/${encodeURIComponent(id)}`, { method: "DELETE" });
     await refreshStoriesList();
     if (state.currentStory?.id === id) {
@@ -2508,6 +2526,7 @@
 
   async function streamGenerate({ mode = null, text = "", retry = false, retryInstructions = "" } = {}) {
     if (!state.currentStory || state.isGenerating) return;
+    const streamStoryId = state.currentStory.id;
     showError("");
     if (state.currentStory.script_state?.message) {
       state.currentStory.dismissed_script_message = String(
@@ -2516,8 +2535,9 @@
       renderScriptMessageBanner();
     }
 
+    const myController = new AbortController();
     state.isGenerating = true;
-    state.abortController = new AbortController();
+    state.abortController = myController;
     updateControlsState();
 
     let reasoningDetails = null;
@@ -2568,19 +2588,25 @@
     els.storyFeed.addEventListener("scroll", onFeedScroll, { passive: true });
 
     const scrollStreamingFeed = (anchorEl) => {
-      if (userScrolledAway || state.currentStory?.settings?.follow_latest_text === false) return;
+      if (
+        state.currentStory?.id !== streamStoryId ||
+        userScrolledAway ||
+        state.currentStory?.settings?.follow_latest_text === false
+      ) {
+        return;
+      }
       els.storyFeed.scrollTop = getStreamingScrollTop(anchorEl);
       lastAutoScrollTop = els.storyFeed.scrollTop;
     };
 
     try {
       const resp = await fetch(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}/generate`,
+        `/api/stories/${encodeURIComponent(streamStoryId)}/generate`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ mode, text, retry, retry_instructions: retryInstructions }),
-          signal: state.abortController.signal,
+          signal: myController.signal,
         }
       );
 
@@ -2589,7 +2615,7 @@
         throw new Error(errData.error || `Generation failed (${resp.status})`);
       }
 
-      if (mode && text.trim()) {
+      if (mode && text.trim() && state.currentStory?.id === streamStoryId) {
         els.playerInput.value = "";
         updateModeUI();
       }
@@ -2600,6 +2626,7 @@
       let currentEvent = "message";
 
       const handleEvent = (eventName, payloadStr) => {
+        if (state.currentStory?.id !== streamStoryId) return;
         if (!payloadStr) return;
         let data;
         try {
@@ -2661,8 +2688,16 @@
       };
 
       while (true) {
+        if (state.currentStory?.id !== streamStoryId) {
+          reader.cancel().catch(() => {});
+          break;
+        }
         const { value, done } = await reader.read();
         if (done) break;
+        if (state.currentStory?.id !== streamStoryId) {
+          reader.cancel().catch(() => {});
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
 
         let newlineIdx;
@@ -2680,39 +2715,46 @@
         }
       }
     } catch (err) {
-      if (err.name !== "AbortError") {
+      if (err.name !== "AbortError" && state.currentStory?.id === streamStoryId) {
         showError(err.message);
       }
       // Reload latest persisted state (includes partial tokens if aborted mid-stream)
-      if (state.currentStory) {
+      if (state.currentStory?.id === streamStoryId) {
         try {
-          const fresh = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}`);
-          state.currentStory = fresh.story;
+          const fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+          if (state.currentStory?.id === streamStoryId) {
+            state.currentStory = fresh.story;
+          }
         } catch {
           // ignore
         }
       }
     } finally {
       els.storyFeed.removeEventListener("scroll", onFeedScroll);
-      state.isGenerating = false;
-      state.abortController = null;
-      renderScriptMessageBanner();
-      renderStoryFeed();
-      if (isContinuingInline) {
-        if (!userScrolledAway && state.currentStory?.settings?.follow_latest_text !== false) {
-          const maxFeedScroll = Math.max(
-            0,
-            els.storyFeed.scrollHeight - els.storyFeed.clientHeight
-          );
-          els.storyFeed.scrollTop = Math.min(maxFeedScroll, lastAutoScrollTop);
-        }
-      } else {
-        const segs = state.currentStory?.segments || [];
-        const lastSeg = segs[segs.length - 1];
-        if (lastSeg?.kind === "ai") {
-          scrollStreamingFeed(els.storyFeed.lastElementChild);
-        } else if (!userScrolledAway) {
-          scrollFeedToBottom();
+      if (state.abortController === myController) {
+        state.isGenerating = false;
+        state.abortController = null;
+        updateControlsState();
+      }
+      if (state.currentStory?.id === streamStoryId) {
+        renderScriptMessageBanner();
+        renderStoryFeed();
+        if (isContinuingInline) {
+          if (!userScrolledAway && state.currentStory?.settings?.follow_latest_text !== false) {
+            const maxFeedScroll = Math.max(
+              0,
+              els.storyFeed.scrollHeight - els.storyFeed.clientHeight
+            );
+            els.storyFeed.scrollTop = Math.min(maxFeedScroll, lastAutoScrollTop);
+          }
+        } else {
+          const segs = state.currentStory?.segments || [];
+          const lastSeg = segs[segs.length - 1];
+          if (lastSeg?.kind === "ai") {
+            scrollStreamingFeed(els.storyFeed.lastElementChild);
+          } else if (!userScrolledAway) {
+            scrollFeedToBottom();
+          }
         }
       }
       refreshStoriesList();
@@ -2855,6 +2897,180 @@
     return clamped;
   }
 
+  let saveFeedbackTimer = null;
+  let adventureSaveTimer = null;
+  let adventureSavePromise = null;
+  let adventureSaveQueued = false;
+
+  function abortActiveStream() {
+    if (state.abortController) {
+      state.abortController.abort();
+    }
+  }
+
+  function numInputVal(el, fallback) {
+    if (!el || el.value === "") return fallback;
+    const n = Number(el.value);
+    return Number.isNaN(n) ? fallback : n;
+  }
+
+  function readAiSettingsFromForm() {
+    return {
+      temperature: numInputVal(els.settingTemp, 0.85),
+      max_tokens: numInputVal(els.settingMaxTokens, 320),
+      top_p: numInputVal(els.settingTopP, 0.95),
+      top_k: numInputVal(els.settingTopK, 64),
+      repeat_penalty: numInputVal(els.settingRepeatPenalty, 1.05),
+      presence_penalty: numInputVal(els.settingPresencePenalty, 0),
+      frequency_penalty: numInputVal(els.settingFrequencyPenalty, 0),
+      context_length: clampContextLength(numInputVal(els.settingContextLength, 16384)),
+      auto_summarize: els.settingAutoSummarize.checked,
+      memory_bank_enabled: els.settingMemoryBank.checked,
+      raw_model_output: els.settingRawOutput.checked,
+      follow_latest_text: els.settingFollowLatest.checked,
+      reasoning_effort:
+        REASONING_EFFORTS[Number(els.settingReasoningEffort?.value || 0)]?.key || "off",
+      enable_thinking: Number(els.settingReasoningEffort?.value || 0) > 0,
+    };
+  }
+
+  function flashSavedStatus() {
+    if (!els.settingsSaveStatus) return;
+    if (saveFeedbackTimer) clearTimeout(saveFeedbackTimer);
+    els.settingsSaveStatus.textContent = "Saved ✓";
+    els.settingsSaveStatus.classList.add("saved");
+    saveFeedbackTimer = setTimeout(() => {
+      els.settingsSaveStatus.textContent = "All changes auto-save";
+      els.settingsSaveStatus.classList.remove("saved");
+    }, 1400);
+  }
+
+  function cancelPendingAdventureSave() {
+    if (adventureSaveTimer) {
+      clearTimeout(adventureSaveTimer);
+      adventureSaveTimer = null;
+    }
+    adventureSaveQueued = false;
+  }
+
+  async function flushPendingAdventureSave() {
+    if (adventureSaveTimer) {
+      clearTimeout(adventureSaveTimer);
+      adventureSaveTimer = null;
+      if (state.currentStory) {
+        await persistAdventureSettings().catch(() => {});
+      }
+    } else if (adventureSavePromise) {
+      await adventureSavePromise.catch(() => {});
+    }
+  }
+
+  async function persistAiSettingsOnly() {
+    const settingsPayload = readAiSettingsFromForm();
+    if (state.currentStory) {
+      const targetId = state.currentStory.id;
+      const data = await api(
+        `/api/stories/${encodeURIComponent(targetId)}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ settings: settingsPayload, save_as_default: true }),
+        }
+      );
+      if (state.currentStory?.id === targetId && !adventureSavePromise) {
+        state.currentStory.settings = data.story.settings;
+      }
+    } else {
+      await api("/api/settings", {
+        method: "PATCH",
+        body: JSON.stringify({ settings: settingsPayload }),
+      });
+    }
+    flashSavedStatus();
+  }
+
+  async function persistAdventureSettings() {
+    if (adventureSaveTimer) {
+      clearTimeout(adventureSaveTimer);
+      adventureSaveTimer = null;
+    }
+    if (!state.currentStory) {
+      await persistAiSettingsOnly();
+      return;
+    }
+    if (adventureSavePromise) {
+      adventureSaveQueued = true;
+      return adventureSavePromise;
+    }
+    const targetId = state.currentStory.id;
+    const runLoop = async () => {
+      do {
+        adventureSaveQueued = false;
+        if (state.currentStory?.id !== targetId) break;
+        const tagsList = (els.storyDetailsTags.value || "")
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const nextTitle = els.storyDetailsTitle.value.trim() || state.currentStory.title;
+        const payload = {
+          title: nextTitle,
+          description: els.storyDetailsDesc.value,
+          tags: tagsList,
+          ai_instructions: els.storyAiInstructions.value,
+          story_summary: els.storySummaryInput.value,
+          plot_essentials: els.plotEssentialsInput.value,
+          authors_note: els.authorsNoteInput.value,
+          third_person: els.storyThirdPerson.checked,
+          character_name: els.storyCharacterName.value.trim(),
+          story_cards: state.currentStory.story_cards || [],
+          builtin_script: state.currentStory.builtin_script || { enabled: true, library: "", input: "", context: "", output: "" },
+          attached_scripts: state.currentStory.attached_scripts || [],
+          settings: readAiSettingsFromForm(),
+          save_as_default: true,
+        };
+        const data = await api(
+          `/api/stories/${encodeURIComponent(targetId)}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify(payload),
+          }
+        );
+        if (state.currentStory?.id === targetId && !adventureSaveQueued) {
+          const curCards = state.currentStory.story_cards;
+          const curBuiltin = state.currentStory.builtin_script;
+          const curAttached = state.currentStory.attached_scripts;
+          Object.assign(state.currentStory, data.story);
+          if (
+            Array.isArray(curCards) &&
+            Array.isArray(data.story.story_cards) &&
+            curCards.length === data.story.story_cards.length
+          ) {
+            curCards.forEach((c, i) => {
+              if (data.story.story_cards[i]?.id) c.id = data.story.story_cards[i].id;
+            });
+            state.currentStory.story_cards = curCards;
+          }
+          if (curBuiltin) state.currentStory.builtin_script = curBuiltin;
+          if (curAttached) state.currentStory.attached_scripts = curAttached;
+          els.storyTitle.value = data.story.title || nextTitle;
+          updateModeUI();
+          flashSavedStatus();
+        }
+      } while (adventureSaveQueued && state.currentStory?.id === targetId);
+    };
+    adventureSavePromise = runLoop().finally(() => {
+      adventureSavePromise = null;
+    });
+    return adventureSavePromise;
+  }
+
+  function scheduleAdventureSave() {
+    if (!state.currentStory) return;
+    if (adventureSaveTimer) clearTimeout(adventureSaveTimer);
+    adventureSaveTimer = setTimeout(() => {
+      persistAdventureSettings().catch((err) => showError(err.message));
+    }, 400);
+  }
+
   function applyLlmStatusUI(info) {
     const statusTargets = [els.llmPill, els.btnEndpoint];
     statusTargets.forEach((el) => el.classList.remove("ready", "loading", "offline"));
@@ -2902,35 +3118,125 @@
         (els.settingContextLength?.value ? Number(els.settingContextLength.value) : 16384);
       syncContextLengthControls(targetVal);
     }
+    renderEndpointModelInfo(info);
   }
 
-  function populateEndpointModels(models = []) {
-    const list = Array.isArray(models) ? models.filter(Boolean) : [];
-    els.epModelsDatalist.innerHTML = "";
-    els.epModelSelect.innerHTML = "";
-    for (const m of list) {
-      const opt = document.createElement("option");
-      opt.value = m;
-      els.epModelsDatalist.appendChild(opt);
+  function renderEndpointModelInfo(info = {}) {
+    if (!els.epModelInfo) return;
+    const llmState = info.state || "offline";
+
+    if (els.epInfoStatus) {
+      els.epInfoStatus.classList.remove("ready", "loading", "offline", "error");
+      let statusCls = "offline";
+      let statusText = "Offline";
+      if (llmState === "ready") {
+        statusCls = "ready";
+        statusText = "Ready";
+      } else if (llmState === "loading") {
+        statusCls = "loading";
+        statusText = "Loading";
+      } else if (llmState === "error") {
+        statusCls = "error";
+        statusText = "Error";
+      }
+      els.epInfoStatus.classList.add(statusCls);
+      els.epInfoStatus.textContent = statusText;
+      els.epInfoStatus.title = info.detail || "";
     }
-    if (list.length === 1) {
-      els.epModelInput.value = list[0];
-      els.epModelSelect.classList.add("hidden");
-    } else if (list.length > 1) {
-      const placeholder = document.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = `Choose from ${list.length} offered models...`;
-      els.epModelSelect.appendChild(placeholder);
+
+    if (els.epInfoContext) {
+      els.epInfoContext.textContent = "";
+      if (typeof info.max_context === "number" && info.max_context >= 1024) {
+        const ctxVal = Math.floor(info.max_context);
+        let label = `${ctxVal.toLocaleString()} tokens`;
+        if (ctxVal % 1024 === 0) {
+          label += ` (${ctxVal / 1024}k)`;
+        }
+        els.epInfoContext.appendChild(document.createTextNode(label));
+        if (info.max_context_source) {
+          const srcSpan = document.createElement("span");
+          srcSpan.className = "ep-info-sub";
+          srcSpan.textContent = `· ${info.max_context_source}`;
+          els.epInfoContext.appendChild(srcSpan);
+        }
+      } else {
+        els.epInfoContext.textContent = llmState === "ready" ? "Unknown" : "—";
+      }
+    }
+
+    if (els.epInfoThinking) {
+      els.epInfoThinking.textContent = "";
+      if (llmState !== "ready") {
+        els.epInfoThinking.textContent = "—";
+      } else if (info.thinking_mode === "effort") {
+        for (const lvl of ["Off", "Low", "Medium", "High", "XHigh"]) {
+          const pill = document.createElement("span");
+          pill.className = "ep-thinking-pill";
+          pill.textContent = lvl;
+          els.epInfoThinking.appendChild(pill);
+        }
+      } else if (info.thinking_mode === "toggle") {
+        for (const lvl of ["Off", "On"]) {
+          const pill = document.createElement("span");
+          pill.className = "ep-thinking-pill";
+          pill.textContent = lvl;
+          els.epInfoThinking.appendChild(pill);
+        }
+        const sub = document.createElement("span");
+        sub.className = "ep-info-sub";
+        sub.textContent = "(toggle)";
+        els.epInfoThinking.appendChild(sub);
+      } else {
+        const sub = document.createElement("span");
+        sub.className = "ep-info-sub";
+        sub.textContent = "Not supported";
+        els.epInfoThinking.appendChild(sub);
+      }
+    }
+  }
+
+  function populateEndpointModels(models = [], fallbackModel = "") {
+    const list = Array.isArray(models)
+      ? Array.from(new Set(models.filter(Boolean)))
+      : [];
+    els.epModelSelect.innerHTML = "";
+    if (list.length > 1) {
+      els.epModelStatic.classList.add("hidden");
+      els.epModelSelect.classList.remove("hidden");
+      const current = els.epModelInput.value;
+      const selected = list.includes(current)
+        ? current
+        : list.includes(fallbackModel)
+          ? fallbackModel
+          : list[0];
       for (const m of list) {
         const opt = document.createElement("option");
         opt.value = m;
         opt.textContent = m;
-        if (els.epModelInput.value === m) opt.selected = true;
+        if (m === selected) opt.selected = true;
         els.epModelSelect.appendChild(opt);
       }
-      els.epModelSelect.classList.remove("hidden");
+      els.epModelInput.value = selected;
+    } else if (list.length === 1) {
+      els.epModelSelect.classList.add("hidden");
+      els.epModelStatic.classList.remove("hidden");
+      els.epModelInput.value = list[0];
+      els.epModelStatic.textContent = list[0];
+      els.epModelStatic.title = list[0];
+      els.epModelStatic.classList.remove("is-empty");
     } else {
       els.epModelSelect.classList.add("hidden");
+      els.epModelStatic.classList.remove("hidden");
+      const shown = els.epModelInput.value || fallbackModel || "";
+      if (shown) {
+        els.epModelStatic.textContent = shown;
+        els.epModelStatic.title = shown;
+        els.epModelStatic.classList.remove("is-empty");
+      } else {
+        els.epModelStatic.textContent = "No model detected";
+        els.epModelStatic.title = "";
+        els.epModelStatic.classList.add("is-empty");
+      }
     }
   }
 
@@ -2962,8 +3268,8 @@
         ? `Saved (${cfg.api_key_preview}) — type to replace`
         : "Optional (leave blank for local servers)";
       els.btnEpClearKey.classList.toggle("hidden", !cfg.has_api_key);
-      els.epModelInput.value = cfg.model || "";
-      populateEndpointModels(statusRes.available_models || []);
+      els.epModelInput.value = cfg.model || statusRes.model || "";
+      populateEndpointModels(statusRes.available_models || [], statusRes.model || cfg.model || "");
       applyLlmStatusUI(statusRes);
     } catch (err) {
       showEndpointMsg(err.message);
@@ -3141,18 +3447,24 @@
 
     els.storyTitle.addEventListener("change", async () => {
       if (!state.currentStory) return;
+      const targetId = state.currentStory.id;
       const data = await api(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}`,
+        `/api/stories/${encodeURIComponent(targetId)}`,
         {
           method: "PATCH",
           body: JSON.stringify({ title: els.storyTitle.value }),
         }
       );
-      state.currentStory = data.story;
+      if (state.currentStory?.id === targetId) {
+        state.currentStory = data.story;
+        els.storyDetailsTitle.value = data.story.title || els.storyTitle.value;
+      }
       refreshStoriesList();
     });
 
     els.btnHome.addEventListener("click", () => {
+      abortActiveStream();
+      flushPendingAdventureSave();
       setActiveView("home");
     });
     els.homeTabs.forEach((tab) => {
@@ -3167,6 +3479,7 @@
       els.importUrlInput.value = "";
       els.importJsonInput.value = "";
       els.importFileInput.value = "";
+      if (els.importFileName) els.importFileName.textContent = "No file chosen";
       els.importModal.classList.remove("hidden");
     });
 
@@ -3175,10 +3488,14 @@
       if (e.target === els.scenarioModal) closeScenarioModal();
     });
 
-    els.btnCancelEditScenario.addEventListener("click", resetScenarioForm);
+    els.btnCancelEditScenario.addEventListener("click", () => {
+      resetScenarioForm();
+      closeScenarioModal();
+    });
     els.btnSaveScenario.addEventListener("click", async () => {
       try {
-        await saveScenarioForm();
+        const sc = await saveScenarioForm();
+        if (sc) closeScenarioModal();
       } catch (err) {
         showScenarioError(err.message);
       }
@@ -3356,6 +3673,7 @@
       if (!state.currentStory) return;
       if (!state.currentStory.builtin_script) state.currentStory.builtin_script = {};
       state.currentStory.builtin_script.enabled = els.storyBuiltinEnabled.checked;
+      persistAdventureSettings().catch((err) => showError(err.message));
     });
     els.btnEditStoryBuiltinScript.addEventListener("click", () => openScriptEditor("story_builtin"));
     els.btnEditScenarioScript.addEventListener("click", () => openScriptEditor("scenario_builtin"));
@@ -3380,6 +3698,7 @@
             state.currentStory.attached_scripts.push({ script_id: sid, enabled: true });
           }
           renderStoryScriptsPanel();
+          await persistAdventureSettings();
         }
       } catch (err) {
         showError(err.message);
@@ -3403,6 +3722,7 @@
       if (state.currentStory.attached_scripts.length >= 10) return;
       state.currentStory.attached_scripts.push({ script_id: scriptId, enabled: true });
       renderStoryScriptsPanel();
+      persistAdventureSettings().catch((err) => showError(err.message));
     });
 
     els.btnAttachScenarioScript.addEventListener("click", () => {
@@ -3468,13 +3788,17 @@
         return;
       }
       if (se.target === "story_builtin" && state.currentStory) {
+        const targetId = state.currentStory.id;
         state.currentStory.builtin_script = { ...se.draft };
-        const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}`, {
+        const data = await api(`/api/stories/${encodeURIComponent(targetId)}`, {
           method: "PATCH",
           body: JSON.stringify({ builtin_script: state.currentStory.builtin_script }),
         });
-        state.currentStory = data.story;
-        renderStoryScriptsPanel();
+        if (state.currentStory?.id === targetId) {
+          state.currentStory = data.story;
+          renderStoryScriptsPanel();
+          flashSavedStatus();
+        }
         els.scriptEditorModal.classList.add("hidden");
         return;
       }
@@ -3496,6 +3820,7 @@
           if (state.currentStory.attached_scripts.length < 10) {
             state.currentStory.attached_scripts.push({ script_id: res.script.id, enabled: true });
           }
+          await persistAdventureSettings().catch((err) => showError(err.message));
         }
       } else if (se.target === "reusable" && se.draft.id) {
         await api(`/api/scripts/${encodeURIComponent(se.draft.id)}`, {
@@ -3538,18 +3863,14 @@
       els.btnCancelEditScenario.classList.remove("hidden");
     }
 
-    els.btnOpenImport.addEventListener("click", () => {
-      els.importError.classList.add("hidden");
-      els.importUrlInput.value = "";
-      els.importJsonInput.value = "";
-      els.importFileInput.value = "";
-      els.importModal.classList.remove("hidden");
-    });
     els.btnCloseImport.addEventListener("click", () => els.importModal.classList.add("hidden"));
-    els.btnCancelImport.addEventListener("click", () => els.importModal.classList.add("hidden"));
     els.importFileInput.addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
-      if (!file) return;
+      if (!file) {
+        if (els.importFileName) els.importFileName.textContent = "No file chosen";
+        return;
+      }
+      if (els.importFileName) els.importFileName.textContent = file.name;
       els.importJsonInput.value = await file.text();
     });
     els.btnImportUrl.addEventListener("click", async () => {
@@ -3614,6 +3935,7 @@
         entry: "",
       });
       renderStoryCardsList();
+      persistAdventureSettings().catch((err) => showError(err.message));
     });
 
     els.btnContext.addEventListener("click", () => openContextViewer("next"));
@@ -3667,119 +3989,13 @@
     document.querySelectorAll(".clear-card-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = document.getElementById(btn.dataset.clearTarget);
-        if (target) target.value = "";
+        if (target) {
+          target.value = "";
+          target.dispatchEvent(new Event("input", { bubbles: true }));
+          target.dispatchEvent(new Event("change", { bubbles: true }));
+        }
       });
     });
-
-    function numInputVal(el, fallback) {
-      if (!el || el.value === "") return fallback;
-      const n = Number(el.value);
-      return Number.isNaN(n) ? fallback : n;
-    }
-
-    function readAiSettingsFromForm() {
-      return {
-        temperature: numInputVal(els.settingTemp, 0.85),
-        max_tokens: numInputVal(els.settingMaxTokens, 320),
-        top_p: numInputVal(els.settingTopP, 0.95),
-        top_k: numInputVal(els.settingTopK, 64),
-        repeat_penalty: numInputVal(els.settingRepeatPenalty, 1.05),
-        presence_penalty: numInputVal(els.settingPresencePenalty, 0),
-        frequency_penalty: numInputVal(els.settingFrequencyPenalty, 0),
-        context_length: clampContextLength(numInputVal(els.settingContextLength, 16384)),
-        auto_summarize: els.settingAutoSummarize.checked,
-        memory_bank_enabled: els.settingMemoryBank.checked,
-        raw_model_output: els.settingRawOutput.checked,
-        follow_latest_text: els.settingFollowLatest.checked,
-        reasoning_effort:
-          REASONING_EFFORTS[Number(els.settingReasoningEffort?.value || 0)]?.key || "off",
-        enable_thinking: Number(els.settingReasoningEffort?.value || 0) > 0,
-      };
-    }
-
-    let saveFeedbackTimer = null;
-    function flashSavedStatus() {
-      if (!els.settingsSaveStatus) return;
-      if (saveFeedbackTimer) clearTimeout(saveFeedbackTimer);
-      els.settingsSaveStatus.textContent = "Saved ✓";
-      els.settingsSaveStatus.classList.add("saved");
-      saveFeedbackTimer = setTimeout(() => {
-        els.settingsSaveStatus.textContent = "All changes auto-save";
-        els.settingsSaveStatus.classList.remove("saved");
-      }, 1400);
-    }
-
-    async function persistAiSettingsOnly() {
-      const settingsPayload = readAiSettingsFromForm();
-      if (state.currentStory) {
-        const data = await api(
-          `/api/stories/${encodeURIComponent(state.currentStory.id)}`,
-          {
-            method: "PATCH",
-            body: JSON.stringify({ settings: settingsPayload, save_as_default: true }),
-          }
-        );
-        state.currentStory = data.story;
-      } else {
-        await api("/api/settings", {
-          method: "PATCH",
-          body: JSON.stringify({ settings: settingsPayload }),
-        });
-      }
-      flashSavedStatus();
-    }
-
-    let adventureSaveTimer = null;
-    async function persistAdventureSettings() {
-      if (adventureSaveTimer) {
-        clearTimeout(adventureSaveTimer);
-        adventureSaveTimer = null;
-      }
-      if (!state.currentStory) {
-        await persistAiSettingsOnly();
-        return;
-      }
-      const tagsList = (els.storyDetailsTags.value || "")
-        .split(",")
-        .map((t) => t.trim())
-        .filter(Boolean);
-      const nextTitle = els.storyDetailsTitle.value.trim() || state.currentStory.title;
-      const payload = {
-        title: nextTitle,
-        description: els.storyDetailsDesc.value,
-        tags: tagsList,
-        ai_instructions: els.storyAiInstructions.value,
-        story_summary: els.storySummaryInput.value,
-        plot_essentials: els.plotEssentialsInput.value,
-        authors_note: els.authorsNoteInput.value,
-        third_person: els.storyThirdPerson.checked,
-        character_name: els.storyCharacterName.value.trim(),
-        story_cards: state.currentStory.story_cards || [],
-        builtin_script: state.currentStory.builtin_script || { enabled: true, library: "", input: "", context: "", output: "" },
-        attached_scripts: state.currentStory.attached_scripts || [],
-        settings: readAiSettingsFromForm(),
-        save_as_default: true,
-      };
-      const data = await api(
-        `/api/stories/${encodeURIComponent(state.currentStory.id)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(payload),
-        }
-      );
-      state.currentStory = data.story;
-      els.storyTitle.value = data.story.title || nextTitle;
-      updateModeUI();
-      flashSavedStatus();
-    }
-
-    function scheduleAdventureSave() {
-      if (!state.currentStory) return;
-      if (adventureSaveTimer) clearTimeout(adventureSaveTimer);
-      adventureSaveTimer = setTimeout(() => {
-        persistAdventureSettings().catch((err) => showError(err.message));
-      }, 400);
-    }
 
     if (els.settingContextLengthSlider) {
       els.settingContextLengthSlider.addEventListener("input", () => {

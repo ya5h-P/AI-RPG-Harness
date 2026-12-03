@@ -548,32 +548,19 @@
       </div>
     </div>
 
-    <!-- Scenario Selection & Creation Modal -->
+    <!-- Scenario Creation & Edit Modal -->
     <div id="scenario-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="scenario-modal-title">
-      <div class="modal-card">
+      <div class="modal-card context-modal-card">
         <div class="modal-header">
           <div>
-            <h2 id="scenario-modal-title">Scenarios</h2>
-            <p class="modal-subtitle">Select a scenario to play, or create your own with a name and fixed opening message.</p>
+            <h2 id="scenario-modal-title">Create Scenario</h2>
+            <p class="modal-subtitle">Create or edit a scenario with a name, opening message, instructions, and optional story cards.</p>
           </div>
           <button id="btn-close-scenarios" class="close-btn" aria-label="Close">×</button>
         </div>
 
         <div class="modal-body">
-          <section class="scenario-list-pane">
-            <div class="pane-head" style="display: flex; justify-content: space-between; align-items: center;">
-              <label class="field-label">Available Scenarios</label>
-              <button type="button" id="btn-open-import" class="chip-btn">
-                📥 Import URL / JSON
-              </button>
-            </div>
-            <div id="scenarios-grid" class="scenarios-grid"></div>
-          </section>
-
           <section class="scenario-form-pane">
-            <div class="pane-head">
-              <label id="scenario-form-heading" class="field-label">Create Scenario</label>
-            </div>
 
             <div class="form-field">
               <label class="field-label" for="scenario-name-input">Name</label>
@@ -883,7 +870,11 @@
 
           <div class="import-divider"><span>OR Upload / Paste JSON</span></div>
 
-          <input id="import-file-input" type="file" accept=".json,application/json" />
+          <div class="import-file-row">
+            <input id="import-file-input" type="file" accept=".json,application/json" class="hidden" />
+            <label for="import-file-input" class="secondary-btn import-file-btn">Choose file</label>
+            <span id="import-file-name" class="import-file-name">No file chosen</span>
+          </div>
           <textarea
             id="import-json-input"
             class="script-code-editor"
@@ -893,7 +884,6 @@
           <div id="import-error" class="form-error hidden"></div>
         </div>
         <div class="play-setup-footer">
-          <button id="btn-cancel-import" type="button" class="secondary-btn">Cancel</button>
           <button id="btn-confirm-import" type="button" class="primary-btn">Import JSON</button>
         </div>
       </div>
@@ -926,13 +916,30 @@
           </div>
 
           <div class="form-field">
-            <label class="field-label" for="ep-model-input">Model Name</label>
-            <div class="import-url-row">
-              <input id="ep-model-input" type="text" list="ep-models-datalist" placeholder="Auto-selected if 1 model is offered" />
+            <label class="field-label" for="ep-model-select">Model</label>
+            <div class="ep-model-row">
+              <div id="ep-model-static" class="ep-model-static is-empty" aria-live="polite">No model detected</div>
+              <select id="ep-model-select" class="hidden" aria-label="Choose offered model"></select>
+              <input id="ep-model-input" type="hidden" />
               <button id="btn-ep-refresh-models" type="button" class="secondary-btn" title="Fetch available models from /v1/models">↻ Fetch</button>
             </div>
-            <select id="ep-model-select" class="hidden" aria-label="Choose offered model"></select>
-            <datalist id="ep-models-datalist"></datalist>
+          </div>
+
+          <div id="ep-model-info" class="ep-model-info">
+            <div class="ep-model-info-head">
+              <span class="field-label">Active Model Info</span>
+              <span id="ep-info-status" class="ep-info-status offline">Offline</span>
+            </div>
+            <div class="ep-model-info-grid">
+              <div class="ep-info-item">
+                <span class="ep-info-label">Max Context</span>
+                <span id="ep-info-context" class="ep-info-value">—</span>
+              </div>
+              <div class="ep-info-item">
+                <span class="ep-info-label">Thinking Levels</span>
+                <div id="ep-info-thinking" class="ep-info-thinking">—</div>
+              </div>
+            </div>
           </div>
 
           <div id="ep-status-msg" class="context-warning-banner hidden"></div>
