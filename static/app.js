@@ -295,9 +295,11 @@
     const hasUndoStack = (state.currentStory?.undo_stack || []).length > 0;
     const hasRedoStack = (state.currentStory?.redo_stack || []).length > 0;
 
+    const hasInput = Boolean(els.playerInput.value.trim());
+
     els.btnSend.textContent = genBusy ? "Stop" : "Send";
     els.btnSend.classList.toggle("danger", genBusy);
-    els.btnSend.disabled = state.isMutating || (!hasStory && !genBusy);
+    els.btnSend.disabled = state.isMutating || (!genBusy && (!hasStory || !hasInput));
     els.btnAddOnly.disabled = busy || !hasStory || state.mode === "guide";
     els.btnUndo.disabled = busy || !hasStory || (!hasUndoStack && (segs.length === 0 || onlyFixedOpening));
     els.btnRedo.disabled = busy || !hasStory || !hasRedoStack;
@@ -1076,6 +1078,13 @@
 
     let activeProseRun = null;
     let prevInlineSeg = null;
+    let latestAiSegId = null;
+    for (let i = segs.length - 1; i >= 0; i--) {
+      if (segs[i].kind === "ai") {
+        latestAiSegId = segs[i].id;
+        break;
+      }
+    }
 
     for (const seg of segs) {
       const canSwipeRetry =
@@ -1170,6 +1179,7 @@
       const el = document.createElement("span");
       el.className =
         `segment segment-inline kind-${seg.kind}` +
+        (seg.id === latestAiSegId ? " latest-ai-turn" : "") +
         (state.activeToolbarSegmentId === seg.id ? " toolbar-open" : "") +
         (canSwipeRetry ? " swipable-retry" : "");
       el.dataset.segId = seg.id;
@@ -2596,7 +2606,7 @@
     let isContinuingInline = false;
 
     const streamEl = document.createElement("span");
-    streamEl.className = "segment segment-inline kind-ai";
+    streamEl.className = "segment segment-inline kind-ai latest-ai-turn";
     const contentSpan = document.createElement("span");
     contentSpan.className = "segment-text streaming-cursor stream-continuation";
     streamEl.appendChild(contentSpan);
@@ -2604,6 +2614,9 @@
     let streamAttached = false;
     const ensureStreamAttached = () => {
       if (!streamAttached) {
+        els.storyFeed.querySelectorAll(".latest-ai-turn").forEach((node) => {
+          node.classList.remove("latest-ai-turn");
+        });
         const empty = els.storyFeed.querySelector(".empty-state");
         if (empty) empty.remove();
         const segsNow = state.currentStory?.segments || [];

@@ -1929,7 +1929,7 @@ class TestServerAPI(unittest.TestCase):
         self.assertNotIn("Continue immediately after the player's action/dialogue above", prior_say_user)
         self.assertIn("Continue immediately after the player's action/dialogue above", msgs2[-1]["content"])
 
-    def test_thinking_tokens_do_not_count_toward_max_tokens(self):
+    def test_thinking_and_output_use_separate_turns(self):
         _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
         story_id = created["story"]["id"]
         self._req(
@@ -1948,13 +1948,20 @@ class TestServerAPI(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                chunks = [
-                    {"choices": [{"delta": {"reasoning_content": "Let me think carefully about every detail here. " * 4}}]},
-                    {"choices": [{"delta": {"content": "The door creaks open. "}}]},
-                    {"choices": [{"delta": {"content": "A cold draft sweeps across the floorboards. "}}]},
-                    {"choices": [{"delta": {"content": "This extra sentence should be cut off after max_tokens."}}]},
-                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
-                ]
+                if len(captured_payloads) == 1:
+                    # Turn 1: thinking, unrestricted; content after reasoning triggers Turn 1 abort.
+                    chunks = [
+                        {"choices": [{"delta": {"reasoning_content": "Let me think carefully about every detail here. " * 4}}]},
+                        {"choices": [{"delta": {"content": "Turn 1 draft should not be emitted."}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                    ]
+                else:
+                    # Turn 2: output only, restricted to response length.
+                    chunks = [
+                        {"choices": [{"delta": {"content": "The door creaks open. "}}]},
+                        {"choices": [{"delta": {"content": "A cold draft sweeps across the floorboards."}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                    ]
                 for chunk in chunks:
                     try:
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
@@ -1985,10 +1992,25 @@ class TestServerAPI(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as resp:
                 raw_sse = resp.read().decode("utf-8")
 
-            self.assertGreater(captured_payloads[0]["max_tokens"], 12)
+            self.assertEqual(len(captured_payloads), 2)
+            # Turn 1: thinking enabled, unrestricted (no max_tokens)
+            self.assertNotIn("max_tokens", captured_payloads[0])
+            self.assertTrue(captured_payloads[0]["chat_template_kwargs"]["enable_thinking"])
+            self.assertEqual(captured_payloads[0]["reasoning_effort"], "medium")
+
+            # Turn 2: thinking disabled, restricted to response length, receives Turn 1 reasoning
+            self.assertEqual(captured_payloads[1]["max_tokens"], 12)
+            self.assertFalse(captured_payloads[1]["chat_template_kwargs"]["enable_thinking"])
+            self.assertNotIn("reasoning_effort", captured_payloads[1])
+            self.assertIn(
+                "Let me think carefully about every detail here.",
+                captured_payloads[1]["messages"][-1]["content"],
+            )
+
             self.assertIn("event: reasoning", raw_sse)
             self.assertIn("The door creaks open.", raw_sse)
-            self.assertNotIn("This extra sentence should be cut off", raw_sse)
+            self.assertIn("A cold draft sweeps across the floorboards.", raw_sse)
+            self.assertNotIn("Turn 1 draft should not be emitted.", raw_sse)
         finally:
             server.LLM_URL = orig_llm_url
             mock_llm.shutdown()

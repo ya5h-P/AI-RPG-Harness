@@ -666,6 +666,13 @@ button:disabled {
   color: var(--text);
 }
 
+.segment.segment-inline.latest-ai-turn {
+  text-decoration: underline;
+  text-decoration-color: rgba(232, 173, 102, 0.4);
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1.5px;
+}
+
 @media (hover: hover) {
   .segment.segment-inline:hover {
     background: rgba(255, 255, 255, 0.07);
@@ -874,6 +881,7 @@ button:disabled {
   border-radius: 7px;
   font-size: 0.84rem;
   font-weight: 500;
+  line-height: 1.2;
   display: none;
   align-items: center;
   gap: 5px;
@@ -931,11 +939,18 @@ button:disabled {
 .quick-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   flex-wrap: nowrap;
 }
 
 .quick-actions .ghost-btn {
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 0.84rem;
+  font-weight: 500;
+  line-height: 1.2;
+  display: inline-flex;
+  align-items: center;
   white-space: nowrap;
 }
 
@@ -2094,7 +2109,45 @@ button:disabled {
 .retry-group {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  overflow: hidden;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.retry-group:hover:not(:has(button:disabled)) {
+  background: var(--bg-panel);
+  border-color: var(--border);
+}
+
+.retry-group:has(button:disabled) {
+  opacity: 0.45;
+}
+
+.retry-group .ghost-btn {
+  border: none;
+  border-radius: 0;
+  padding: 8px 12px;
+}
+
+.retry-group .ghost-btn:disabled {
+  opacity: 1;
+}
+
+.retry-group .ghost-btn + .ghost-btn {
+  border-left: 1px solid transparent;
+  padding: 8px 10px;
+}
+
+.retry-group:hover:not(:has(button:disabled)) .ghost-btn + .ghost-btn {
+  border-left-color: var(--border);
+}
+
+.retry-group .ghost-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border);
 }
 
 .retry-changes-bar {
@@ -2744,7 +2797,7 @@ button:disabled {
   }
 
   .composer-top {
-    gap: 6px;
+    gap: 8px;
     flex-wrap: nowrap;
   }
 
@@ -2777,21 +2830,29 @@ button:disabled {
     flex: 1 1 auto;
     width: auto;
     flex-wrap: nowrap;
-    justify-content: flex-end;
-    gap: 2px;
+    justify-content: space-between;
+    gap: 4px;
     overflow-x: auto;
   }
 
   .quick-actions .ghost-btn {
-    padding: 5px 5px;
-    font-size: 0.74rem;
+    padding: 8px 10px;
+    font-size: 0.78rem;
     white-space: nowrap;
     flex-shrink: 0;
   }
 
   .quick-actions .retry-group {
     flex-shrink: 0;
-    gap: 1px;
+    gap: 0;
+  }
+
+  .quick-actions .retry-group .ghost-btn {
+    padding: 8px 9px;
+  }
+
+  .quick-actions .retry-group .ghost-btn + .ghost-btn {
+    padding: 8px 8px;
   }
 
   .input-row {

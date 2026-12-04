@@ -216,7 +216,7 @@ def _build_chat_payload(
     *,
     stream: bool,
     temperature: float = 0.85,
-    max_tokens: int = 320,
+    max_tokens: int | None = 320,
     top_p: float | None = None,
     top_k: int | None = None,
     repeat_penalty: float | None = None,
@@ -230,18 +230,18 @@ def _build_chat_payload(
     if effort not in ("off", "low", "medium", "high", "xhigh"):
         effort = "medium" if enable_thinking else "off"
     thinking_on = effort != "off"
-    upstream_max_tokens = _effective_upstream_max_tokens(
-        max_tokens,
-        effort,
-        available_context_tokens=available_context_tokens,
-    )
     payload: dict[str, Any] = {
         "model": _resolve_model_name(cfg),
         "messages": messages,
         "stream": stream,
         "temperature": temperature,
-        "max_tokens": upstream_max_tokens,
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = _effective_upstream_max_tokens(
+            max_tokens,
+            effort,
+            available_context_tokens=available_context_tokens,
+        )
     if top_p is not None:
         payload["top_p"] = top_p
     if presence_penalty is not None:
@@ -1736,31 +1736,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         req_path = (parsed.path or "/v1/chat/completions") + (f"?{parsed.query}" if parsed.query else "")
 
-        prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
-        available_ctx_tokens: int | None = None
-        if not input_stopped and not context_stopped:
-            ctx_lim = int(plan.get("context_limit") or 0)
-            if ctx_lim > 0:
-                available_ctx_tokens = max(settings.max_tokens, ctx_lim - prompt_tokens_est - 64)
-
-        payload = _build_chat_payload(
-            cfg,
-            messages,
-            stream=True,
-            temperature=settings.temperature,
-            max_tokens=settings.max_tokens,
-            top_p=settings.top_p,
-            top_k=settings.top_k,
-            repeat_penalty=settings.repeat_penalty,
-            presence_penalty=settings.presence_penalty,
-            frequency_penalty=settings.frequency_penalty,
-            enable_thinking=settings.enable_thinking,
-            reasoning_effort=settings.reasoning_effort,
-            available_context_tokens=available_ctx_tokens,
-        )
-        thinking_on = bool(payload.get("chat_template_kwargs", {}).get("enable_thinking")) or (
-            str(payload.get("reasoning_effort") or "off").lower() != "off"
-        )
+        effort = (settings.reasoning_effort or ("medium" if settings.enable_thinking else "off")).strip().lower()
+        if effort not in ("off", "low", "medium", "high", "xhigh"):
+            effort = "medium" if settings.enable_thinking else "off"
+        thinking_on = effort != "off"
 
         is_continue = (
             user_seg is None
@@ -1781,7 +1760,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         prefix_flushed = not is_continue_ai
         pre_removed_sentences: list[str] = []
 
-        conn: http.client.HTTPConnection | None = None
         collected_tokens: list[str] = []
         collected_reasoning: list[str] = []
         finish_reason: str | None = None
@@ -1805,92 +1783,170 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if out_tok:
                 self._send_sse_event("token", {"token": out_tok})
 
-        try:
-            conn_cls = (
-                http.client.HTTPSConnection
-                if parsed.scheme == "https"
-                else http.client.HTTPConnection
-            )
-            conn = conn_cls(host, port, timeout=180)
-            conn.request(
-                "POST",
-                req_path,
-                body=json.dumps(payload).encode("utf-8"),
-                headers=_llm_headers(api_key),
-            )
-            resp = conn.getresponse()
-            if resp.status != 200:
-                err_body = resp.read().decode("utf-8", errors="replace")
-                self._send_sse_event(
-                    "error",
-                    {"message": f"LLM returned HTTP {resp.status}: {err_body[:300]}"},
-                )
-                return
-
-            while True:
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if data_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data_str)
-                except json.JSONDecodeError:
-                    continue
-
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                if choices[0].get("finish_reason"):
-                    finish_reason = choices[0].get("finish_reason")
-                delta = choices[0].get("delta") or {}
-
-                r_tok = delta.get("reasoning_content")
-                if r_tok:
-                    collected_reasoning.append(r_tok)
-                    self._send_sse_event("reasoning", {"token": r_tok})
-
-                tok = delta.get("content")
-                if tok:
-                    collected_tokens.append(tok)
-                    if not prefix_flushed:
-                        if len("".join(collected_tokens)) >= 100:
-                            _flush_continue_prefix()
-                    else:
-                        self._send_sse_event("token", {"token": tok})
-                    if thinking_on and estimate_tokens("".join(collected_tokens)) >= settings.max_tokens:
-                        finish_reason = "length"
-                        break
-
-            if not prefix_flushed and collected_tokens:
-                _flush_continue_prefix()
-
-        except (BrokenPipeError, ConnectionResetError):
-            client_disconnected = True
-        except Exception as e:
+        def _stream_llm_turn(
+            turn_payload: dict[str, Any],
+            *,
+            thinking_only: bool = False,
+        ) -> tuple[bool, str | None, bool]:
+            """Stream one /chat/completions turn, returning (ok, finish_reason, client_disconnected)."""
+            conn: http.client.HTTPConnection | None = None
+            turn_finish_reason: str | None = None
             try:
-                self._send_sse_event(
-                    "error",
-                    {
-                        "message": (
-                            f"Could not reach llama-server at {LLM_URL}: {e}. "
-                            "Make sure serve-gemma4-26b-96k.sh is running."
-                        )
-                    },
+                conn_cls = (
+                    http.client.HTTPSConnection
+                    if parsed.scheme == "https"
+                    else http.client.HTTPConnection
                 )
-            except Exception:
-                pass
-            return
-        finally:
-            if conn is not None:
+                conn = conn_cls(host, port, timeout=180)
+                conn.request(
+                    "POST",
+                    req_path,
+                    body=json.dumps(turn_payload).encode("utf-8"),
+                    headers=_llm_headers(api_key),
+                )
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    err_body = resp.read().decode("utf-8", errors="replace")
+                    self._send_sse_event(
+                        "error",
+                        {"message": f"LLM returned HTTP {resp.status}: {err_body[:300]}"},
+                    )
+                    return False, None, False
+
+                while True:
+                    raw_line = resp.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    if choices[0].get("finish_reason"):
+                        turn_finish_reason = choices[0].get("finish_reason")
+                    delta = choices[0].get("delta") or {}
+
+                    r_tok = delta.get("reasoning_content") or delta.get("reasoning")
+                    if r_tok:
+                        collected_reasoning.append(r_tok)
+                        self._send_sse_event("reasoning", {"token": r_tok})
+
+                    tok = delta.get("content")
+                    if tok:
+                        if thinking_only:
+                            # Thinking phase finished once the model begins emitting content;
+                            # abort Turn 1 so Turn 2 can generate output within max_tokens.
+                            break
+                        collected_tokens.append(tok)
+                        if not prefix_flushed:
+                            if len("".join(collected_tokens)) >= 100:
+                                _flush_continue_prefix()
+                        else:
+                            self._send_sse_event("token", {"token": tok})
+
+                return True, turn_finish_reason, False
+            except (BrokenPipeError, ConnectionResetError):
+                return False, turn_finish_reason, True
+            except Exception as e:
                 try:
-                    conn.close()
+                    self._send_sse_event(
+                        "error",
+                        {
+                            "message": (
+                                f"Could not reach llama-server at {LLM_URL}: {e}. "
+                                "Make sure serve-gemma4-26b-96k.sh is running."
+                            )
+                        },
+                    )
                 except Exception:
                     pass
+                return False, None, False
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        if thinking_on:
+            # Turn 1: thinking only, unrestricted (no max_tokens cap).
+            turn1_payload = _build_chat_payload(
+                cfg,
+                messages,
+                stream=True,
+                temperature=settings.temperature,
+                max_tokens=None,
+                top_p=settings.top_p,
+                top_k=settings.top_k,
+                repeat_penalty=settings.repeat_penalty,
+                presence_penalty=settings.presence_penalty,
+                frequency_penalty=settings.frequency_penalty,
+                enable_thinking=settings.enable_thinking,
+                reasoning_effort=settings.reasoning_effort,
+            )
+            ok, _, client_disconnected = _stream_llm_turn(turn1_payload, thinking_only=True)
+            if client_disconnected:
+                pass
+            elif not ok:
+                return
+            else:
+                # Turn 2: output only, thinking disabled, restricted to response length.
+                turn2_messages = [dict(m) for m in messages]
+                reasoning_text = "".join(collected_reasoning).strip()
+                if reasoning_text and turn2_messages:
+                    turn2_messages[-1]["content"] = (
+                        f"{turn2_messages[-1]['content']}\n\n"
+                        "[Internal Reasoning (already completed — do NOT repeat or output this "
+                        "reasoning; write ONLY the final story response directly):\n"
+                        f"{reasoning_text}]"
+                    )
+                turn2_payload = _build_chat_payload(
+                    cfg,
+                    turn2_messages,
+                    stream=True,
+                    temperature=settings.temperature,
+                    max_tokens=settings.max_tokens,
+                    top_p=settings.top_p,
+                    top_k=settings.top_k,
+                    repeat_penalty=settings.repeat_penalty,
+                    presence_penalty=settings.presence_penalty,
+                    frequency_penalty=settings.frequency_penalty,
+                    enable_thinking=False,
+                    reasoning_effort="off",
+                )
+                ok, finish_reason, client_disconnected = _stream_llm_turn(turn2_payload)
+                if not ok and not client_disconnected:
+                    return
+        else:
+            payload = _build_chat_payload(
+                cfg,
+                messages,
+                stream=True,
+                temperature=settings.temperature,
+                max_tokens=settings.max_tokens,
+                top_p=settings.top_p,
+                top_k=settings.top_k,
+                repeat_penalty=settings.repeat_penalty,
+                presence_penalty=settings.presence_penalty,
+                frequency_penalty=settings.frequency_penalty,
+                enable_thinking=False,
+                reasoning_effort="off",
+            )
+            ok, finish_reason, client_disconnected = _stream_llm_turn(payload)
+            if not ok and not client_disconnected:
+                return
+
+        if not client_disconnected and not prefix_flushed and collected_tokens:
+            _flush_continue_prefix()
 
         full_text = "".join(collected_tokens).strip()
         if full_text and finish_reason == "length" and not settings.raw_model_output:
