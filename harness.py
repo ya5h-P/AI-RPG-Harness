@@ -440,6 +440,8 @@ def validate_llm_url(url: str) -> str:
     def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
         if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
             raise ValueError(f"Blocked unsafe IP address in LLM URL: {ip_obj}")
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in ipaddress.IPv6Network("fc00::/7"):
+            raise ValueError(f"Blocked private IPv6 metadata range in LLM URL: {ip_obj}")
         if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
             mapped = ip_obj.ipv4_mapped
             if mapped.is_link_local or mapped.is_multicast or mapped.is_unspecified:

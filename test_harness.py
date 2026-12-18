@@ -3193,7 +3193,7 @@ class TestServerAPI(_IsolatedStateMixin):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.read().decode("utf-8")
 
     def _assert_generation_clean(self, story_id: str, expected_last_kind: str) -> dict:
@@ -3276,15 +3276,7 @@ class TestServerAPI(_IsolatedStateMixin):
                 self._assert_generation_clean(story_id, "do")
 
             mode["kind"] = "timeout"
-            orig_http_conn = server.http.client.HTTPConnection
-
-            class _ShortTimeoutHTTPConnection(orig_http_conn):
-                def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
-                    if port == mock_port:
-                        timeout = 0.15
-                    super().__init__(host, port=port, timeout=timeout, **kwargs)
-
-            with mock.patch.object(server.http.client, "HTTPConnection", _ShortTimeoutHTTPConnection):
+            with mock.patch.object(server, "_safe_urlopen", side_effect=TimeoutError("timed out")):
                 sse_timeout = self._post_generate_sse(story_id, "try timeout")
             release_timeout.set()
             self.assertIn("event: error", sse_timeout)
@@ -3969,6 +3961,37 @@ class QuickWinsTests(_IsolatedStateMixin):
         plan_w = harness.build_context_plan(story, apply_context_scripts=True)
         self.assertTrue(plan_w["replaced_wholesale"])
         self.assertEqual(plan_w["messages"], [{"role": "user", "content": "META_CARD_PROMPT"}])
+
+    def test_validate_llm_url_rejects_private_ipv6_ranges(self):
+        for url in (
+            "http://[fc00::1]/v1",
+            "http://[fd00:ec2::254]/v1",
+        ):
+            with self.assertRaises(ValueError, msg=url):
+                harness.validate_llm_url(url)
+
+    def test_oneshot_llm_call_uses_safe_urlopen(self):
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def read(self):
+                return b'{"choices": [{"message": {"content": "safe response"}}]}'
+
+        with mock.patch.object(server, "_safe_urlopen", return_value=FakeResponse()) as safe_open:
+            with mock.patch.object(
+                urllib.request,
+                "urlopen",
+                side_effect=AssertionError("raw urlopen bypassed the safety wrapper"),
+            ):
+                self.assertEqual(server._call_llm_oneshot("system", "user"), "safe response")
+        self.assertGreaterEqual(safe_open.call_count, 1)
+        self.assertTrue(any(call.kwargs.get("timeout") == 60 for call in safe_open.call_args_list))
 
     def test_response_budget_in_system_prompt(self):
         story = harness.Story(

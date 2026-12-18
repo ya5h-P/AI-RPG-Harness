@@ -1696,7 +1696,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 headers=_llm_headers(str(cfg.get("api_key") or "")),
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with _safe_urlopen(req, timeout=1.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return len(data.get("tokens") or []), True
         except Exception:
@@ -1757,7 +1757,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 headers=_llm_headers(api_key),
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with _safe_urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 summary = (
                     ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
@@ -2124,10 +2124,7 @@ def _run_generation_job(
         active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
         api_key = str(cfg.get("api_key") or "")
         chat_url = _v1_url(active_url, "/chat/completions")
-        parsed = urllib.parse.urlparse(chat_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        req_path = (parsed.path or "/v1/chat/completions") + (f"?{parsed.query}" if parsed.query else "")
+        validate_llm_url(active_url)
 
         effort = (settings.reasoning_effort or ("medium" if settings.enable_thinking else "off")).strip().lower()
         if effort not in _CANONICAL_EFFORT_ORDER:
@@ -2186,78 +2183,80 @@ def _run_generation_job(
         ) -> tuple[bool, str | None, bool]:
             """Stream one /chat/completions turn, returning (ok, finish_reason, cancelled)."""
             nonlocal collected_chars
-            conn: http.client.HTTPConnection | None = None
             turn_finish_reason: str | None = None
             content_tokens_seen = 0
             try:
-                conn_cls = (
-                    http.client.HTTPSConnection
-                    if parsed.scheme == "https"
-                    else http.client.HTTPConnection
-                )
-                conn = conn_cls(host, port, timeout=180)
-                conn.request(
-                    "POST",
-                    req_path,
-                    body=json.dumps(turn_payload).encode("utf-8"),
+                req = urllib.request.Request(
+                    chat_url,
+                    data=json.dumps(turn_payload).encode("utf-8"),
                     headers=_llm_headers(api_key),
+                    method="POST",
                 )
-                resp = conn.getresponse()
-                if resp.status != 200:
-                    err_body = resp.read().decode("utf-8", errors="replace")
-                    job.emit(
-                        "error",
-                        {"message": f"LLM returned HTTP {resp.status}: {err_body[:300]}"},
-                    )
-                    return False, None, False
+                with _safe_urlopen(req, timeout=180) as resp:
+                    if resp.status != 200:
+                        err_body = resp.read().decode("utf-8", errors="replace")
+                        job.emit(
+                            "error",
+                            {"message": f"LLM returned HTTP {resp.status}: {err_body[:300]}"},
+                        )
+                        return False, None, False
 
-                while True:
-                    if job.cancel_event.is_set():
-                        return False, turn_finish_reason, True
-                    raw_line = resp.readline()
-                    if job.cancel_event.is_set():
-                        return False, turn_finish_reason, True
-                    if not raw_line:
-                        break
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
+                    while True:
+                        if job.cancel_event.is_set():
+                            return False, turn_finish_reason, True
+                        raw_line = resp.readline()
+                        if job.cancel_event.is_set():
+                            return False, turn_finish_reason, True
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
 
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    if choices[0].get("finish_reason"):
-                        turn_finish_reason = choices[0].get("finish_reason")
-                    delta = choices[0].get("delta") or {}
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        if choices[0].get("finish_reason"):
+                            turn_finish_reason = choices[0].get("finish_reason")
+                        delta = choices[0].get("delta") or {}
 
-                    r_tok = delta.get("reasoning_content") or delta.get("reasoning")
-                    if r_tok:
-                        collected_reasoning.append(r_tok)
-                        job.emit("reasoning", {"token": r_tok})
+                        r_tok = delta.get("reasoning_content") or delta.get("reasoning")
+                        if r_tok:
+                            collected_reasoning.append(r_tok)
+                            job.emit("reasoning", {"token": r_tok})
 
-                    tok = delta.get("content")
-                    if tok:
-                        collected_tokens.append(tok)
-                        collected_chars += len(tok)
-                        if not prefix_flushed:
-                            if collected_chars >= 100:
-                                _flush_continue_prefix()
-                        else:
-                            job.emit("token", {"token": tok})
-                        if max_content_tokens is not None and max_content_tokens > 0:
-                            content_tokens_seen += 1 if len(tok) <= 16 else max(1, (len(tok) + 3) // 4)
-                            if content_tokens_seen >= max_content_tokens:
-                                turn_finish_reason = "length"
-                                break
-
-                return True, turn_finish_reason, False
+                        tok = delta.get("content")
+                        if tok:
+                            collected_tokens.append(tok)
+                            collected_chars += len(tok)
+                            if not prefix_flushed:
+                                if collected_chars >= 100:
+                                    _flush_continue_prefix()
+                            else:
+                                job.emit("token", {"token": tok})
+                            if max_content_tokens is not None and max_content_tokens > 0:
+                                content_tokens_seen += 1 if len(tok) <= 16 else max(1, (len(tok) + 3) // 4)
+                                if content_tokens_seen >= max_content_tokens:
+                                    turn_finish_reason = "length"
+                                    break
+                    return True, turn_finish_reason, False
+            except urllib.error.HTTPError as e:
+                try:
+                    err_body = e.read().decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = str(e)
+                job.emit(
+                    "error",
+                    {"message": f"LLM returned HTTP {e.code}: {err_body[:300]}"},
+                )
+                return False, None, False
             except Exception as e:
                 if job.cancel_event.is_set():
                     return False, turn_finish_reason, True
@@ -2266,12 +2265,6 @@ def _run_generation_job(
                     {"message": f"Could not reach LLM endpoint at {active_url}: {e}."},
                 )
                 return False, None, False
-            finally:
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
 
         if thinking_on:
             # Single-turn generation keeps token-0 reasoning_effort constant for KV prompt caching
@@ -2428,7 +2421,7 @@ def _call_llm_oneshot(
         headers=_llm_headers(api_key),
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _safe_urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         return (
             ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
