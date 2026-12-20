@@ -4609,6 +4609,14 @@ class QuickWinsTests(_IsolatedStateMixin):
                 ("corrupt_story", "Bad", 0, "", 0.0, "{bad json"),
             )
             conn.execute(
+                "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, ?, ?, ?, ?)",
+                ("array_story", "BadArr", 0, "", 0.0, "[]"),
+            )
+            conn.execute(
+                "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, ?, ?, ?, ?)",
+                ("null_story", "BadNull", 0, "", 0.0, "null"),
+            )
+            conn.execute(
                 "INSERT INTO scenarios (id, name, scenario_type, created_at, updated_at, data) VALUES (?, ?, ?, ?, ?, ?)",
                 ("corrupt_sc", "Bad", "story", 0.0, 0.0, "{bad json"),
             )
@@ -4622,9 +4630,12 @@ class QuickWinsTests(_IsolatedStateMixin):
         (harness.SCRIPTS_DIR / "corrupt_script.json").write_text("{bad json", encoding="utf-8")
 
         self.assertIsNone(harness.load_story("corrupt_story"))
+        self.assertIsNone(harness.load_story("array_story"))
+        self.assertIsNone(harness.load_story("null_story"))
         self.assertIsNone(harness.load_scenario("corrupt_sc"))
         self.assertIsNone(harness.load_script("corrupt_script"))
-        self.assertEqual([s["id"] for s in harness.list_stories() if s["id"] == "corrupt_story"], [])
+        bad_story_ids = {"corrupt_story", "array_story", "null_story"}
+        self.assertEqual([s["id"] for s in harness.list_stories() if s["id"] in bad_story_ids], [])
         self.assertEqual([s["id"] for s in harness.list_scenarios() if s["id"] == "corrupt_sc"], [])
         self.assertEqual([s["id"] for s in harness.list_scripts() if s["id"] == "corrupt_script"], [])
         self.assertEqual(harness._read_settings_doc(), {})

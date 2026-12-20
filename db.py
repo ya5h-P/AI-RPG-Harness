@@ -214,10 +214,28 @@ def delete_story_row(db_path: Path, story_id: str) -> bool:
 def list_story_rows(db_path: Path) -> list[dict[str, Any]]:
     conn = _connect(db_path)
     try:
-        rows = conn.execute(
-            "SELECT id, title, segment_count, preview, updated_at "
-            "FROM stories ORDER BY updated_at DESC"
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT id, title, segment_count, preview, updated_at "
+                "FROM stories "
+                "WHERE CASE WHEN json_valid(data) THEN json_type(data) END = 'object' "
+                "ORDER BY updated_at DESC"
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such function" not in str(exc).lower():
+                raise
+            raw_rows = conn.execute(
+                "SELECT id, title, segment_count, preview, updated_at, data "
+                "FROM stories ORDER BY updated_at DESC"
+            ).fetchall()
+            rows = []
+            for row in raw_rows:
+                try:
+                    parsed = json.loads(row["data"])
+                    if isinstance(parsed, dict):
+                        rows.append(row)
+                except (json.JSONDecodeError, TypeError):
+                    continue
         return [
             {
                 "id": row["id"],
