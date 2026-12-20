@@ -2755,11 +2755,15 @@ button:disabled {
 /* Main Home Page (Adventures & Scenarios Tabs) */
 .home-view {
   flex: 1;
+  min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 24px 20px;
 }
 
 .home-container {
+  width: 100%;
+  min-width: 0;
   max-width: 980px;
   margin: 0 auto;
   display: flex;
@@ -3080,10 +3084,15 @@ button:disabled {
   gap: 8px;
 }
 
+.home-pane {
+  min-width: 0;
+}
+
 .home-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
   gap: 12px;
+  min-width: 0;
 }
 
 .home-card {
@@ -3094,6 +3103,9 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   transition: border-color 0.15s, background 0.15s;
 }
 
@@ -3111,6 +3123,7 @@ button:disabled {
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .home-card-title {
@@ -3118,6 +3131,8 @@ button:disabled {
   font-weight: 600;
   color: var(--text);
   line-height: 1.3;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .home-card-badge {
@@ -3139,6 +3154,9 @@ button:disabled {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   flex: 1;
 }
 
@@ -3443,7 +3461,7 @@ button:disabled {
   }
 
   .home-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .chat-setup-stage {
