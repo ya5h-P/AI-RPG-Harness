@@ -7,7 +7,7 @@
 *Self-hosted · Zero Python dependencies · Local & Cloud AI · Desktop & Mobile*
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Node.js 18+](https://img.shields.io/badge/Node.js-18%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-f5b759.svg)](LICENSE)
 
 [Features](#features) · [Installation](#installation) · [How to Play](#how-to-play) · [Technical Information](#technical-information)
@@ -92,7 +92,7 @@ AI RPG Harness gives you a clean, distraction-free dark-mode home for interactiv
 
 ### What You Need
 - **Python 3.10+** *(uses only Python's built-in library—nothing to `pip install`)*
-- **Node.js 18+** *(used for scenario scripts and optional URL imports)*
+- **Node.js 22+** *(used for scenario scripts with `--permission` support and optional URL imports)*
 - **An AI model to connect to:** a local server like [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (`llama-server`), **Ollama**, **LM Studio**, or **vLLM**—or a cloud API key (such as **OpenRouter** or **OpenAI**)
 - *(Optional)* **Playwright + Firefox** — only needed if you want to import scenarios directly from `play.aidungeon.com` links
 
@@ -144,7 +144,7 @@ Make sure [Tailscale](https://tailscale.com/) is connected on both your computer
 ### Everyday Commands
 
 ```bash
-./start.sh --bg --tailscale   # Run in the background (logs to logs/server.log)
+./start.sh --bg --tailscale   # Run in the background (logs to data/logs/server.log)
 ./start.sh status             # Check AI server & Web UI health + show phone URL
 ./start.sh stop               # Stop the background server
 ./start.sh test               # Run the automated test suite
@@ -202,10 +202,11 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 
 | Component | Files | Implementation Details |
 | :--- | :--- | :--- |
-| **HTTP & SSE Server** | `server.py` | Python 3.10+ stdlib `ThreadingHTTPServer`, per-story `threading.Lock` synchronization, Server-Sent Events (SSE) streaming proxy, `30s` idle socket timeout, graceful client-disconnect handling. |
-| **Core Engine** | `harness.py` | Dataclass models (`Story`, `Scenario`, `StoryCard`, `MemoryItem`, `Script`, `Segment`), recursive Multiple Choice inheritance (up to depth 12), `${placeholder}` substitution, context planner, TF-IDF Memory Bank, and atomic JSON writes (`.tmp` + `os.replace`). |
-| **JS Script Sandbox** | `script_runner.py` | Isolated Node.js `vm` execution per hook (`library`, `input`, `context`, `output`) with timeouts (`2.5s` library, `3.0s` hook, `6.0s` subprocess). Exposes AI Dungeon-compatible `state`, `info`, `history`, `storyCards` / `worldInfo`, `quests`, and card CRUD helpers. |
-| **URL Importer** | `aidungeon_importer.mjs` | Optional Playwright (headless Firefox) GraphQL response interceptor for `play.aidungeon.com`, with recursive option-tree hydration (up to depth 4, max 30 fetches). |
+| **HTTP & SSE Server** | `server.py` | Python 3.10+ stdlib `ThreadingHTTPServer`, per-story `threading.Lock` synchronization, SSRF-hardened IP-pinned proxy with redirect validation, Server-Sent Events (SSE) streaming, `30s` idle socket timeout, and graceful client-disconnect handling. |
+| **Core Engine** | `harness.py` | Dataclass models (`Story`, `Scenario`, `StoryCard`, `MemoryItem`, `Script`, `Segment`), recursive Multiple Choice inheritance (up to depth 12), `${placeholder}` substitution, context planner, TF-IDF Memory Bank, and atomic JSON writes (`.tmp` + `os.replace`) for script files. |
+| **SQLite Storage** | `db.py` | Stdlib `sqlite3` layer in WAL mode (`data/ai_dungeon.db`) storing `scenarios`, `stories`, and `kv` entries (`settings`, `tag_library`, `scenarios_seeded`). |
+| **JS Script Sandbox** | `script_runner.py` | Isolated Node.js `vm` execution per hook (`library`, `input`, `context`, `output`) with timeouts (`2.5s` library, `3.0s` hook, `8.0s` subprocess). Exposes AI Dungeon-compatible `state`, `info`, `history`, `storyCards` / `worldInfo`, `quests`, and card CRUD helpers. |
+| **URL Importer** | `aidungeon_importer.mjs` | Optional Playwright (headless Firefox) GraphQL response interceptor for `play.aidungeon.com`, with recursive option-tree hydration (up to depth 4, max 30 fetches, default `65s` import budget). |
 | **Web Frontend** | `static/index.html`, `static/style.css`, `static/app.js` | Zero-build vanilla HTML/CSS/JS SPA with SSE streaming, touch swipe carousel for retry variants, and debounced auto-save settings. |
 
 ### Context Budgeting & Memory Pipeline
@@ -245,6 +246,8 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 | `LLAMA_SERVE_SCRIPT` | *(optional)* | Path to a local bash script launched by the Web UI's `Start LLM` button |
 | `TAILSCALE` | `0` | Set to `1` / `true` to bind your Tailscale IPv4 address automatically |
 | `APP_AUTH_TOKEN` | *(optional)* | Bearer token required on state-changing `/api/*` requests when set |
+| `IMPORT_TIMEOUT_MS` | `65000` | Overall time budget (ms) for a `play.aidungeon.com` URL import |
+| `MAX_CONCURRENT_URL_IMPORTS` | `2` | Maximum concurrent Playwright URL import subprocesses |
 
 </details>
 
@@ -255,13 +258,13 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 .
 ├── server.py                # Stdlib HTTP/SSE server, REST API & OpenAI-compatible LLM proxy
 ├── harness.py               # Data models, choice inheritance, context planner, memory & dedup
+├── db.py                    # Stdlib SQLite (WAL) storage layer for stories, scenarios & kv state
 ├── script_runner.py         # Node.js vm runner for AI Dungeon-compatible JS hooks
 ├── aidungeon_importer.mjs   # Optional Playwright scraper for play.aidungeon.com scenarios
 ├── start.sh                 # Launcher, Tailscale binding, background control, status & test runner
 ├── test_harness.py          # Automated unit & API test suite
-├── package.json             # Optional Playwright dependency manifest
-├── scenarios/               # Starter scenarios (tavern.json, station.json) & user scenarios
-├── tag_library.json         # Shared tag library for scenario tagging & filtering
+├── package.json             # Optional Playwright dependency & test/check scripts
+├── .github/workflows/ci.yml # CI running unittest discovery & JS syntax checks
 ├── docs/screenshots/        # README UI screenshots
 └── static/
     ├── index.html           # Single-page app shell, drawers & modals
@@ -269,11 +272,10 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
     └── app.js               # Client state, SSE streaming, swipe carousel & auto-save editors
 ```
 
-**Runtime files created locally (gitignored):**
-- `stories/` — Saved adventures (segments, retry variants, undo/redo stacks, memories, script state)
-- `scripts/` — Reusable scripts and cached community scripts (`Inner Self`, `Auto-Cards`)
-- `settings.json` — Persisted global AI settings and active endpoint configuration
-- `logs/` — Background server logs (`server.log`, `llama-server.log`)
+**Runtime files created locally under `data/` (gitignored):**
+- `data/ai_dungeon.db` — SQLite database (WAL mode) storing saved adventures (`stories`), seeded & user scenarios (`scenarios`), and key-value state (`settings`, `tag_library`, `scenarios_seeded`)
+- `data/scripts/` — Reusable scripts and cached community scripts (`Inner Self`, `Auto-Cards`)
+- `data/logs/` — Background server logs (`server.log`, `llama-server.log`)
 
 </details>
 
@@ -285,13 +287,14 @@ No live LLM server is required—the suite uses local mock HTTP servers in isola
 ./start.sh test
 # or directly:
 python3 -m unittest -v test_harness.py
+# or run the CI checks (tests + JS syntax check):
+npm test
 ```
 
 ### Security & Trust Model
 - There is no built-in TLS or user login UI; set `APP_AUTH_TOKEN` to require a Bearer token on state-changing `/api/*` requests, and bind only to `127.0.0.1` or a private overlay network such as Tailscale.
-- State-changing API routes enforce same-origin CSRF checks (`Origin`/`Host` and `Sec-Fetch-Site`), `Content-Type: application/json`, and a `10 MB` JSON request body limit. LLM endpoint URLs are restricted to `http://` / `https://` while blocking link-local/cloud metadata addresses and scoping saved API keys to their URL origin.
-- `settings.json` (which stores endpoint API keys) is written with `0600` file permissions.
-- Node.js's `vm` module runs with `--permission` (when supported), a `128 MB` memory limit, and `8 MB` I/O caps for convenience, not as a hardened security boundary against untrusted JavaScript. Only run scripts from sources you trust.
+- State-changing API routes enforce same-origin CSRF checks (`Origin`/`Host` and `Sec-Fetch-Site`), `Content-Type: application/json`, and a `10 MB` JSON request body limit. LLM endpoint URLs are restricted to `http://` / `https://` without embedded credentials, pinned to validated resolved IPs to mitigate DNS rebinding, blocked from link-local, multicast, unspecified, IPv6 ULA (`fc00::/7`), IPv4-mapped unsafe, and cloud metadata addresses, and re-validated across redirects (stripping `Authorization` on cross-origin redirects). Saved API keys are scoped to their URL origin and persisted in `data/ai_dungeon.db` (gitignored, without explicit `0600` chmod).
+- Node.js's `vm` module runs with `--permission`, an empty environment (`env={}`), a `128 MB` memory limit (`--max-old-space-size=128`), and `8 MB` stdin/stdout caps for convenience, not as a hardened security boundary against untrusted JavaScript. Only run scripts from sources you trust.
 
 ---
 
