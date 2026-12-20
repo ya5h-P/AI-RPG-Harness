@@ -14,7 +14,7 @@ Usage: ./start.sh [command|options]
 Commands:
   (default)        Start Web UI in foreground
   --tailscale      Also bind Tailscale IP so you can play from your phone
-  --bg             Start in background (writes logs/server.log + .server.pid)
+  --bg             Start in background (writes data/logs/server.log + .server.pid)
   status           Check LLM server and Web UI health + print URLs
   stop             Stop background Web UI server
   test             Run the unit test suite
@@ -134,15 +134,15 @@ for arg in "$@"; do
   esac
 done
 
-mkdir -p "$ROOT/logs"
+mkdir -p "$ROOT/data/logs"
 
 if [[ "$BG_MODE" -eq 1 ]]; then
   cmd_stop >/dev/null 2>&1 || true
-  nohup env PORT="$APP_PORT" python3 "$ROOT/server.py" "${SERVER_ARGS[@]}" >"$ROOT/logs/server.log" 2>&1 &
+  nohup env PORT="$APP_PORT" python3 "$ROOT/server.py" "${SERVER_ARGS[@]}" >"$ROOT/data/logs/server.log" 2>&1 &
   echo $! >"$PID_FILE"
   sleep 0.6
   cmd_status
-  echo "Logs: $ROOT/logs/server.log"
+  echo "Logs: $ROOT/data/logs/server.log"
   exit 0
 fi
 

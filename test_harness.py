@@ -642,6 +642,8 @@ class _IsolatedStateMixin(unittest.TestCase):
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.tmpdir = self.tmp
+        self.orig_data_dir = harness.DATA_DIR
+        self.orig_db_path = harness.DB_PATH
         self.orig_stories_dir = harness.STORIES_DIR
         self.orig_scenarios_dir = harness.SCENARIOS_DIR
         self.orig_scripts_dir = harness.SCRIPTS_DIR
@@ -659,11 +661,14 @@ class _IsolatedStateMixin(unittest.TestCase):
         server.LLM_URL = self._TEST_LLM_SENTINEL
         server._BOOT_LLM_URL = self._TEST_LLM_SENTINEL
 
-        harness.STORIES_DIR = Path(self.tmp.name) / "stories"
-        harness.SCENARIOS_DIR = Path(self.tmp.name) / "scenarios"
-        harness.SCRIPTS_DIR = Path(self.tmp.name) / "scripts"
-        harness.TAG_LIBRARY_PATH = Path(self.tmp.name) / "tag_library.json"
-        server.LOGS_DIR = Path(self.tmp.name) / "logs"
+        harness.DATA_DIR = Path(self.tmp.name) / "data"
+        harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
+        harness.db.reset_init_cache(harness.DB_PATH)
+        harness.STORIES_DIR = harness.DATA_DIR / "stories"
+        harness.SCENARIOS_DIR = harness.DATA_DIR / "scenarios"
+        harness.SCRIPTS_DIR = harness.DATA_DIR / "scripts"
+        harness.TAG_LIBRARY_PATH = harness.DATA_DIR / "tag_library.json"
+        server.LOGS_DIR = harness.DATA_DIR / "logs"
         self._reset_global_runtime_state()
 
     def tearDown(self):
@@ -675,6 +680,9 @@ class _IsolatedStateMixin(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        harness.db.reset_init_cache(harness.DB_PATH)
+        harness.DATA_DIR = self.orig_data_dir
+        harness.DB_PATH = self.orig_db_path
         harness.STORIES_DIR = self.orig_stories_dir
         harness.SCENARIOS_DIR = self.orig_scenarios_dir
         harness.SCRIPTS_DIR = self.orig_scripts_dir
@@ -4594,10 +4602,24 @@ class QuickWinsTests(_IsolatedStateMixin):
         harness.ensure_stories_dir()
         harness.ensure_scenarios_dir()
         harness.ensure_scripts_dir()
-        (harness.STORIES_DIR / "corrupt_story.json").write_text("{bad json", encoding="utf-8")
-        (harness.SCENARIOS_DIR / "corrupt_sc.json").write_text("{bad json", encoding="utf-8")
+        conn = harness.db._connect(harness.DB_PATH)
+        try:
+            conn.execute(
+                "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, ?, ?, ?, ?)",
+                ("corrupt_story", "Bad", 0, "", 0.0, "{bad json"),
+            )
+            conn.execute(
+                "INSERT INTO scenarios (id, name, scenario_type, created_at, updated_at, data) VALUES (?, ?, ?, ?, ?, ?)",
+                ("corrupt_sc", "Bad", "story", 0.0, 0.0, "{bad json"),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+                ("settings", "{bad json"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
         (harness.SCRIPTS_DIR / "corrupt_script.json").write_text("{bad json", encoding="utf-8")
-        harness._settings_file().write_text("{bad json", encoding="utf-8")
 
         self.assertIsNone(harness.load_story("corrupt_story"))
         self.assertIsNone(harness.load_scenario("corrupt_sc"))
@@ -4705,14 +4727,11 @@ class QuickWinsTests(_IsolatedStateMixin):
             harness._fetch_community_source = orig_fetch
 
     def test_settings_presets_cap_and_scenario_seeding(self):
-        import stat
-
         harness._write_settings_doc({"custom_flag": "keep-me", "endpoint": {"llm_url": "http://127.0.0.1:8080"}})
         harness.save_default_settings(harness.StorySettings(temperature=0.77))
         raw_doc = harness._read_settings_doc()
         self.assertEqual(raw_doc.get("custom_flag"), "keep-me")
         self.assertEqual(raw_doc.get("temperature"), 0.77)
-        self.assertEqual(stat.S_IMODE(harness._settings_file().stat().st_mode), 0o600)
 
         for i in range(22):
             harness.save_endpoint_config({
@@ -4723,13 +4742,19 @@ class QuickWinsTests(_IsolatedStateMixin):
         self.assertEqual(len(loaded_ep["presets"]), 20)
         self.assertEqual(loaded_ep["presets"][-1]["name"], "Preset 21")
 
-        for p in list(harness.SCENARIOS_DIR.glob("*")):
-            p.unlink()
+        for sc in harness.list_scenarios():
+            harness.delete_scenario(sc["id"])
+        conn = harness.db._connect(harness.DB_PATH)
+        try:
+            conn.execute("DELETE FROM kv WHERE key = ?", ("scenarios_seeded",))
+            conn.commit()
+        finally:
+            conn.close()
         harness.save_scenario(harness.Scenario(id="imported_first", name="Imported", opening="Hello"))
         harness.ensure_scenarios_dir()
-        self.assertTrue((harness.SCENARIOS_DIR / ".seeded").exists())
+        self.assertEqual(harness.db.get_kv(harness.DB_PATH, "scenarios_seeded"), "1")
         self.assertIsNotNone(harness.load_scenario("tavern"))
-        (harness.SCENARIOS_DIR / "tavern.json").unlink()
+        harness.delete_scenario("tavern")
         harness.ensure_scenarios_dir()
         self.assertIsNone(harness.load_scenario("tavern"))
 
@@ -4791,9 +4816,12 @@ class TestMediumBatch1(unittest.TestCase):
         self.assertGreater(p["max_completion_tokens"], 300)
 
         # Bounded max_tokens and cumulative-char client cutoff during thinking_on
-        orig_stories = harness.STORIES_DIR
+        orig_data_dir, orig_db_path, orig_stories = harness.DATA_DIR, harness.DB_PATH, harness.STORIES_DIR
         tmp = TemporaryDirectory()
-        harness.STORIES_DIR = Path(tmp.name)
+        harness.DATA_DIR = Path(tmp.name)
+        harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
+        harness.STORIES_DIR = harness.DATA_DIR / "stories"
+        harness.db.reset_init_cache(harness.DB_PATH)
         captured_payloads = []
         try:
             st = harness.Story(
@@ -4842,13 +4870,17 @@ class TestMediumBatch1(unittest.TestCase):
             # Stopped at ~40 chars (4 chunks = 48 chars), not 10 chunks (120 chars)
             self.assertLessEqual(len(updated.segments[-1].text), 52)
         finally:
-            harness.STORIES_DIR = orig_stories
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.DATA_DIR, harness.DB_PATH, harness.STORIES_DIR = orig_data_dir, orig_db_path, orig_stories
             tmp.cleanup()
 
     def test_30_memory_maintenance_race_pending_and_trim(self):
-        orig_stories = harness.STORIES_DIR
+        orig_data_dir, orig_db_path, orig_stories = harness.DATA_DIR, harness.DB_PATH, harness.STORIES_DIR
         tmp = TemporaryDirectory()
-        harness.STORIES_DIR = Path(tmp.name)
+        harness.DATA_DIR = Path(tmp.name)
+        harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
+        harness.STORIES_DIR = harness.DATA_DIR / "stories"
+        harness.db.reset_init_cache(harness.DB_PATH)
         try:
             segs = [harness.Segment(id=f"s{i}", kind="ai", text=f"Event number {i} happened in the valley.") for i in range(15)]
             st = harness.Story(
@@ -4895,7 +4927,8 @@ class TestMediumBatch1(unittest.TestCase):
                 self.assertNotIn("m30-pend", server._maintenance_inflight)
                 self.assertNotIn("m30-pend", server._maintenance_pending)
         finally:
-            harness.STORIES_DIR = orig_stories
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.DATA_DIR, harness.DB_PATH, harness.STORIES_DIR = orig_data_dir, orig_db_path, orig_stories
             tmp.cleanup()
 
     def test_31_overlap_trim_and_reconciled_stream(self):
@@ -4920,9 +4953,12 @@ class TestMediumBatch1(unittest.TestCase):
         self.assertEqual(len(removed), 1)
 
         # 4. text_replace event emitted when post-processing trims streamed output
-        orig_stories = harness.STORIES_DIR
+        orig_data_dir, orig_db_path, orig_stories = harness.DATA_DIR, harness.DB_PATH, harness.STORIES_DIR
         tmp = TemporaryDirectory()
-        harness.STORIES_DIR = Path(tmp.name)
+        harness.DATA_DIR = Path(tmp.name)
+        harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
+        harness.STORIES_DIR = harness.DATA_DIR / "stories"
+        harness.db.reset_init_cache(harness.DB_PATH)
         try:
             st = harness.Story(
                 id="m31",
@@ -4957,19 +4993,25 @@ class TestMediumBatch1(unittest.TestCase):
             rep_ev = next(ev for ev in job.events if ev[0] == "text_replace")
             self.assertEqual(rep_ev[1]["text"], "A complete sentence.")
         finally:
-            harness.STORIES_DIR = orig_stories
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.DATA_DIR, harness.DB_PATH, harness.STORIES_DIR = orig_data_dir, orig_db_path, orig_stories
             tmp.cleanup()
 
 
 class TestMediumBatch2(unittest.TestCase):
     def setUp(self):
         self._tmp = TemporaryDirectory()
+        self._orig_data_dir = harness.DATA_DIR
+        self._orig_db_path = harness.DB_PATH
         self._orig_stories = harness.STORIES_DIR
         self._orig_scenarios = harness.SCENARIOS_DIR
         self._orig_scripts = harness.SCRIPTS_DIR
-        harness.STORIES_DIR = Path(self._tmp.name) / "stories"
-        harness.SCENARIOS_DIR = Path(self._tmp.name) / "scenarios"
-        harness.SCRIPTS_DIR = Path(self._tmp.name) / "scripts"
+        harness.DATA_DIR = Path(self._tmp.name) / "data"
+        harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
+        harness.db.reset_init_cache(harness.DB_PATH)
+        harness.STORIES_DIR = harness.DATA_DIR / "stories"
+        harness.SCENARIOS_DIR = harness.DATA_DIR / "scenarios"
+        harness.SCRIPTS_DIR = harness.DATA_DIR / "scripts"
         harness.ensure_scenarios_dir()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
         self.port = self.httpd.server_address[1]
@@ -4979,6 +5021,9 @@ class TestMediumBatch2(unittest.TestCase):
     def tearDown(self):
         self.httpd.shutdown()
         self.httpd.server_close()
+        harness.db.reset_init_cache(harness.DB_PATH)
+        harness.DATA_DIR = self._orig_data_dir
+        harness.DB_PATH = self._orig_db_path
         harness.STORIES_DIR = self._orig_stories
         harness.SCENARIOS_DIR = self._orig_scenarios
         harness.SCRIPTS_DIR = self._orig_scripts

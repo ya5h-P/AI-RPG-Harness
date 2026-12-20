@@ -93,7 +93,7 @@ from script_runner import run_js_hook
 
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
-LOGS_DIR = BASE_DIR / "logs"
+LOGS_DIR = BASE_DIR / "data" / "logs"
 
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080").rstrip("/")
 _BOOT_LLM_URL = LLM_URL

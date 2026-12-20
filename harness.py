@@ -24,11 +24,14 @@ from pathlib import Path
 from typing import Any
 
 from script_runner import run_js_hook
+import db
 
-STORIES_DIR = Path(__file__).parent / "stories"
-SCENARIOS_DIR = Path(__file__).parent / "scenarios"
-SCRIPTS_DIR = Path(__file__).parent / "scripts"
-TAG_LIBRARY_PATH = Path(__file__).parent / "tag_library.json"
+DATA_DIR = Path(__file__).parent / "data"
+DB_PATH = DATA_DIR / "ai_dungeon.db"
+STORIES_DIR = DATA_DIR / "stories"
+SCENARIOS_DIR = DATA_DIR / "scenarios"
+SCRIPTS_DIR = DATA_DIR / "scripts"
+TAG_LIBRARY_PATH = DATA_DIR / "tag_library.json"
 _TAG_LIBRARY_LOCK = threading.Lock()
 
 DEFAULT_AI_INSTRUCTIONS = (
@@ -383,24 +386,24 @@ def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
 
 
 def _settings_file() -> Path:
-    return STORIES_DIR.parent / "settings.json"
+    return DATA_DIR / "settings.json"
 
 
 def _read_settings_doc() -> dict[str, Any]:
     with _SETTINGS_LOCK:
-        p = _settings_file()
-        if not p.exists():
-            return {}
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        raw = db.get_kv(DB_PATH, "settings")
+        if raw is not None:
+            try:
+                data = json.loads(raw)
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+        return {}
 
 
 def _write_settings_doc(doc: dict[str, Any]) -> None:
     with _SETTINGS_LOCK:
-        _atomic_write_text(_settings_file(), json.dumps(doc, indent=2), mode=0o600)
+        db.set_kv(DB_PATH, "settings", json.dumps(doc, indent=2))
 
 
 def load_default_settings() -> StorySettings:
@@ -410,7 +413,7 @@ def load_default_settings() -> StorySettings:
 
 
 def save_default_settings(settings: StorySettings) -> StorySettings:
-    """Persist user default AI settings atomically to settings.json (preserving other keys)."""
+    """Persist user default AI settings atomically to SQLite (preserving other keys)."""
     with _SETTINGS_LOCK:
         doc = _read_settings_doc()
         doc.update(asdict(settings))
@@ -557,7 +560,7 @@ def _normalize_presets(raw_presets: Any) -> list[dict[str, str]]:
 
 
 def load_endpoint_config() -> dict[str, Any]:
-    """Load active LLM endpoint & saved presets from settings.json (with env fallbacks)."""
+    """Load active LLM endpoint & saved presets from SQLite (with env fallbacks)."""
     base = default_endpoint_config()
     doc = _read_settings_doc()
     raw = doc.get("endpoint") if isinstance(doc.get("endpoint"), dict) else {}
@@ -575,7 +578,7 @@ def load_endpoint_config() -> dict[str, Any]:
 
 
 def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Persist active LLM endpoint & saved presets atomically to settings.json."""
+    """Persist active LLM endpoint & saved presets atomically to SQLite."""
     with _SETTINGS_LOCK:
         cur = load_endpoint_config()
         presets = _normalize_presets(cfg["presets"]) if "presets" in cfg else list(cur["presets"])
@@ -2632,29 +2635,23 @@ def list_scripts() -> list[dict[str, Any]]:
 
 
 def ensure_scenarios_dir() -> None:
-    SCENARIOS_DIR.mkdir(parents=True, exist_ok=True)
-    marker = SCENARIOS_DIR / ".seeded"
-    if not marker.exists():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if db.get_kv(DB_PATH, "scenarios_seeded") is None:
         for item in STARTER_SCENARIOS:
-            if not _scenario_path(item["id"]).exists():
+            if db.load_scenario_row(DB_PATH, item["id"]) is None:
                 sc = Scenario(
                     id=item["id"],
                     name=item["name"],
                     opening=item["opening"],
                 )
                 save_scenario(sc)
-        marker.write_text("1\n", encoding="utf-8")
-
-
-def _scenario_path(scenario_id: str) -> Path:
-    return SCENARIOS_DIR / f"{_safe_id(scenario_id)}.json"
+        db.set_kv(DB_PATH, "scenarios_seeded", "1")
 
 
 def save_scenario(scenario: Scenario) -> Scenario:
-    SCENARIOS_DIR.mkdir(parents=True, exist_ok=True)
     scenario.updated_at = time.time()
-    path = _scenario_path(scenario.id)
-    _atomic_write_text(path, json.dumps(scenario.to_dict(), indent=2))
+    _safe_id(scenario.id)
+    db.save_scenario_row(DB_PATH, scenario.to_dict())
     return scenario
 
 
@@ -2800,37 +2797,39 @@ TAG_SYNONYMS: dict[str, str] = {
 def load_tag_library() -> list[str]:
     """Load the persistent canonical tag library, seeding from DEFAULT_TAG_LIBRARY if absent."""
     with _TAG_LIBRARY_LOCK:
-        if TAG_LIBRARY_PATH.exists():
+        raw_text = db.get_kv(DB_PATH, "tag_library")
+        if raw_text is not None:
             try:
-                data = json.loads(TAG_LIBRARY_PATH.read_text(encoding="utf-8"))
+                data = json.loads(raw_text)
                 raw = data.get("tags") if isinstance(data, dict) else data
                 if isinstance(raw, list) and raw:
                     return normalize_scenario_tags(raw, max_tags=500)
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError):
                 pass
         seeded = normalize_scenario_tags(DEFAULT_TAG_LIBRARY, max_tags=500)
-        _atomic_write_text(TAG_LIBRARY_PATH, json.dumps({"tags": seeded}, indent=2))
+        db.set_kv(DB_PATH, "tag_library", json.dumps({"tags": seeded}, indent=2))
         return seeded
 
 
 def register_tags_in_library(new_tags: list[str]) -> list[str]:
-    """Add any new canonical tags to tag_library.json and return the updated library."""
+    """Add any new canonical tags to the SQLite tag library and return the updated library."""
     if not new_tags:
         return load_tag_library()
     with _TAG_LIBRARY_LOCK:
         existing: list[str] = []
-        if TAG_LIBRARY_PATH.exists():
+        raw_text = db.get_kv(DB_PATH, "tag_library")
+        if raw_text is not None:
             try:
-                data = json.loads(TAG_LIBRARY_PATH.read_text(encoding="utf-8"))
+                data = json.loads(raw_text)
                 raw = data.get("tags") if isinstance(data, dict) else data
                 if isinstance(raw, list):
                     existing = raw
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError):
                 existing = []
         if not existing:
             existing = list(DEFAULT_TAG_LIBRARY)
         merged = normalize_scenario_tags([*existing, *new_tags], max_tags=500)
-        _atomic_write_text(TAG_LIBRARY_PATH, json.dumps({"tags": merged}, indent=2))
+        db.set_kv(DB_PATH, "tag_library", json.dumps({"tags": merged}, indent=2))
         return merged
 
 
@@ -2919,10 +2918,10 @@ def create_scenario(
 def load_scenario(scenario_id: str) -> Scenario | None:
     ensure_scenarios_dir()
     try:
-        path = _scenario_path(scenario_id)
-        if not path.exists():
+        sid = _safe_id(scenario_id)
+        data = db.load_scenario_row(DB_PATH, sid)
+        if data is None:
             return None
-        data = json.loads(path.read_text(encoding="utf-8"))
         return Scenario.from_dict(data)
     except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError):
         return None
@@ -2931,21 +2930,17 @@ def load_scenario(scenario_id: str) -> Scenario | None:
 def delete_scenario(scenario_id: str) -> bool:
     ensure_scenarios_dir()
     try:
-        path = _scenario_path(scenario_id)
+        sid = _safe_id(scenario_id)
     except ValueError:
         return False
-    if path.exists():
-        path.unlink()
-        return True
-    return False
+    return db.delete_scenario_row(DB_PATH, sid)
 
 
 def list_scenarios() -> list[dict[str, Any]]:
     ensure_scenarios_dir()
     items: list[dict[str, Any]] = []
-    for path in SCENARIOS_DIR.glob("*.json"):
+    for data in db.list_scenario_rows(DB_PATH):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
             items.append(Scenario.from_dict(data).to_dict())
         except Exception:
             continue
@@ -3146,27 +3141,23 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
 
 
 def ensure_stories_dir() -> None:
-    STORIES_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def _story_path(story_id: str) -> Path:
-    return STORIES_DIR / f"{_safe_id(story_id)}.json"
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def save_story(story: Story) -> Story:
     ensure_stories_dir()
     story.updated_at = time.time()
-    path = _story_path(story.id)
-    _atomic_write_text(path, json.dumps(story.to_dict(), indent=2))
+    _safe_id(story.id)
+    db.save_story_row(DB_PATH, story.to_dict())
     return story
 
 
 def load_story(story_id: str) -> Story | None:
     try:
-        path = _story_path(story_id)
-        if not path.exists():
+        sid = _safe_id(story_id)
+        data = db.load_story_row(DB_PATH, sid)
+        if data is None:
             return None
-        data = json.loads(path.read_text(encoding="utf-8"))
         return Story.from_dict(data)
     except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError):
         return None
@@ -3174,36 +3165,15 @@ def load_story(story_id: str) -> Story | None:
 
 def delete_story(story_id: str) -> bool:
     try:
-        path = _story_path(story_id)
+        sid = _safe_id(story_id)
     except ValueError:
         return False
-    if path.exists():
-        path.unlink()
-        return True
-    return False
+    return db.delete_story_row(DB_PATH, sid)
 
 
 def list_stories() -> list[dict[str, Any]]:
     ensure_stories_dir()
-    items: list[dict[str, Any]] = []
-    for path in STORIES_DIR.glob("*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            segments = data.get("segments", [])
-            preview = ""
-            if segments:
-                preview = str(segments[-1].get("text", ""))[:120]
-            items.append({
-                "id": data["id"],
-                "title": data.get("title", "Untitled Adventure"),
-                "segment_count": len(segments),
-                "preview": preview,
-                "updated_at": data.get("updated_at", path.stat().st_mtime),
-            })
-        except Exception:
-            continue
-    items.sort(key=lambda x: x["updated_at"], reverse=True)
-    return items
+    return db.list_story_rows(DB_PATH)
 
 
 _QUICKSTART_NAMES = ["Aelindra", "Kaelen", "Seraphina", "Rowan", "Theron", "Lyra", "Dorian", "Vesper"]
