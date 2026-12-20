@@ -173,7 +173,7 @@ async function hydrateOptionsTree(page, options, visited, budget, depth = 0) {
   const out = [];
   for (const opt of options.slice(0, 15)) {
     if (!opt || opt.deletedAt || !opt.shortId) continue;
-    if (visited.has(opt.shortId) || budget.count >= budget.max) {
+    if (visited.has(opt.shortId) || budget.count >= budget.max || (budget.deadline && Date.now() >= budget.deadline)) {
       out.push({
         id: String(opt.id || opt.shortId),
         shortId: opt.shortId,
@@ -235,7 +235,33 @@ async function main() {
     launchOpts.executablePath = executablePath;
   }
 
+  const budgetMs = Math.max(10000, Number(process.env.IMPORT_TIMEOUT_MS) || 65000);
+  const deadline = Date.now() + budgetMs;
+
   const browser = await firefox.launch(launchOpts);
+  let closed = false;
+  const closeBrowser = async () => {
+    if (closed) return;
+    closed = true;
+    try {
+      await browser.close();
+    } catch {
+      // ignore
+    }
+  };
+  const onSignal = async () => {
+    await closeBrowser();
+    process.exit(1);
+  };
+  process.once("SIGTERM", onSignal);
+  process.once("SIGINT", onSignal);
+  const watchdog = setTimeout(async () => {
+    console.error(`Timed out exceeding overall import budget (${budgetMs}ms).`);
+    await closeBrowser();
+    process.exit(1);
+  }, budgetMs);
+  watchdog.unref?.();
+
   try {
     const context = await browser.newContext();
     const page = await context.newPage();
@@ -252,7 +278,7 @@ async function main() {
       page,
       options,
       new Set([shortId]),
-      { count: 0, max: 30 },
+      { count: 0, max: 30, deadline },
       0
     );
 
@@ -276,7 +302,10 @@ async function main() {
     };
     process.stdout.write(JSON.stringify(output));
   } finally {
-    await browser.close();
+    clearTimeout(watchdog);
+    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSignal);
+    await closeBrowser();
   }
 }
 

@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -231,7 +232,7 @@ def resolve_context_limit(
     return max(1024, min(MAX_FALLBACK_CONTEXT_LENGTH, ctx))
 
 
-REASONING_EFFORT_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+REASONING_EFFORT_LEVELS = ("off", "on", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def normalize_reasoning_effort(
@@ -277,6 +278,7 @@ class StorySettings:
     reasoning_effort: str = "off"
     enable_thinking: bool = False
     thinking_max_tokens: int | None = None
+    script_max_tokens: int | None = None
     auto_summarize: bool = False
     memory_bank_enabled: bool = False
     raw_model_output: bool = False
@@ -305,11 +307,27 @@ class StorySettings:
             reasoning_effort=effort,
             enable_thinking=(effort != "off"),
             thinking_max_tokens=_normalize_thinking_max_tokens(data.get("thinking_max_tokens")),
+            script_max_tokens=_normalize_thinking_max_tokens(data.get("script_max_tokens")),
             auto_summarize=bool(data.get("auto_summarize")),
             memory_bank_enabled=bool(data.get("memory_bank_enabled")),
             raw_model_output=bool(data.get("raw_model_output")),
             follow_latest_text=(True if flt is None else bool(flt)),
         )
+
+
+def merge_story_settings(current: StorySettings, patch: dict[str, Any]) -> StorySettings:
+    merged = {**current.__dict__, **patch}
+    has_effort = "reasoning_effort" in patch
+    has_enable = "enable_thinking" in patch
+    if has_enable and not has_effort:
+        if patch["enable_thinking"]:
+            if merged.get("reasoning_effort") in (None, "", "off"):
+                merged["reasoning_effort"] = "medium"
+        else:
+            merged["reasoning_effort"] = "off"
+    elif has_effort and not has_enable:
+        merged.pop("enable_thinking", None)
+    return StorySettings.from_dict(merged)
 
 
 _SETTINGS_LOCK = threading.RLock()
@@ -1084,11 +1102,14 @@ def _trim_to_token_budget(text: str, budget_tokens: int) -> str:
 def trim_incomplete_sentence(text: str) -> str:
     """Trim trailing partial sentence fragment when generation ends mid-sentence."""
     s = text.strip()
-    if not s or s[-1] in '.!?"\'…\n':
+    if not s or s[-1] in '.!?"\'\u201d\u2019)]…\n':
         return s
     last_end = max(s.rfind("."), s.rfind("!"), s.rfind("?"), s.rfind("…"), s.rfind("\n"))
     if last_end > len(s) // 4:
-        return s[: last_end + 1].strip()
+        end_pos = last_end + 1
+        while end_pos < len(s) and s[end_pos] in '"\'\u201d\u2019)]':
+            end_pos += 1
+        return s[:end_pos].strip()
     return s
 
 
@@ -1169,6 +1190,8 @@ def _strip_suffix_prefix_overlap(text: str, prev_text: str) -> tuple[str, str]:
         if start_idx > 0 and prev[start_idx - 1].isalnum():
             continue
         if prev_lower[start_idx:] == s_lower[:ln]:
+            if ln < len(s) and s[ln].isalnum() and s[ln - 1].isalnum():
+                continue
             cut = ln
             while cut < len(s) and s[cut] in '.…,:;"\'\u201d\u2019)]' and prev[-1] in '.…':
                 cut += 1
@@ -1238,20 +1261,19 @@ def remove_repeated_leading_sentences(
     removed: list[str] = []
     if recent_norm:
         splits = list(re.finditer(sent_split_re, text))
-        if splits:
-            starts = [0] + [m.end() for m in splits]
-            ends = [m.start() for m in splits] + [len(text)]
-            idx = 0
-            while idx < len(starts) - 1:
-                sent = text[starts[idx]:ends[idx]]
-                norm = re.sub(r"\W+", " ", sent).strip().lower()
-                if norm and norm in recent_norm:
-                    removed.append(sent)
-                    idx += 1
-                else:
-                    break
-            if removed:
-                text = text[starts[idx]:].lstrip()
+        starts = [0] + [m.end() for m in splits]
+        ends = [m.start() for m in splits] + [len(text)]
+        idx = 0
+        while idx < len(starts):
+            sent = text[starts[idx]:ends[idx]]
+            norm = re.sub(r"\W+", " ", sent).strip().lower()
+            if norm and norm in recent_norm:
+                removed.append(sent)
+                idx += 1
+            else:
+                break
+        if removed:
+            text = text[starts[idx]:].lstrip() if idx < len(starts) else ""
 
     stripped, overlap_removed = _strip_suffix_prefix_overlap(text, recent_texts[-1])
     if overlap_removed:
@@ -1705,6 +1727,24 @@ def run_story_scripts(
             if isinstance(res.get("storyCards"), list):
                 cards_payload = [c for c in res["storyCards"] if isinstance(c, dict)]
                 story.story_cards = [StoryCard.from_dict(c) for c in cards_payload]
+                if _seed_inner_self_config_card(story):
+                    cards_payload = [
+                        {
+                            "id": c.id,
+                            "title": c.title,
+                            "type": c.card_type,
+                            "card_type": c.card_type,
+                            "keys": c.keys,
+                            "entry": c.entry,
+                            "value": c.entry,
+                            "description": c.description,
+                            "is_pinned": c.is_pinned,
+                            "isPinned": c.is_pinned,
+                            "use_for_character_creation": c.use_for_character_creation,
+                            "useForCharacterCreation": c.use_for_character_creation,
+                        }
+                        for c in story.story_cards
+                    ]
             current_text = res.get("text")
             if res.get("stop"):
                 stopped = True
@@ -2079,6 +2119,7 @@ def build_context_plan(
 
     script_stop = False
     replaced_wholesale = False
+    has_inline_script_prefix = False
     if apply_context_scripts and any(s.get("context", "").strip() for s in _active_scripts_for_story(story)):
         pre_plot = _effective_plot_essentials(story)
         pre_authors = _effective_authors_note(story)
@@ -2126,6 +2167,8 @@ def build_context_plan(
             used_authors = post_authors
 
         if post_front != pre_front:
+            if post_front.strip():
+                has_inline_script_prefix = True
             if raw_front and raw_front in messages[-1]["content"]:
                 messages[-1]["content"] = messages[-1]["content"].replace(raw_front, post_front, 1).strip()
             elif post_front:
@@ -2163,6 +2206,7 @@ def build_context_plan(
             if replaced_wholesale:
                 messages = [{"role": "user", "content": modified_ctx}]
             else:
+                has_inline_script_prefix = True
                 modified_body = modified_ctx
                 if mem_prefix:
                     if modified_ctx.startswith(mem_prefix):
@@ -2337,6 +2381,7 @@ def build_context_plan(
         "messages": messages,
         "script_stop": script_stop,
         "replaced_wholesale": replaced_wholesale,
+        "has_inline_script_prefix": has_inline_script_prefix,
     }
 
 
@@ -2373,10 +2418,9 @@ def inspect_story_context(
 
 
 def _safe_id(raw_id: str) -> str:
-    safe = re.sub(r"[^a-zA-Z0-9_-]", "", raw_id)
-    if not safe:
+    if not isinstance(raw_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", raw_id):
         raise ValueError("Invalid id")
-    return safe
+    return raw_id
 
 
 def ensure_scripts_dir() -> None:
@@ -2617,6 +2661,67 @@ def save_scenario(scenario: Scenario) -> Scenario:
 PLACEHOLDER_RE = re.compile(r"\$\{([^{}]+)\}")
 
 
+def _seed_inner_self_config_card(story: Story) -> bool:
+    """Auto-seed default/empty Configure Inner Self card from story character, POV, and NPC cards."""
+    cfg_card = None
+    for c in story.story_cards:
+        norm_title = re.sub(r"\s+", " ", str(c.title or "")).strip().lower()
+        if norm_title == "configure inner self":
+            cfg_card = c
+            break
+    if cfg_card is None:
+        return False
+
+    changed = False
+    player_first = ""
+    if story.character_name and story.character_name.strip():
+        player_first = story.character_name.strip().split()[0].strip('"\'.,!?:;')
+        if player_first and 'First name of player character: "Example"' in cfg_card.entry:
+            cfg_card.entry = cfg_card.entry.replace(
+                'First name of player character: "Example"',
+                f'First name of player character: "{player_first}"',
+                1,
+            )
+            changed = True
+
+    if story.third_person and "Adventure in 1st, 2nd, or 3rd person: 2nd" in cfg_card.entry:
+        cfg_card.entry = cfg_card.entry.replace(
+            "Adventure in 1st, 2nd, or 3rd person: 2nd",
+            "Adventure in 1st, 2nd, or 3rd person: 3rd",
+            1,
+        )
+        changed = True
+
+    marker = "listed from highest to lowest trigger priority:"
+    if marker in cfg_card.description:
+        idx = cfg_card.description.index(marker) + len(marker)
+        tail = cfg_card.description[idx:]
+        if not tail.strip():
+            npc_names: list[str] = []
+            seen: set[str] = set()
+            if player_first:
+                seen.add(player_first.lower())
+            for c in story.story_cards:
+                if c is cfg_card:
+                    continue
+                if str(c.card_type or "").strip().lower() != "character":
+                    continue
+                title_s = str(c.title or "").strip()
+                if not title_s or title_s.lower().startswith("configure") or title_s.startswith("🎭"):
+                    continue
+                first = title_s.split()[0].strip('"\'.,!?:;')
+                if not first:
+                    continue
+                low = first.lower()
+                if low not in seen:
+                    seen.add(low)
+                    npc_names.append(first)
+            if npc_names:
+                cfg_card.description = cfg_card.description[:idx] + "\n\n" + "\n".join(npc_names)
+                changed = True
+    return changed
+
+
 def apply_placeholders(text: str, answers: dict[str, str] | None) -> str:
     """Substitute case-sensitive ${...} placeholders in text."""
     if not text or not answers:
@@ -2624,7 +2729,7 @@ def apply_placeholders(text: str, answers: dict[str, str] | None) -> str:
 
     def _repl(match: re.Match[str]) -> str:
         key = match.group(1)
-        if key in answers and answers[key] != "":
+        if key in answers and answers[key] is not None and str(answers[key]) != "":
             return str(answers[key])
         return match.group(0)
 
@@ -2857,18 +2962,40 @@ def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 75) -> dict[str, 
     if not script_path.exists():
         raise RuntimeError(f"Missing importer script: {script_path}")
 
-    proc = subprocess.run(
+    env = {**os.environ, "IMPORT_TIMEOUT_MS": str(max(10, int(timeout) - 5) * 1000)}
+    proc = subprocess.Popen(
         ["node", str(script_path), target],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
+        start_new_session=True,
+        env=env,
     )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        raise RuntimeError(f"AI Dungeon URL import timed out after {timeout}s")
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "Unknown Playwright importer failure").strip()
+        err = (stderr or stdout or "Unknown Playwright importer failure").strip()
         if proc.returncode == 2:
             raise ValueError(err)
         raise RuntimeError(err)
-    data = json.loads(proc.stdout)
+    data = json.loads(stdout)
     if not isinstance(data, dict):
         raise RuntimeError("Importer returned invalid payload")
     return data
@@ -2912,6 +3039,15 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
     third_person = bool(
         details.get("thirdPerson", src.get("thirdPerson", src.get("third_person", False)))
     )
+    character_name = str(
+        details.get("characterName")
+        or details.get("character_name")
+        or src.get("characterName")
+        or src.get("character_name")
+        or st.get("characterName")
+        or raw.get("character_name")
+        or ""
+    ).strip()
     story_summary = str(
         st.get("storySummary")
         or raw.get("storySummary")
@@ -2943,6 +3079,8 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
     card_sources = [
         sc_obj.get("inheritedStoryCards"),
         raw.get("inheritedStoryCards"),
+        adv.get("storyCards"),
+        adv.get("story_cards"),
         sc_obj.get("storyCards"),
         st.get("storyCards"),
         raw.get("storyCards"),
@@ -2965,6 +3103,7 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
 
     raw_options = (
         raw.get("choices")
+        or sc_obj.get("choices")
         or sc_obj.get("options")
         or details.get("options")
         or raw.get("options")
@@ -2981,6 +3120,10 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
         stype = "story"
 
     raw_tags = details.get("tags") or src.get("tags") or raw.get("tags") or []
+    raw_builtin = raw.get("builtin_script") or src.get("builtin_script") or sc_obj.get("builtin_script")
+    builtin_script = _normalize_builtin_script(raw_builtin) if isinstance(raw_builtin, dict) else _default_builtin_script()
+    raw_attached = raw.get("attached_scripts") or src.get("attached_scripts") or sc_obj.get("attached_scripts")
+    attached_scripts = _normalize_attached_scripts(raw_attached) if isinstance(raw_attached, list) else []
     sc = Scenario(
         id=uuid.uuid4().hex[:10],
         name=title,
@@ -2993,8 +3136,11 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
         plot_essentials=plot_essentials,
         authors_note=authors_note,
         third_person=third_person,
+        character_name=character_name,
         tags=normalize_scenario_tags(raw_tags),
         story_cards=cards,
+        builtin_script=builtin_script,
+        attached_scripts=attached_scripts,
     )
     return save_scenario(sc)
 
@@ -3217,10 +3363,11 @@ def create_story_from_scenario(
 
     raw_cards = eff_cards_raw
     for card in raw_cards:
-        # Placeholders apply to Title, Keys, and Entry—never card_type.
+        # Placeholders apply to Title, Keys, Entry, and Description—never card_type.
         card.title = apply_placeholders(card.title, answers)
         card.keys = apply_placeholders(card.keys, answers)
         card.entry = apply_placeholders(card.entry, answers)
+        card.description = apply_placeholders(card.description, answers)
 
     plot_parts = []
     base_plot = apply_placeholders(scenario.plot_essentials if scenario else "", answers).strip()
@@ -3278,7 +3425,7 @@ def create_story_from_scenario(
         id=story_id,
         title=(title.strip() if title and title.strip() else default_title),
         scenario_id=scenario.id if scenario else "",
-        description=scenario.description if scenario else "",
+        description=apply_placeholders(scenario.description, answers) if scenario else "",
         world_description=world_desc,
         tags=list(scenario.tags) if scenario else [],
         ai_instructions=apply_placeholders(
@@ -3299,6 +3446,7 @@ def create_story_from_scenario(
         segments=segments,
         settings=load_default_settings(),
     )
+    _seed_inner_self_config_card(story)
     return save_story(story)
 
 

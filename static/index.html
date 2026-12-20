@@ -14,9 +14,9 @@
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-left">
-          <div id="llm-pill" class="llm-pill offline hidden" title="Checking LLM..." aria-label="LLM status">
+          <button type="button" id="llm-pill" class="llm-pill offline hidden" title="Checking LLM..." aria-label="LLM status">
             <span class="dot"></span>
-          </div>
+          </button>
           <button type="button" id="btn-home" class="icon-btn" title="Home (Adventures & Scenarios)">
             🏠<span class="btn-label-sm"> Home</span>
           </button>
@@ -61,10 +61,10 @@
           <div class="home-container">
             <div class="home-toolbar">
               <div class="home-tabs" role="tablist" aria-label="Main sections">
-                <button type="button" class="home-tab active" data-home-tab="adventures">
+                <button type="button" class="home-tab active" role="tab" aria-selected="true" data-home-tab="adventures">
                   Adventures
                 </button>
-                <button type="button" class="home-tab" data-home-tab="scenarios">
+                <button type="button" class="home-tab" role="tab" aria-selected="false" data-home-tab="scenarios">
                   Scenarios
                 </button>
               </div>
@@ -163,7 +163,7 @@
 
           <section class="composer">
             <div class="composer-top">
-              <div id="mode-switcher" class="mode-switcher" role="tablist" aria-label="Chat input mode">
+              <div id="mode-switcher" class="mode-switcher" role="group" aria-label="Chat input mode">
                 <button
                   type="button"
                   id="btn-mode-collapse"
@@ -177,33 +177,37 @@
                   type="button"
                   class="mode-btn active"
                   data-mode="do"
+                  aria-pressed="true"
                   title="Character action (Alt+1)"
                 >
-                  <span class="mode-icon">⚡</span> Do
+                  <span class="mode-icon" aria-hidden="true">⚡</span> Do
                 </button>
                 <button
                   type="button"
                   class="mode-btn"
                   data-mode="say"
+                  aria-pressed="false"
                   title="Character dialogue (Alt+2)"
                 >
-                  <span class="mode-icon">💬</span> Say
+                  <span class="mode-icon" aria-hidden="true">💬</span> Say
                 </button>
                 <button
                   type="button"
                   class="mode-btn"
                   data-mode="story"
+                  aria-pressed="false"
                   title="Inline story narration (Alt+3)"
                 >
-                  <span class="mode-icon">📖</span> Story
+                  <span class="mode-icon" aria-hidden="true">📖</span> Story
                 </button>
                 <button
                   type="button"
                   class="mode-btn"
                   data-mode="guide"
+                  aria-pressed="false"
                   title="Out-of-character steering guidance for this turn (Alt+4)"
                 >
-                  <span class="mode-icon">🧭</span> Guide
+                  <span class="mode-icon" aria-hidden="true">🧭</span> Guide
                 </button>
               </div>
 
@@ -293,16 +297,16 @@
           </div>
 
           <div class="drawer-tabs drawer-tabs-2 settings-main-tabs" role="tablist" aria-label="Settings sections">
-            <button type="button" class="drawer-tab active" data-settings-tab="adventure">Adventure</button>
-            <button type="button" class="drawer-tab" data-settings-tab="ai">AI Settings</button>
+            <button type="button" class="drawer-tab active" role="tab" aria-selected="true" data-settings-tab="adventure">Adventure</button>
+            <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-settings-tab="ai">AI Settings</button>
           </div>
 
           <div id="settings-pane-adventure" class="settings-section-pane">
-            <div class="drawer-tabs drawer-tabs-4">
-              <button type="button" class="drawer-tab active" data-drawer-tab="plot">Plot</button>
-              <button type="button" class="drawer-tab" data-drawer-tab="cards">Cards</button>
-              <button type="button" class="drawer-tab" data-drawer-tab="scripts">Scripts</button>
-              <button type="button" class="drawer-tab" data-drawer-tab="details">Details</button>
+            <div class="drawer-tabs drawer-tabs-4" role="tablist" aria-label="Adventure settings tabs">
+              <button type="button" class="drawer-tab active" role="tab" aria-selected="true" data-drawer-tab="plot">Plot</button>
+              <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-drawer-tab="cards">Cards</button>
+              <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-drawer-tab="scripts">Scripts</button>
+              <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-drawer-tab="details">Details</button>
             </div>
 
             <div id="tab-pane-plot" class="drawer-tab-pane">
@@ -605,8 +609,8 @@
                     <div class="effort-rail" aria-hidden="true">
                       <div id="setting-effort-fill" class="effort-rail-fill"></div>
                     </div>
-                    <div class="effort-stops" role="radiogroup" aria-label="Effort levels">
-                      <button type="button" class="effort-stop active" data-effort="off" data-idx="0">
+                    <div class="effort-stops" aria-hidden="true">
+                      <button type="button" tabindex="-1" class="effort-stop active" data-effort="off" data-idx="0">
                         <span class="effort-dot"></span>
                         <span class="effort-stop-label">off</span>
                       </button>

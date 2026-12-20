@@ -2406,7 +2406,7 @@ class TestServerAPI(_IsolatedStateMixin):
                 self.assertEqual(captured_payloads[0]["reasoning_effort"], "low")
                 self.assertTrue(captured_payloads[0]["cache_prompt"])
                 self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
-                self.assertNotIn("max_tokens", captured_payloads[0])
+                self.assertGreater(captured_payloads[0]["max_tokens"], 320)
             finally:
                 server._detected_llama_urls.discard(mock_url)
                 server._discovered_models_cache.pop(mock_url, None)
@@ -2519,7 +2519,7 @@ class TestServerAPI(_IsolatedStateMixin):
         self._req(
             "PATCH",
             f"/api/stories/{story_id}",
-            {"settings": {"max_tokens": 3, "reasoning_effort": "medium", "enable_thinking": True}},
+            {"settings": {"max_tokens": 6, "reasoning_effort": "medium", "enable_thinking": True}},
         )
 
         captured_payloads = []
@@ -2536,6 +2536,12 @@ class TestServerAPI(_IsolatedStateMixin):
                     {"choices": [{"delta": {"content": "creaks open."}}]},
                     {"choices": [{"delta": {"content": " Silence"}}]},
                     {"choices": [{"delta": {"content": " should not appear."}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ]
+            if call_idx == 1:
+                return [
+                    *[{"choices": [{"delta": {"reasoning_content": f"Step {i}. "}}]} for i in range(5)],
+                    {"choices": [{"delta": {"content": "Lantern light flickers along the damp walls."}}]},
                     {"choices": [{"delta": {}, "finish_reason": "stop"}]},
                 ]
             return [
@@ -2562,7 +2568,7 @@ class TestServerAPI(_IsolatedStateMixin):
                 self.assertTrue(captured_payloads[0]["chat_template_kwargs"]["enable_thinking"])
                 self.assertEqual(captured_payloads[0]["reasoning_effort"], "medium")
                 self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
-                self.assertNotIn("max_tokens", captured_payloads[0])
+                self.assertGreater(captured_payloads[0]["max_tokens"], 6)
 
                 self.assertIn("event: reasoning", raw_sse)
                 self.assertIn("The door creaks open.", raw_sse)
@@ -2591,7 +2597,7 @@ class TestServerAPI(_IsolatedStateMixin):
                     resp2.read()
                 self.assertEqual(len(captured_payloads), 1)
                 self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], 256)
-                self.assertNotIn("max_tokens", captured_payloads[0])
+                self.assertEqual(captured_payloads[0]["max_tokens"], 268)
 
                 self._req(
                     "PATCH",
@@ -2609,7 +2615,7 @@ class TestServerAPI(_IsolatedStateMixin):
                     resp3.read()
                 self.assertEqual(len(captured_payloads), 1)
                 self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
-                self.assertNotIn("max_tokens", captured_payloads[0])
+                self.assertGreater(captured_payloads[0]["max_tokens"], 12)
 
                 # Multi-char (>16 chars) chunk exercises len//4 token counting + persisted segment
                 _, after_t = self._req("GET", f"/api/stories/{story_id}")
@@ -3684,12 +3690,12 @@ class TestServerAPI(_IsolatedStateMixin):
             state1 = self._assert_generation_clean(story_id, "ai")
             self.assertEqual(state1["story"]["segments"][-1]["text"], "One two three.")
 
-            # 2. Unlimited thinking_max_tokens=None -> max_tokens omitted upstream
+            # 2. Unlimited thinking_max_tokens=None -> bounded upstream max_tokens fallback (#29)
             self._req("PATCH", f"/api/stories/{story_id}", {"settings": {"thinking_max_tokens": None}})
             captured_payloads.clear()
             sse2 = self._post_generate_sse(story_id, "test unlimited cloud thinking")
             self.assertIn("event: done", sse2)
-            self.assertNotIn("max_tokens", captured_payloads[0])
+            self.assertGreater(captured_payloads[0]["max_tokens"], 3)
 
     def test_reasoning_separation_length_trim_raw_output_and_unclosed_think(self):
         mode = {"case": "reasoning_only"}
@@ -4579,11 +4585,10 @@ class QuickWinsTests(_IsolatedStateMixin):
         self.assertEqual(imported_sc.story_cards[0].keys, "")
 
     def test_persistence_corrupt_json_null_fields_and_safe_id(self):
-        # 1. _safe_id rejects empty/punctuation-only inputs and strips unsafe characters
-        for bad in ("", "   ", "!!!", "..//..", "@#$%"):
+        # 1. _safe_id rejects empty/punctuation/path-traversal inputs (#1)
+        for bad in ("", "   ", "!!!", "..//..", "@#$%", "../etc"):
             with self.assertRaises(ValueError):
                 harness._safe_id(bad)
-        self.assertEqual(harness._safe_id("../etc"), "etc")
 
         # 2. Corrupt JSON handling in load_*, list_*, and _read_settings_doc
         harness.ensure_stories_dir()
@@ -4727,6 +4732,571 @@ class QuickWinsTests(_IsolatedStateMixin):
         (harness.SCENARIOS_DIR / "tavern.json").unlink()
         harness.ensure_scenarios_dir()
         self.assertIsNone(harness.load_scenario("tavern"))
+
+
+class TestMediumBatch1(unittest.TestCase):
+    def test_28_thinking_on_and_partial_settings_merge(self):
+        self.assertEqual(harness.normalize_reasoning_effort("on"), "on")
+        s = harness.StorySettings(reasoning_effort="off", enable_thinking=False)
+        s2 = harness.merge_story_settings(s, {"enable_thinking": True})
+        self.assertEqual(s2.reasoning_effort, "medium")
+        self.assertTrue(s2.enable_thinking)
+
+        s3 = harness.merge_story_settings(
+            harness.StorySettings(reasoning_effort="high", enable_thinking=True),
+            {"enable_thinking": False},
+        )
+        self.assertEqual(s3.reasoning_effort, "off")
+        self.assertFalse(s3.enable_thinking)
+
+        s4 = harness.merge_story_settings(s, {"reasoning_effort": "on"})
+        self.assertEqual(s4.reasoning_effort, "on")
+        self.assertTrue(s4.enable_thinking)
+
+        llama_cfg = {"llm_url": "http://127.0.0.1:8080", "model": "qwen3"}
+        p_llama = server._build_chat_payload(
+            llama_cfg, [{"role": "user", "content": "hi"}], stream=False,
+            enable_thinking=True, reasoning_effort="on",
+        )
+        self.assertEqual(p_llama["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertNotIn("reasoning_effort", p_llama)
+
+        or_cfg = {"llm_url": "https://openrouter.ai/api/v1", "api_key": "k", "model": "qwen/qwen3"}
+        p_or = server._build_chat_payload(
+            or_cfg, [{"role": "user", "content": "hi"}], stream=False,
+            enable_thinking=True, reasoning_effort="on",
+        )
+        self.assertEqual(p_or["reasoning"], {"enabled": True})
+
+        gen_cfg = {"llm_url": "https://example.com/v1", "api_key": "k", "model": "custom-toggle"}
+        p_gen = server._build_chat_payload(
+            gen_cfg, [{"role": "user", "content": "hi"}], stream=False,
+            enable_thinking=True, reasoning_effort="on",
+        )
+        self.assertTrue(p_gen.get("enable_thinking"))
+        self.assertNotIn("reasoning_effort", p_gen)
+
+    def test_29_openai_reasoning_params_and_bounded_thinking(self):
+        oai_cfg = {"llm_url": "https://api.openai.com/v1", "api_key": "sk-test", "model": "o3-mini"}
+        p = server._build_chat_payload(
+            oai_cfg, [{"role": "user", "content": "hi"}], stream=False,
+            temperature=0.8, top_p=0.9, presence_penalty=0.5, frequency_penalty=0.5,
+            max_tokens=300, enable_thinking=True, reasoning_effort="medium",
+        )
+        self.assertNotIn("temperature", p)
+        self.assertNotIn("top_p", p)
+        self.assertNotIn("presence_penalty", p)
+        self.assertNotIn("frequency_penalty", p)
+        self.assertIn("max_completion_tokens", p)
+        self.assertGreater(p["max_completion_tokens"], 300)
+
+        # Bounded max_tokens and cumulative-char client cutoff during thinking_on
+        orig_stories = harness.STORIES_DIR
+        tmp = TemporaryDirectory()
+        harness.STORIES_DIR = Path(tmp.name)
+        captured_payloads = []
+        try:
+            st = harness.Story(
+                id="m29",
+                title="M29",
+                segments=[harness.Segment(id="s1", kind="ai", text="Start.")],
+                settings=harness.StorySettings(
+                    reasoning_effort="medium",
+                    enable_thinking=True,
+                    thinking_max_tokens=None,
+                    max_tokens=10,
+                ),
+            )
+            harness.save_story(st)
+
+            # 10 chunks of 12 chars each = 120 chars (~30 tokens); max_tokens=10 (~40 chars) should stop at 4th chunk
+            chunks = [
+                f'data: {json.dumps({"choices": [{"delta": {"content": "abcdefghijkl"}}]})}\n\n'.encode()
+                for _ in range(10)
+            ] + [b"data: [DONE]\n\n"]
+
+            class _FakeResp:
+                status = 200
+                def __init__(self): self._it = iter(chunks)
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def readline(self): return next(self._it, b"")
+
+            def _fake_urlopen(req, timeout=180):
+                captured_payloads.append(json.loads(req.data.decode()))
+                return _FakeResp()
+
+            job = server._GenerationJob("m29")
+            with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+                 mock.patch.object(server, "_safe_urlopen", side_effect=_fake_urlopen):
+                server._run_generation_job(
+                    job=job, story=st, messages=[{"role": "user", "content": "Go"}],
+                    settings=st.settings, user_seg=None, retry=False, guide_text="",
+                    prior_variants=[], used_memory_ids=set(),
+                )
+            self.assertEqual(len(captured_payloads), 1)
+            self.assertIsInstance(captured_payloads[0].get("max_tokens"), int)
+            self.assertGreater(captured_payloads[0]["max_tokens"], 10)
+            updated = harness.load_story("m29")
+            self.assertEqual(len(updated.segments), 2)
+            # Stopped at ~40 chars (4 chunks = 48 chars), not 10 chunks (120 chars)
+            self.assertLessEqual(len(updated.segments[-1].text), 52)
+        finally:
+            harness.STORIES_DIR = orig_stories
+            tmp.cleanup()
+
+    def test_30_memory_maintenance_race_pending_and_trim(self):
+        orig_stories = harness.STORIES_DIR
+        tmp = TemporaryDirectory()
+        harness.STORIES_DIR = Path(tmp.name)
+        try:
+            segs = [harness.Segment(id=f"s{i}", kind="ai", text=f"Event number {i} happened in the valley.") for i in range(15)]
+            st = harness.Story(
+                id="m30",
+                title="M30",
+                segments=segs,
+                settings=harness.StorySettings(auto_summarize=True, context_length=1024),
+            )
+            harness.save_story(st)
+
+            def _fake_oneshot(sys_p, user_p, max_tokens=220):
+                # Simulate a new segment arriving during the LLM summarization call
+                cur = harness.load_story("m30")
+                cur.segments.append(harness.Segment(id="s15", kind="ai", text="New segment added mid-call."))
+                harness.save_story(cur)
+                return "Concise summary of 0..14."
+
+            with mock.patch.object(server, "_call_llm_oneshot", side_effect=_fake_oneshot):
+                server._run_memory_maintenance_once("m30")
+
+            after = harness.load_story("m30")
+            self.assertEqual(after.story_summary, "Concise summary of 0..14.")
+            self.assertEqual(after.last_summarized_count, 15)
+            self.assertEqual(len(after.segments), 16)
+
+            # Transcript trimmer enforces ctx_limit
+            huge = ["word " * 500 for _ in range(10)]
+            trimmed = server._trim_transcript_for_summary(huge, "existing", 1024, response_tokens=220)
+            self.assertLess(harness.estimate_tokens(trimmed), 1024)
+
+            # Pending flag re-runs when scheduled while inflight
+            calls = []
+            def _fake_once(sid):
+                calls.append(sid)
+                if len(calls) == 1:
+                    server._schedule_memory_maintenance(sid)
+
+            with mock.patch.object(server, "_run_memory_maintenance_once", side_effect=_fake_once):
+                with server._maintenance_lock:
+                    server._maintenance_inflight.add("m30-pend")
+                server._run_memory_maintenance("m30-pend")
+            self.assertEqual(len(calls), 2)
+            with server._maintenance_lock:
+                self.assertNotIn("m30-pend", server._maintenance_inflight)
+                self.assertNotIn("m30-pend", server._maintenance_pending)
+        finally:
+            harness.STORIES_DIR = orig_stories
+            tmp.cleanup()
+
+    def test_31_overlap_trim_and_reconciled_stream(self):
+        # 1. No mid-word slicing in _strip_suffix_prefix_overlap
+        rem, ov = harness._strip_suffix_prefix_overlap("in their eyes", "She looked in the")
+        self.assertEqual(rem, "in their eyes")
+        self.assertEqual(ov, "")
+
+        # 2. Curly quotes & brackets preserved in trim_incomplete_sentence
+        self.assertEqual(harness.trim_incomplete_sentence('She shouted, "Wait!\u201d'), 'She shouted, "Wait!\u201d')
+        self.assertEqual(
+            harness.trim_incomplete_sentence('She shouted, "Wait!\u201d Then he ran toward the'),
+            'She shouted, "Wait!\u201d',
+        )
+        self.assertEqual(harness.trim_incomplete_sentence("Done (finally.)"), "Done (finally.)")
+
+        # 3. Single-sentence duplicate stripped in remove_repeated_leading_sentences
+        cleaned, removed = harness.remove_repeated_leading_sentences(
+            "The dragon roared loudly.", ["The dragon roared loudly."]
+        )
+        self.assertEqual(cleaned, "")
+        self.assertEqual(len(removed), 1)
+
+        # 4. text_replace event emitted when post-processing trims streamed output
+        orig_stories = harness.STORIES_DIR
+        tmp = TemporaryDirectory()
+        harness.STORIES_DIR = Path(tmp.name)
+        try:
+            st = harness.Story(
+                id="m31",
+                title="M31",
+                segments=[harness.Segment(id="s1", kind="user", text="Look around.")],
+                settings=harness.StorySettings(max_tokens=100),
+            )
+            harness.save_story(st)
+
+            chunks = [
+                f'data: {json.dumps({"choices": [{"delta": {"content": "A complete sentence. Trailing frag"}, "finish_reason": "length"}]})}\n\n'.encode(),
+                b"data: [DONE]\n\n",
+            ]
+
+            class _FakeResp:
+                status = 200
+                def __init__(self): self._it = iter(chunks)
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def readline(self): return next(self._it, b"")
+
+            job = server._GenerationJob("m31")
+            with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+                 mock.patch.object(server, "_safe_urlopen", return_value=_FakeResp()):
+                server._run_generation_job(
+                    job=job, story=st, messages=[{"role": "user", "content": "Go"}],
+                    settings=st.settings, user_seg=st.segments[0], retry=False, guide_text="",
+                    prior_variants=[], used_memory_ids=set(),
+                )
+            ev_names = [ev[0] for ev in job.events]
+            self.assertIn("text_replace", ev_names)
+            rep_ev = next(ev for ev in job.events if ev[0] == "text_replace")
+            self.assertEqual(rep_ev[1]["text"], "A complete sentence.")
+        finally:
+            harness.STORIES_DIR = orig_stories
+            tmp.cleanup()
+
+
+class TestMediumBatch2(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self._orig_stories = harness.STORIES_DIR
+        self._orig_scenarios = harness.SCENARIOS_DIR
+        self._orig_scripts = harness.SCRIPTS_DIR
+        harness.STORIES_DIR = Path(self._tmp.name) / "stories"
+        harness.SCENARIOS_DIR = Path(self._tmp.name) / "scenarios"
+        harness.SCRIPTS_DIR = Path(self._tmp.name) / "scripts"
+        harness.ensure_scenarios_dir()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        harness.STORIES_DIR = self._orig_stories
+        harness.SCENARIOS_DIR = self._orig_scenarios
+        harness.SCRIPTS_DIR = self._orig_scripts
+        self._tmp.cleanup()
+
+    def _raw_req(self, method, path, raw_body=None, headers=None):
+        hdrs = dict(headers or {})
+        if raw_body is not None and "Content-Type" not in hdrs:
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=raw_body,
+            headers=hdrs,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8")
+
+    def test_1_malformed_ids_nondict_json_and_bad_ints(self):
+        with self.assertRaises(ValueError):
+            harness._safe_id("../etc/passwd")
+        with self.assertRaises(ValueError):
+            harness._safe_id("bad!id")
+        self.assertEqual(harness._safe_id("good_id-123"), "good_id-123")
+
+        for method in ("GET", "PATCH", "DELETE"):
+            code, _ = self._raw_req(method, "/api/stories/bad!id", b"{}" if method == "PATCH" else None)
+            self.assertEqual(code, 400, f"{method} malformed id should return 400")
+
+        code, body = self._raw_req("POST", "/api/stories", b'["not", "a", "dict"]')
+        self.assertEqual(code, 400)
+        self.assertIn("object", body.lower())
+
+        code, created_raw = self._raw_req("POST", "/api/stories", json.dumps({"scenario_id": "tavern"}).encode())
+        self.assertEqual(code, 201)
+        story_id = json.loads(created_raw)["story"]["id"]
+
+        code, _ = self._raw_req(
+            "POST", f"/api/stories/{story_id}/retry-cycle", json.dumps({"direction": "nope"}).encode()
+        )
+        self.assertEqual(code, 400)
+        code, _ = self._raw_req(
+            "POST", f"/api/stories/{story_id}/retry-cycle", json.dumps({"variant_idx": "xyz"}).encode()
+        )
+        self.assertEqual(code, 400)
+
+    def test_32_script_hook_edge_cases(self):
+        code, created_raw = self._raw_req("POST", "/api/stories", json.dumps({"scenario_id": "tavern"}).encode())
+        self.assertEqual(code, 201)
+        story_id = json.loads(created_raw)["story"]["id"]
+
+        # 1. Invalid mode with whitespace-only text -> 400
+        code, _ = self._raw_req(
+            "POST",
+            f"/api/stories/{story_id}/generate",
+            json.dumps({"mode": "invalid_mode", "text": "   "}).encode(),
+        )
+        self.assertEqual(code, 400)
+
+        # 2. Non-guide input script returning "" with stop=False aborts generation
+        with mock.patch.object(server, "run_story_scripts", return_value={"text": "", "stop": False}), \
+             mock.patch.object(server, "_safe_urlopen") as mock_open:
+            code, sse = self._raw_req(
+                "POST",
+                f"/api/stories/{story_id}/generate",
+                json.dumps({"mode": "do", "text": "open door"}).encode(),
+            )
+            self.assertEqual(code, 200)
+            self.assertIn("event: done", sse)
+            mock_open.assert_not_called()
+
+        # 3. Guide mode input script returning "" clears guide_text (does not fall back to raw_text)
+        captured_guide = []
+        orig_plan = server.build_context_plan
+        def _spy_plan(*args, **kwargs):
+            captured_guide.append(kwargs.get("guide_text"))
+            return orig_plan(*args, **kwargs)
+
+        chunks = [
+            f'data: {json.dumps({"choices": [{"delta": {"content": "Silent room."}}]})}\n\n'.encode(),
+            b"data: [DONE]\n\n",
+        ]
+        class _FakeResp:
+            status = 200
+            def __init__(self): self._it = iter(chunks)
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def readline(self): return next(self._it, b"")
+
+        with mock.patch.object(server, "run_story_scripts", side_effect=[{"text": "", "stop": False}, {"text": "Silent room.", "stop": False}]), \
+             mock.patch.object(server, "build_context_plan", side_effect=_spy_plan), \
+             mock.patch.object(server, "_safe_urlopen", return_value=_FakeResp()):
+            code, _ = self._raw_req(
+                "POST",
+                f"/api/stories/{story_id}/generate",
+                json.dumps({"mode": "guide", "text": "secret guide"}).encode(),
+            )
+            self.assertEqual(code, 200)
+        self.assertEqual(captured_guide, [""])
+
+        # 4. Output script setting stop=True prevents appending ai_seg
+        before_count = len(harness.load_story(story_id).segments)
+        with mock.patch.object(server, "run_story_scripts", return_value={"text": "Blocked.", "stop": True}), \
+             mock.patch.object(server, "_safe_urlopen", return_value=_FakeResp()):
+            code, _ = self._raw_req(
+                "POST",
+                f"/api/stories/{story_id}/generate",
+                json.dumps({}).encode(),
+            )
+            self.assertEqual(code, 200)
+        self.assertEqual(len(harness.load_story(story_id).segments), before_count)
+
+    def test_2_sse_reasoning_and_active_url_error(self):
+        st = harness.Story(
+            id="m2",
+            title="M2",
+            segments=[harness.Segment(id="s1", kind="ai", text="Prev.")],
+        )
+        harness.save_story(st)
+        job = server._GenerationJob("m2")
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:9999", "model": "m"}), \
+             mock.patch.object(server, "_safe_urlopen", side_effect=OSError("connection refused")):
+            server._run_generation_job(
+                job=job, story=st, messages=[{"role": "user", "content": "Go"}],
+                settings=st.settings, user_seg=None, retry=False, guide_text="",
+                prior_variants=[], used_memory_ids=set(),
+            )
+        err_ev = next(ev for ev in job.events if ev[0] == "error")
+        self.assertIn("127.0.0.1:9999", err_ev[1]["message"])
+
+    def test_3_url_import_concurrency_limit_and_pgkill(self):
+        # 1. Semaphore returns 429 when all slots are busy
+        acquired = 0
+        while server._url_import_semaphore.acquire(blocking=False):
+            acquired += 1
+        try:
+            code, _ = self._raw_req(
+                "POST", "/api/scenarios/import-url", json.dumps({"url": "https://play.aidungeon.com/scenario/abc/test"}).encode()
+            )
+            self.assertEqual(code, 429)
+        finally:
+            for _ in range(acquired):
+                server._url_import_semaphore.release()
+
+        # 2. Timeout kills process group via os.killpg
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 424242
+        fake_proc.communicate.side_effect = subprocess.TimeoutExpired(cmd=["node"], timeout=1)
+        fake_proc.wait.return_value = 0
+        with mock.patch.object(harness.subprocess, "Popen", return_value=fake_proc) as mock_popen, \
+             mock.patch.object(harness.os, "killpg") as mock_killpg:
+            with self.assertRaises(RuntimeError):
+                harness.fetch_aidungeon_url_payload("abc123", timeout=1)
+            self.assertTrue(mock_popen.call_args.kwargs.get("start_new_session"))
+            mock_killpg.assert_called_with(424242, harness.signal.SIGTERM)
+
+
+class TestMediumBatch3(unittest.TestCase):
+    def test_4_import_aidungeon_json_and_placeholders_fidelity(self):
+        self.assertEqual(
+            harness.apply_placeholders("Hi ${a} ${b} ${c}", {"a": None, "b": "", "c": "Aria"}),
+            "Hi ${a} ${b} Aria",
+        )
+        orig_scenarios = harness.SCENARIOS_DIR
+        orig_stories = harness.STORIES_DIR
+        tmp = TemporaryDirectory()
+        harness.SCENARIOS_DIR = Path(tmp.name) / "scenarios"
+        harness.STORIES_DIR = Path(tmp.name) / "stories"
+        try:
+            raw = {
+                "adventure": {
+                    "title": "Echoes",
+                    "description": "A tale of ${hero}.",
+                    "characterName": "Kael",
+                    "storyCards": [
+                        {
+                            "title": "Companion",
+                            "keys": "ally",
+                            "entry": "Loyal to ${hero}.",
+                            "description": "Notes for ${hero}.",
+                            "type": "character",
+                        }
+                    ],
+                },
+                "scenario": {
+                    "choices": [{"id": "c1", "label": "North", "opening": "You walk north, ${hero}."}],
+                    "builtin_script": {"enabled": True, "input": "text = text;", "context": "", "output": ""},
+                    "attached_scripts": [{"script_id": "sc1", "enabled": True}],
+                },
+            }
+            sc = harness.import_aidungeon_json(raw)
+            self.assertEqual(sc.character_name, "Kael")
+            self.assertEqual(sc.builtin_script["input"], "text = text;")
+            self.assertEqual(len(sc.attached_scripts), 1)
+            self.assertEqual(len(sc.story_cards), 1)
+            self.assertEqual(len(sc.choices), 1)
+
+            st = harness.create_story_from_scenario(
+                scenario_id=sc.id, choice_id="c1", placeholder_answers={"hero": "Lyra"}
+            )
+            self.assertEqual(st.description, "A tale of Lyra.")
+            self.assertEqual(st.story_cards[0].description, "Notes for Lyra.")
+        finally:
+            harness.SCENARIOS_DIR = orig_scenarios
+            harness.STORIES_DIR = orig_stories
+            tmp.cleanup()
+
+    def test_11_script_separate_output_token_budget(self):
+        orig_stories = harness.STORIES_DIR
+        tmp = TemporaryDirectory()
+        harness.STORIES_DIR = Path(tmp.name)
+        try:
+            # 1. Wholesale script turn: max_tokens omitted upstream, no length trim
+            st = harness.Story(
+                id="m11a",
+                title="M11A",
+                segments=[harness.Segment(id="s1", kind="ai", text="Start.")],
+                settings=harness.StorySettings(max_tokens=5),
+            )
+            harness.save_story(st)
+            captured = []
+            chunks = [
+                f'data: {json.dumps({"choices": [{"delta": {"content": "Long card JSON payload without period"}, "finish_reason": "length"}]})}\n\n'.encode(),
+                b"data: [DONE]\n\n",
+            ]
+            class _FakeResp:
+                status = 200
+                def __init__(self, ch): self._it = iter(ch)
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def readline(self): return next(self._it, b"")
+
+            def _fake_open(req, timeout=180):
+                captured.append(json.loads(req.data.decode()))
+                return _FakeResp(chunks)
+
+            job = server._GenerationJob("m11a")
+            with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+                 mock.patch.object(server, "_safe_urlopen", side_effect=_fake_open):
+                server._run_generation_job(
+                    job=job, story=st, messages=[{"role": "user", "content": "Generate card"}],
+                    settings=st.settings, user_seg=None, retry=False, guide_text="",
+                    prior_variants=[], used_memory_ids=set(), replaced_wholesale=True,
+                )
+            self.assertNotIn("max_tokens", captured[0])
+            self.assertEqual(harness.load_story("m11a").segments[-1].text, "Long card JSON payload without period")
+
+            # 2. Inline script prefix turn: leading (...) prefix does not consume max_tokens prose budget
+            st2 = harness.Story(
+                id="m11b",
+                title="M11B",
+                segments=[harness.Segment(id="s1", kind="ai", text="Start.")],
+                settings=harness.StorySettings(max_tokens=6),
+            )
+            harness.save_story(st2)
+            chunks2 = [
+                f'data: {json.dumps({"choices": [{"delta": {"content": "(key = `thought`, note = `This is a very long internal monologue that exceeds six tokens easily`) "}}]})}\n\n'.encode(),
+                f'data: {json.dumps({"choices": [{"delta": {"content": "The door opens."}}]})}\n\n'.encode(),
+                f'data: {json.dumps({"choices": [{"delta": {"content": " Extra trailing text beyond limit."}}]})}\n\n'.encode(),
+                b"data: [DONE]\n\n",
+            ]
+            job2 = server._GenerationJob("m11b")
+            with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+                 mock.patch.object(server, "_safe_urlopen", return_value=_FakeResp(chunks2)):
+                server._run_generation_job(
+                    job=job2, story=st2, messages=[{"role": "user", "content": "Continue"}],
+                    settings=st2.settings, user_seg=None, retry=False, guide_text="",
+                    prior_variants=[], used_memory_ids=set(), has_inline_script_prefix=True,
+                )
+            saved_text = harness.load_story("m11b").segments[-1].text
+            self.assertIn("The door opens.", saved_text)
+        finally:
+            harness.STORIES_DIR = orig_stories
+            tmp.cleanup()
+
+    def test_12_auto_seed_configure_inner_self(self):
+        cfg_card = harness.StoryCard(
+            id="cfg1",
+            title="Configure \nInner Self",
+            card_type="class",
+            entry='First name of player character: "Example"\nAdventure in 1st, 2nd, or 3rd person: 2nd',
+            description="Write the first name of every intelligent story character on separate lines below, listed from highest to lowest trigger priority:\n\n",
+        )
+        npc1 = harness.StoryCard(id="c1", title="Elara Vance", card_type="character", entry="Archivist.")
+        npc2 = harness.StoryCard(id="c2", title="Garrick", card_type="character", entry="Blacksmith.")
+        brain = harness.StoryCard(id="c3", title="🎭 Elara", card_type="character", entry="Brain.")
+        loc = harness.StoryCard(id="c4", title="Tavern", card_type="location", entry="Inn.")
+        st = harness.Story(
+            id="m12",
+            title="M12",
+            character_name="Marcus Thorne",
+            third_person=True,
+            story_cards=[cfg_card, npc1, npc2, brain, loc],
+        )
+        changed = harness._seed_inner_self_config_card(st)
+        self.assertTrue(changed)
+        self.assertIn('First name of player character: "Marcus"', cfg_card.entry)
+        self.assertIn("Adventure in 1st, 2nd, or 3rd person: 3rd", cfg_card.entry)
+        self.assertIn("Elara\nGarrick", cfg_card.description)
+        self.assertNotIn("Tavern", cfg_card.description)
+        self.assertNotIn("🎭", cfg_card.description)
+        # Idempotent: second run makes no changes
+        self.assertFalse(harness._seed_inner_self_config_card(st))
+
+    def test_6_frontend_accessibility_markup_and_styles(self):
+        html = Path("static/index.html").read_text(encoding="utf-8")
+        css = Path("static/style.css").read_text(encoding="utf-8")
+        js = Path("static/app.js").read_text(encoding="utf-8")
+        self.assertIn('<button type="button" id="llm-pill"', html)
+        self.assertIn('id="mode-switcher" class="mode-switcher" role="group"', html)
+        self.assertIn('class="home-tab active" role="tab" aria-selected="true"', html)
+        self.assertIn('<div class="effort-stops" aria-hidden="true">', html)
+        self.assertIn(":focus-visible", css)
+        self.assertIn(".toggle-switch input:focus-visible + .toggle-slider", css)
+        self.assertIn("function setupModalFocusManagement()", js)
 
 
 if __name__ == "__main__":

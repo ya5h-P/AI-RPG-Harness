@@ -1554,7 +1554,16 @@
     for (const item of filteredStories) {
       const card = document.createElement("div");
       card.className = "home-card clickable";
+      card.tabIndex = 0;
+      card.setAttribute("role", "button");
+      card.setAttribute("aria-label", `Open adventure ${item.title || "Untitled Adventure"}`);
       card.onclick = () => loadStoryById(item.id);
+      card.addEventListener("keydown", (e) => {
+        if (e.target === card && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          loadStoryById(item.id);
+        }
+      });
 
       const head = document.createElement("div");
       head.className = "home-card-head";
@@ -1895,7 +1904,16 @@
     const card = document.createElement("div");
     card.className = isHome ? "home-card clickable" : "scenario-card";
     if (isHome) {
+      card.tabIndex = 0;
+      card.setAttribute("role", "button");
+      card.setAttribute("aria-label", `Preview scenario ${sc.name}`);
       card.onclick = () => openScenarioPreview(sc);
+      card.addEventListener("keydown", (e) => {
+        if (e.target === card && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          openScenarioPreview(sc);
+        }
+      });
     }
 
     if (isHome) {
@@ -3755,6 +3773,10 @@
           } else {
             contentSpan.textContent += data.token;
           }
+          scrollStreamingFeed(contentSpan);
+        } else if (eventName === "text_replace" && typeof data.text === "string") {
+          ensureStreamAttached();
+          contentSpan.textContent = data.text;
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "error") {
           sseHadError = true;
@@ -5971,7 +5993,57 @@
     window.addEventListener("online", handleReconnectOrResume);
   }
 
+  function setupModalFocusManagement() {
+    const focusableSel =
+      'button:not([disabled]):not([tabindex="-1"]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const stack = [];
+    const containers = Array.from(document.querySelectorAll(".modal-backdrop, #settings-drawer"));
+
+    const getFocusable = (el) =>
+      Array.from(el.querySelectorAll(focusableSel)).filter((n) => n.offsetParent !== null);
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Tab" || !stack.length) return;
+      const active = stack[stack.length - 1].el;
+      if (!active || active.classList.contains("hidden")) return;
+      const items = getFocusable(active);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !active.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    });
+
+    const obs = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        const el = m.target;
+        const isOpen = !el.classList.contains("hidden");
+        const idx = stack.findIndex((entry) => entry.el === el);
+        if (isOpen && idx === -1) {
+          const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          stack.push({ el, prev });
+          requestAnimationFrame(() => {
+            const items = getFocusable(el);
+            if (items.length) items[0].focus();
+          });
+        } else if (!isOpen && idx !== -1) {
+          const [removed] = stack.splice(idx, 1);
+          if (removed?.prev && document.contains(removed.prev)) {
+            removed.prev.focus();
+          }
+        }
+      }
+    });
+    containers.forEach((el) => obs.observe(el, { attributes: true, attributeFilter: ["class"] }));
+  }
+
   async function init() {
+    setupModalFocusManagement();
     wireEvents();
     updateModeUI();
 

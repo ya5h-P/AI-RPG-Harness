@@ -68,6 +68,7 @@ from harness import (
     load_script,
     load_story,
     load_tag_library,
+    merge_story_settings,
     normalize_scenario_tags,
     public_endpoint_config,
     push_undo_snapshot,
@@ -75,6 +76,7 @@ from harness import (
     redo_story,
     register_tags_in_library,
     remove_repeated_leading_sentences,
+    resolve_context_limit,
     resolve_safe_llm_ips,
     run_story_scripts,
     save_default_settings,
@@ -278,11 +280,15 @@ def _is_openai_api(cfg: dict[str, Any]) -> bool:
     return host == "api.openai.com" or host.endswith(".openai.com")
 
 
-def _uses_max_completion_tokens(cfg: dict[str, Any], model_id: str) -> bool:
+def _is_openai_reasoning_model(cfg: dict[str, Any], model_id: str) -> bool:
     if not _is_openai_api(cfg):
         return False
     mid = str(model_id or "").strip().lower()
     return any(m in mid for m in ("o1", "o3", "o4", "gpt-5"))
+
+
+def _uses_max_completion_tokens(cfg: dict[str, Any], model_id: str) -> bool:
+    return _is_openai_reasoning_model(cfg, model_id)
 
 
 def _resolve_model_name(cfg: dict[str, Any]) -> str:
@@ -312,8 +318,10 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
 
 _DEFAULT_EFFORT_LEVELS: list[str] = ["off", "low", "medium", "high", "xhigh"]
 _CANONICAL_EFFORT_ORDER: list[str] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+_VALID_EFFORT_LEVELS: set[str] = set(_CANONICAL_EFFORT_ORDER) | {"on"}
 
 _THINKING_HEADROOM: dict[str, int] = {
+    "on": 2048,
     "minimal": 512,
     "low": 1024,
     "medium": 2048,
@@ -382,16 +390,18 @@ def _build_chat_payload(
     reasoning_budget_tokens: int | None = None,
 ) -> dict[str, Any]:
     effort = (reasoning_effort or ("medium" if enable_thinking else "off")).strip().lower()
-    if effort not in _CANONICAL_EFFORT_ORDER:
+    if effort not in _VALID_EFFORT_LEVELS:
         effort = "medium" if enable_thinking else "off"
     thinking_on = effort != "off"
     model_id = _resolve_model_name(cfg)
+    openai_reasoning = _is_openai_reasoning_model(cfg, model_id)
     payload: dict[str, Any] = {
         "model": model_id,
         "messages": messages,
         "stream": stream,
-        "temperature": temperature,
     }
+    if not openai_reasoning:
+        payload["temperature"] = temperature
     if max_tokens is not None:
         effective_max = (
             max_tokens
@@ -406,12 +416,13 @@ def _build_chat_payload(
             payload["max_completion_tokens"] = effective_max
         else:
             payload["max_tokens"] = effective_max
-    if top_p is not None:
-        payload["top_p"] = top_p
-    if presence_penalty is not None:
-        payload["presence_penalty"] = presence_penalty
-    if frequency_penalty is not None:
-        payload["frequency_penalty"] = frequency_penalty
+    if not openai_reasoning:
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if presence_penalty is not None:
+            payload["presence_penalty"] = presence_penalty
+        if frequency_penalty is not None:
+            payload["frequency_penalty"] = frequency_penalty
     if _is_llama_cpp(cfg):
         payload["cache_prompt"] = True
         if top_k is not None:
@@ -420,7 +431,8 @@ def _build_chat_payload(
             payload["repeat_penalty"] = repeat_penalty
         payload["chat_template_kwargs"] = {"enable_thinking": thinking_on}
         if thinking_on:
-            payload["reasoning_effort"] = effort
+            if effort != "on":
+                payload["reasoning_effort"] = effort
             payload["reasoning_budget_tokens"] = (
                 reasoning_budget_tokens if reasoning_budget_tokens is not None else -1
             )
@@ -428,10 +440,15 @@ def _build_chat_payload(
         if _is_openrouter(cfg):
             if reasoning_budget_tokens is not None:
                 payload["reasoning"] = {"max_tokens": reasoning_budget_tokens}
+            elif effort == "on":
+                payload["reasoning"] = {"enabled": True}
             else:
                 payload["reasoning"] = {"effort": effort}
         else:
-            payload["reasoning_effort"] = effort
+            if effort == "on":
+                payload["enable_thinking"] = True
+            else:
+                payload["reasoning_effort"] = effort
     return payload
 
 
@@ -453,6 +470,10 @@ _story_locks: dict[str, threading.Lock] = {}
 _story_locks_guard = threading.Lock()
 _maintenance_lock = threading.Lock()
 _maintenance_inflight: set[str] = set()
+_maintenance_pending: set[str] = set()
+_url_import_semaphore = threading.BoundedSemaphore(
+    max(1, int(os.environ.get("MAX_CONCURRENT_URL_IMPORTS", "2") or 2))
+)
 MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
 
 _GENERATION_JOB_TTL_SECONDS = 120.0
@@ -1059,15 +1080,33 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         return True
 
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_len)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid Content-Length header")
+        if length < 0:
+            raise ValueError("Invalid Content-Length header")
         if length > MAX_JSON_BODY_BYTES:
             raise _PayloadTooLargeError("Request body too large")
-        if length <= 0:
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
         if not raw:
             return {}
-        return json.loads(raw.decode("utf-8"))
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
+
+    def _validate_api_resource_id(self, path: str) -> bool:
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 3 and parts[0] == "api" and parts[1] in ("stories", "scenarios", "scripts"):
+            if parts[2] not in ("import", "import-url", "community"):
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", parts[2]):
+                    self._send_error_json(400, "Invalid id")
+                    return False
+        return True
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -1156,6 +1195,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if not self._validate_api_resource_id(path):
+            return
 
         if path == "/api/llm/status":
             self._send_json(200, check_llm_status())
@@ -1279,6 +1321,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if not self._check_csrf_and_auth():
+            return
+
+        if not self._validate_api_resource_id(path):
             return
 
         try:
@@ -1405,6 +1450,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not url_or_id:
                 self._send_error_json(400, "AI Dungeon scenario URL or shortId is required")
                 return
+            if not _url_import_semaphore.acquire(blocking=False):
+                self._send_error_json(429, "Too many concurrent URL imports; please retry shortly")
+                return
             try:
                 raw_obj = fetch_aidungeon_url_payload(url_or_id)
             except ValueError as e:
@@ -1413,6 +1461,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_error_json(502, f"Failed to fetch AI Dungeon scenario: {e}")
                 return
+            finally:
+                _url_import_semaphore.release()
             sc = import_aidungeon_json(raw_obj)
             sc = _auto_tag_imported_scenario(sc)
             self._send_json(201, {"scenario": sc.to_dict()})
@@ -1503,6 +1553,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     enable_inner_self=bool(body.get("enable_inner_self", False)),
                     enable_auto_cards=bool(body.get("enable_auto_cards", False)),
                 )
+            except ValueError as e:
+                self._send_error_json(400, str(e))
+                return
             except RuntimeError as e:
                 self._send_error_json(502, str(e))
                 return
@@ -1548,9 +1601,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._handle_erase_last(story_id)
                 return
             if action == "retry-cycle":
-                raw_idx = body.get("variant_idx")
-                v_idx = int(raw_idx) if raw_idx is not None else None
-                self._handle_retry_cycle(story_id, int(body.get("direction", 1)), variant_idx=v_idx)
+                try:
+                    raw_idx = body.get("variant_idx")
+                    v_idx = int(raw_idx) if raw_idx is not None else None
+                    direction = int(body.get("direction", 1))
+                except (TypeError, ValueError):
+                    self._send_error_json(400, "direction and variant_idx must be integers")
+                    return
+                self._handle_retry_cycle(story_id, direction, variant_idx=v_idx)
                 return
             if action == "erase-to-here":
                 self._handle_erase_to_here(story_id, str(body.get("seg_id") or ""))
@@ -1577,6 +1635,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if not self._check_csrf_and_auth():
             return
 
+        if not self._validate_api_resource_id(parsed.path):
+            return
+
         try:
             body = self._read_json_body()
         except _PayloadTooLargeError as e:
@@ -1589,8 +1650,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if parts == ["api", "settings"]:
             raw_settings = body.get("settings") if isinstance(body.get("settings"), dict) else body
             with _SETTINGS_LOCK:
-                merged = {**asdict(load_default_settings()), **raw_settings}
-                saved = save_default_settings(StorySettings.from_dict(merged))
+                saved = save_default_settings(merge_story_settings(load_default_settings(), raw_settings))
             self._send_json(200, {"settings": asdict(saved)})
             return
 
@@ -1703,8 +1763,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if body.get("clear_logs"):
                     story.script_logs = []
                 if "settings" in body and isinstance(body["settings"], dict):
-                    merged = {**story.settings.__dict__, **body["settings"]}
-                    story.settings = StorySettings.from_dict(merged)
+                    story.settings = merge_story_settings(story.settings, body["settings"])
                     if body.get("save_as_default"):
                         save_default_settings(story.settings)
                 save_story(story)
@@ -1748,6 +1807,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
 
         if not self._check_csrf_and_auth():
+            return
+
+        if not self._validate_api_resource_id(parsed.path):
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scripts":
@@ -1857,18 +1919,24 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         return report
 
     def _handle_summarize(self, story_id: str) -> None:
-        story = load_story(story_id)
-        if story is None:
-            self._send_error_json(404, "Story not found")
-            return
-        transcript = "\n\n".join(s.text for s in story.segments if s.text.strip())
+        with get_story_lock(story_id):
+            story = load_story(story_id)
+            if story is None:
+                self._send_error_json(404, "Story not found")
+                return
+            seg_count = len(story.segments)
+            seg_texts = [s.text for s in story.segments if s.text.strip()]
+            existing_summary = story.story_summary.strip()
+            ctx_limit = resolve_context_limit(story.settings.context_length, get_effective_max_context())
+
+        transcript = _trim_transcript_for_summary(seg_texts, existing_summary, ctx_limit, response_tokens=220)
         if not transcript:
             self._send_error_json(400, "Nothing to summarize yet.")
             return
 
         prompt_parts = []
-        if story.story_summary.strip():
-            prompt_parts.append(f"Existing summary:\n{story.story_summary.strip()}")
+        if existing_summary:
+            prompt_parts.append(f"Existing summary:\n{existing_summary}")
         prompt_parts.append(f"Story transcript:\n{transcript}")
         prompt_parts.append(
             "Write a concise, factual 3-5 sentence Story Summary capturing the key events, character goals, current location, and unresolved threads. Output only the summary."
@@ -1910,6 +1978,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(404, "Story not found")
                 return
             latest.story_summary = summary
+            latest.last_summarized_count = min(seg_count, len(latest.segments))
             save_story(latest)
 
         self._send_json(200, {"story_summary": summary, "story": latest.to_dict()})
@@ -2132,17 +2201,18 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 guide_text = ""
                 previous_draft = ""
                 prior_variants: list[str] = []
+                if mode is not None and mode not in ("say", "do", "story", "guide"):
+                    self._send_error_json(400, "Mode must be one of: say, do, story, guide")
+                    return
                 if mode is not None and raw_text.strip():
-                    if mode not in ("say", "do", "story", "guide"):
-                        self._send_error_json(400, "Mode must be one of: say, do, story, guide")
-                        return
                     if mode == "guide":
                         hook_res = run_story_scripts(story, "input", raw_text.strip())
                         if hook_res.get("stop"):
                             input_stopped = True
                             save_story(story)
                         else:
-                            guide_text = str(hook_res.get("text") or raw_text).strip()
+                            mod_guide = hook_res.get("text")
+                            guide_text = (raw_text if mod_guide is None else str(mod_guide)).strip()
                     else:
                         formatted = format_player_text(
                             str(mode),
@@ -2152,10 +2222,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         )
                         hook_res = run_story_scripts(story, "input", formatted)
                         mod_text = hook_res.get("text")
-                        if hook_res.get("stop"):
+                        if hook_res.get("stop") or mod_text is None or not str(mod_text).strip():
                             input_stopped = True
                             save_story(story)
-                        elif mod_text is not None and str(mod_text).strip():
+                        else:
                             push_undo_snapshot(story)
                             user_seg = Segment(
                                 id=uuid.uuid4().hex[:10],
@@ -2164,8 +2234,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                                 raw_input=raw_text.strip(),
                             )
                             story.segments.append(user_seg)
-                            save_story(story)
-                        else:
                             save_story(story)
                 elif retry and story.segments and story.segments[-1].kind == "ai":
                     push_undo_snapshot(story)
@@ -2180,6 +2248,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
                 context_stopped = False
                 replaced_wholesale = False
+                has_inline_script_prefix = False
                 used_memory_ids: set[str] = set()
                 messages: list[dict[str, str]] = []
                 settings = story.settings
@@ -2191,7 +2260,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         story.settings.reasoning_effort
                         or ("medium" if story.settings.enable_thinking else "off")
                     ).strip().lower()
-                    if eff_for_plan not in _CANONICAL_EFFORT_ORDER:
+                    if eff_for_plan not in _VALID_EFFORT_LEVELS:
                         eff_for_plan = "medium" if story.settings.enable_thinking else "off"
                     eff_for_plan = _resolve_supported_effort(
                         eff_for_plan,
@@ -2210,6 +2279,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     )
                     context_stopped = bool(plan.get("script_stop"))
                     replaced_wholesale = bool(plan.get("replaced_wholesale", False))
+                    has_inline_script_prefix = bool(plan.get("has_inline_script_prefix", False))
                     if not context_stopped:
                         used_memory_ids = {
                             m["id"] for m in plan.get("used_memories", []) if isinstance(m, dict) and m.get("id")
@@ -2261,6 +2331,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     "prior_variants": prior_variants,
                     "used_memory_ids": used_memory_ids,
                     "replaced_wholesale": replaced_wholesale,
+                    "has_inline_script_prefix": has_inline_script_prefix,
                     "popped_retry_seg": popped_retry_seg,
                 },
                 daemon=True,
@@ -2286,6 +2357,7 @@ def _run_generation_job(
     prior_variants: list[str],
     used_memory_ids: set[str],
     replaced_wholesale: bool = False,
+    has_inline_script_prefix: bool = False,
     popped_retry_seg: Segment | None = None,
 ) -> None:
     """Execute one LLM generation in the background, decoupled from client socket lifetime."""
@@ -2315,7 +2387,7 @@ def _run_generation_job(
         chat_url = _v1_url(active_url, "/chat/completions")
 
         effort = (settings.reasoning_effort or ("medium" if settings.enable_thinking else "off")).strip().lower()
-        if effort not in _CANONICAL_EFFORT_ORDER:
+        if effort not in _VALID_EFFORT_LEVELS:
             effort = "medium" if settings.enable_thinking else "off"
         effort = _resolve_supported_effort(effort, active_url, model_id=_resolve_model_name(cfg))
         thinking_on = effort != "off"
@@ -2341,6 +2413,7 @@ def _run_generation_job(
         pre_removed_sentences: list[str] = []
 
         collected_tokens: list[str] = []
+        streamed_parts: list[str] = []
         collected_chars = 0
         collected_reasoning: list[str] = []
         finish_reason: str | None = None
@@ -2362,17 +2435,24 @@ def _run_generation_job(
             else:
                 out_tok = raw_prefix
             if out_tok:
+                streamed_parts.append(out_tok)
                 job.emit("token", {"token": out_tok})
 
         def _stream_llm_turn(
             turn_payload: dict[str, Any],
             *,
             max_content_tokens: int | None = None,
+            defer_count_until_prefix_closed: bool = False,
         ) -> tuple[bool, str | None, bool]:
             """Stream one /chat/completions turn, returning (ok, finish_reason, cancelled)."""
             nonlocal collected_chars
             turn_finish_reason: str | None = None
-            content_tokens_seen = 0
+            content_chars_seen = 0
+            usage_content_tokens = 0
+            prefix_mode_decided = not defer_count_until_prefix_closed
+            in_script_prefix = False
+            prefix_paren_depth = 0
+            prefix_chars_skipped = 0
             _thread_generation_job.job = job
             try:
                 req = urllib.request.Request(
@@ -2441,18 +2521,71 @@ def _run_generation_job(
                             collected_reasoning.append(r_tok)
                             job.emit("reasoning", {"token": r_tok})
 
+                        usage = chunk.get("usage")
+                        if isinstance(usage, dict):
+                            comp_tok = usage.get("completion_tokens")
+                            if isinstance(comp_tok, (int, float)) and comp_tok > 0:
+                                details = usage.get("completion_tokens_details")
+                                reason_tok = (
+                                    details.get("reasoning_tokens", 0)
+                                    if isinstance(details, dict)
+                                    else 0
+                                )
+                                if isinstance(reason_tok, (int, float)) and reason_tok > 0:
+                                    usage_content_tokens = max(0, int(comp_tok) - int(reason_tok))
+                                elif not collected_reasoning:
+                                    usage_content_tokens = int(comp_tok)
+
                         tok = delta.get("content")
                         if tok:
                             collected_tokens.append(tok)
                             collected_chars += len(tok)
+                            if not prefix_mode_decided:
+                                stripped_so_far = "".join(collected_tokens).lstrip()
+                                if stripped_so_far:
+                                    prefix_mode_decided = True
+                                    if stripped_so_far.startswith("("):
+                                        in_script_prefix = True
+                                        for idx_ch, ch in enumerate(stripped_so_far):
+                                            if ch == "(":
+                                                prefix_paren_depth += 1
+                                            elif ch == ")":
+                                                prefix_paren_depth -= 1
+                                                if prefix_paren_depth <= 0:
+                                                    in_script_prefix = False
+                                                    content_chars_seen += len(stripped_so_far) - (idx_ch + 1)
+                                                    break
+                                        if in_script_prefix:
+                                            prefix_chars_skipped = len(stripped_so_far)
+                                    else:
+                                        content_chars_seen += len(stripped_so_far)
+                            elif in_script_prefix:
+                                for idx_ch, ch in enumerate(tok):
+                                    prefix_chars_skipped += 1
+                                    if ch == "(":
+                                        prefix_paren_depth += 1
+                                    elif ch == ")":
+                                        prefix_paren_depth -= 1
+                                        if prefix_paren_depth <= 0:
+                                            in_script_prefix = False
+                                            content_chars_seen += len(tok) - (idx_ch + 1)
+                                            break
+                                    elif prefix_chars_skipped >= 2048:
+                                        in_script_prefix = False
+                                        content_chars_seen += len(tok) - (idx_ch + 1)
+                                        break
+                            else:
+                                content_chars_seen += len(tok)
                             if not prefix_flushed:
                                 if collected_chars >= 100:
                                     _flush_continue_prefix()
                             else:
+                                streamed_parts.append(tok)
                                 job.emit("token", {"token": tok})
-                            if max_content_tokens is not None and max_content_tokens > 0:
-                                content_tokens_seen += 1 if len(tok) <= 16 else max(1, (len(tok) + 3) // 4)
-                                if content_tokens_seen >= max_content_tokens:
+                            if max_content_tokens is not None and max_content_tokens > 0 and not in_script_prefix:
+                                est_tokens = max(1, (content_chars_seen + 3) // 4) if content_chars_seen > 0 else 0
+                                eff_usage = 0 if defer_count_until_prefix_closed else usage_content_tokens
+                                if max(est_tokens, eff_usage) >= max_content_tokens:
                                     turn_finish_reason = "length"
                                     break
                     return True, turn_finish_reason, False
@@ -2478,18 +2611,45 @@ def _run_generation_job(
                 job.clear_socket()
                 _thread_generation_job.job = None
 
-        if thinking_on:
+        if replaced_wholesale:
+            # Wholesale script turns (e.g., Auto-Cards card/memory generation) use a separate/unlimited budget (#11)
+            payload = _build_chat_payload(
+                cfg,
+                messages,
+                stream=True,
+                temperature=settings.temperature,
+                max_tokens=settings.script_max_tokens,
+                top_p=settings.top_p,
+                top_k=settings.top_k,
+                repeat_penalty=settings.repeat_penalty,
+                presence_penalty=settings.presence_penalty,
+                frequency_penalty=settings.frequency_penalty,
+                enable_thinking=thinking_on,
+                reasoning_effort=effort,
+                reasoning_budget_tokens=settings.thinking_max_tokens,
+                exact_max_tokens=True,
+            )
+            ok, finish_reason, cancelled = _stream_llm_turn(
+                payload,
+                max_content_tokens=None,
+            )
+        elif thinking_on:
             # Single-turn generation keeps token-0 reasoning_effort constant for KV prompt caching
             # while enforcing Thinking Limit (reasoning_budget_tokens) and Response Length independently.
-            upstream_max_tokens = (
-                None
-                if _is_llama_cpp(cfg)
-                else (
-                    (settings.thinking_max_tokens + settings.max_tokens)
-                    if settings.thinking_max_tokens is not None
-                    else None
+            ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
+            prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
+            available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
+            if settings.thinking_max_tokens is not None:
+                upstream_max_tokens = min(
+                    settings.thinking_max_tokens + settings.max_tokens,
+                    available_ctx,
                 )
-            )
+            else:
+                upstream_max_tokens = _effective_upstream_max_tokens(
+                    settings.max_tokens,
+                    effort,
+                    available_context_tokens=available_ctx,
+                )
             payload = _build_chat_payload(
                 cfg,
                 messages,
@@ -2509,6 +2669,39 @@ def _run_generation_job(
             ok, finish_reason, cancelled = _stream_llm_turn(
                 payload,
                 max_content_tokens=settings.max_tokens,
+                defer_count_until_prefix_closed=has_inline_script_prefix,
+            )
+        elif has_inline_script_prefix:
+            # Inline script prefix turns (e.g., Inner Self thought prefix) keep prose budget uncapped by prefix overhead (#11)
+            upstream_prefix_max = settings.script_max_tokens
+            if upstream_prefix_max is None and not _is_llama_cpp(cfg):
+                ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
+                prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
+                available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
+                upstream_prefix_max = _effective_upstream_max_tokens(
+                    settings.max_tokens,
+                    "medium",
+                    available_context_tokens=available_ctx,
+                )
+            payload = _build_chat_payload(
+                cfg,
+                messages,
+                stream=True,
+                temperature=settings.temperature,
+                max_tokens=upstream_prefix_max,
+                top_p=settings.top_p,
+                top_k=settings.top_k,
+                repeat_penalty=settings.repeat_penalty,
+                presence_penalty=settings.presence_penalty,
+                frequency_penalty=settings.frequency_penalty,
+                enable_thinking=False,
+                reasoning_effort="off",
+                exact_max_tokens=True,
+            )
+            ok, finish_reason, cancelled = _stream_llm_turn(
+                payload,
+                max_content_tokens=settings.max_tokens,
+                defer_count_until_prefix_closed=True,
             )
         else:
             payload = _build_chat_payload(
@@ -2562,14 +2755,15 @@ def _run_generation_job(
                 _restore_popped_retry()
             return
 
-        if not cancelled and not prefix_flushed and collected_tokens:
+        if not prefix_flushed and collected_tokens:
             _flush_continue_prefix()
 
         full_text = "".join(collected_tokens).strip()
-        if full_text and finish_reason == "length" and not settings.raw_model_output:
+        if full_text and finish_reason == "length" and not settings.raw_model_output and not replaced_wholesale:
             full_text = trim_incomplete_sentence(full_text)
         removed_sentences: list[str] = list(pre_removed_sentences)
         ai_seg: Segment | None = None
+        persisted_text = full_text
         if not cancelled:
             should_restore_retry = False
             with get_story_lock(story_id):
@@ -2589,6 +2783,7 @@ def _run_generation_job(
                 out_res = run_story_scripts(latest, "output", full_text)
                 final_out = out_res.get("text")
                 final_text = str(final_out).strip() if final_out is not None else ""
+                persisted_text = "" if out_res.get("stop") else final_text
                 if final_text and not out_res.get("stop"):
                     if user_seg is None and popped_retry_seg is None:
                         push_undo_snapshot(latest)
@@ -2636,7 +2831,12 @@ def _run_generation_job(
                 save_story(latest)
                 story = latest
         else:
+            persisted_text = ""
             _restore_popped_retry()
+
+        streamed_text = "".join(streamed_parts).strip()
+        if persisted_text != streamed_text:
+            job.emit("text_replace", {"text": persisted_text})
 
         job.emit(
             "done",
@@ -2863,9 +3063,38 @@ def _auto_tag_imported_scenario(sc: Scenario) -> Scenario:
     return sc
 
 
+def _trim_transcript_for_summary(
+    seg_texts: list[str],
+    existing_summary: str,
+    ctx_limit: int,
+    *,
+    response_tokens: int = 220,
+) -> str:
+    overhead = estimate_tokens(existing_summary) + response_tokens + 200
+    budget = max(256, ctx_limit - overhead)
+    kept: list[str] = []
+    used = 0
+    for txt in reversed(seg_texts):
+        t = txt.strip()
+        if not t:
+            continue
+        toks = estimate_tokens(t) + 2
+        if used + toks <= budget:
+            kept.append(t)
+            used += toks
+        else:
+            if not kept:
+                max_chars = max(256, budget * 4)
+                kept.append(t[-max_chars:].lstrip())
+            break
+    kept.reverse()
+    return "\n\n".join(kept)
+
+
 def _schedule_memory_maintenance(story_id: str) -> None:
     with _maintenance_lock:
         if story_id in _maintenance_inflight:
+            _maintenance_pending.add(story_id)
             return
         _maintenance_inflight.add(story_id)
     threading.Thread(
@@ -2881,94 +3110,111 @@ def _run_memory_maintenance(story_id: str) -> None:
     and Auto Summarization (every 15 actions) per AI Dungeon's Memory System spec.
     """
     try:
-        with get_story_lock(story_id):
-            story = load_story(story_id)
-        if story is None:
-            return
-        n_segs = len(story.segments)
-
-        # 1. Memory Bank: compress oldest unsummarized 6-segment chunk once >= 12 segments exist
-        if story.settings.memory_bank_enabled:
-            while n_segs - story.last_memory_bank_count >= 12:
-                start = story.last_memory_bank_count
-                end = start + 6
-                chunk_text = "\n\n".join(s.text for s in story.segments[start:end] if s.text.strip())
-                if not chunk_text:
-                    with get_story_lock(story_id):
-                        latest = load_story(story_id)
-                        if latest is None:
-                            return
-                        if latest.last_memory_bank_count == start:
-                            latest.last_memory_bank_count = end
-                            save_story(latest)
-                        story = latest
-                    n_segs = len(story.segments)
+        while True:
+            _run_memory_maintenance_once(story_id)
+            with _maintenance_lock:
+                if story_id in _maintenance_pending:
+                    _maintenance_pending.discard(story_id)
                     continue
-                try:
-                    mem_text = _call_llm_oneshot(
-                        "Compress RPG events into a dense 1-3 sentence memory preserving specific names, items, locations, and promises.",
-                        chunk_text,
-                        max_tokens=160,
-                    )
-                except Exception:
-                    break
-                if mem_text:
-                    with get_story_lock(story_id):
-                        latest = load_story(story_id)
-                        if latest is None:
-                            return
-                        if latest.last_memory_bank_count != start:
-                            story = latest
-                            n_segs = len(story.segments)
-                            continue
-                        latest.memories.append(
-                            MemoryItem(
-                                id=uuid.uuid4().hex[:10],
-                                text=mem_text,
-                                start_idx=start,
-                                end_idx=end,
-                            )
-                        )
-                        latest.last_memory_bank_count = end
-                        save_story(latest)
-                        story = latest
-                        n_segs = len(story.segments)
-                else:
-                    break
-
-        # 2. Auto Summarization: update Story Summary every 15 actions
-        if story.settings.auto_summarize and n_segs >= 15 and (n_segs - story.last_summarized_count >= 15):
-            last_sum_at_snap = story.last_summarized_count
-            recent_slice = "\n\n".join(
-                s.text for s in story.segments[last_sum_at_snap:] if s.text.strip()
-            )
-            parts = []
-            if story.story_summary.strip():
-                parts.append(f"Current Story Summary (incorporate user edits):\n{story.story_summary.strip()}")
-            parts.append(f"New story events:\n{recent_slice}")
-            parts.append(
-                "Produce an updated, concise 3-5 sentence Story Summary capturing the overarching plot, goals, and key events."
-            )
-            try:
-                new_summary = _call_llm_oneshot(
-                    "You summarize RPG adventures concisely and accurately.",
-                    "\n\n".join(parts),
-                    max_tokens=220,
-                )
-            except Exception:
+                _maintenance_inflight.discard(story_id)
                 return
-            if new_summary:
+    except Exception:
+        with _maintenance_lock:
+            _maintenance_pending.discard(story_id)
+            _maintenance_inflight.discard(story_id)
+
+
+def _run_memory_maintenance_once(story_id: str) -> None:
+    with get_story_lock(story_id):
+        story = load_story(story_id)
+    if story is None:
+        return
+    n_segs = len(story.segments)
+
+    # 1. Memory Bank: compress oldest unsummarized 6-segment chunk once >= 12 segments exist
+    if story.settings.memory_bank_enabled:
+        while n_segs - story.last_memory_bank_count >= 12:
+            start = story.last_memory_bank_count
+            end = start + 6
+            chunk_text = "\n\n".join(s.text for s in story.segments[start:end] if s.text.strip())
+            if not chunk_text:
                 with get_story_lock(story_id):
                     latest = load_story(story_id)
                     if latest is None:
                         return
-                    if latest.last_summarized_count == last_sum_at_snap and len(latest.segments) - latest.last_summarized_count >= 15:
-                        latest.story_summary = new_summary
-                        latest.last_summarized_count = len(latest.segments)
+                    if latest.last_memory_bank_count == start:
+                        latest.last_memory_bank_count = end
                         save_story(latest)
-    finally:
-        with _maintenance_lock:
-            _maintenance_inflight.discard(story_id)
+                    story = latest
+                n_segs = len(story.segments)
+                continue
+            try:
+                mem_text = _call_llm_oneshot(
+                    "Compress RPG events into a dense 1-3 sentence memory preserving specific names, items, locations, and promises.",
+                    chunk_text,
+                    max_tokens=160,
+                )
+            except Exception:
+                break
+            if mem_text:
+                with get_story_lock(story_id):
+                    latest = load_story(story_id)
+                    if latest is None:
+                        return
+                    if latest.last_memory_bank_count != start:
+                        story = latest
+                        n_segs = len(story.segments)
+                        continue
+                    latest.memories.append(
+                        MemoryItem(
+                            id=uuid.uuid4().hex[:10],
+                            text=mem_text,
+                            start_idx=start,
+                            end_idx=end,
+                        )
+                    )
+                    latest.last_memory_bank_count = end
+                    save_story(latest)
+                    story = latest
+                    n_segs = len(story.segments)
+            else:
+                break
+
+    # 2. Auto Summarization: update Story Summary every 15 actions
+    if story.settings.auto_summarize and n_segs >= 15 and (n_segs - story.last_summarized_count >= 15):
+        last_sum_at_snap = story.last_summarized_count
+        snap_texts = [s.text for s in story.segments[last_sum_at_snap:n_segs] if s.text.strip()]
+        existing_summary = story.story_summary.strip()
+        ctx_limit = resolve_context_limit(story.settings.context_length, get_effective_max_context())
+        recent_slice = _trim_transcript_for_summary(
+            snap_texts, existing_summary, ctx_limit, response_tokens=220
+        )
+        if not recent_slice:
+            return
+        parts = []
+        if existing_summary:
+            parts.append(f"Current Story Summary (incorporate user edits):\n{existing_summary}")
+        parts.append(f"New story events:\n{recent_slice}")
+        parts.append(
+            "Produce an updated, concise 3-5 sentence Story Summary capturing the overarching plot, goals, and key events."
+        )
+        try:
+            new_summary = _call_llm_oneshot(
+                "You summarize RPG adventures concisely and accurately.",
+                "\n\n".join(parts),
+                max_tokens=220,
+            )
+        except Exception:
+            return
+        if new_summary:
+            with get_story_lock(story_id):
+                latest = load_story(story_id)
+                if latest is None:
+                    return
+                if latest.last_summarized_count == last_sum_at_snap and len(latest.segments) >= n_segs:
+                    latest.story_summary = new_summary
+                    latest.last_summarized_count = n_segs
+                    save_story(latest)
 
 
 def _get_tailscale_info() -> tuple[str | None, str | None]:
