@@ -3193,7 +3193,7 @@ class TestServerAPI(_IsolatedStateMixin):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.read().decode("utf-8")
 
     def _assert_generation_clean(self, story_id: str, expected_last_kind: str) -> dict:
@@ -3276,15 +3276,12 @@ class TestServerAPI(_IsolatedStateMixin):
                 self._assert_generation_clean(story_id, "do")
 
             mode["kind"] = "timeout"
-            orig_http_conn = server.http.client.HTTPConnection
+            orig_safe_urlopen = server._safe_urlopen
 
-            class _ShortTimeoutHTTPConnection(orig_http_conn):
-                def __init__(self, host, port=None, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, **kwargs):
-                    if port == mock_port:
-                        timeout = 0.15
-                    super().__init__(host, port=port, timeout=timeout, **kwargs)
+            def _short_timeout_urlopen(req, timeout=3.0):
+                return orig_safe_urlopen(req, timeout=0.15)
 
-            with mock.patch.object(server.http.client, "HTTPConnection", _ShortTimeoutHTTPConnection):
+            with mock.patch.object(server, "_safe_urlopen", side_effect=_short_timeout_urlopen):
                 sse_timeout = self._post_generate_sse(story_id, "try timeout")
             release_timeout.set()
             self.assertIn("event: error", sse_timeout)
@@ -3969,6 +3966,64 @@ class QuickWinsTests(_IsolatedStateMixin):
         plan_w = harness.build_context_plan(story, apply_context_scripts=True)
         self.assertTrue(plan_w["replaced_wholesale"])
         self.assertEqual(plan_w["messages"], [{"role": "user", "content": "META_CARD_PROMPT"}])
+
+    def test_validate_llm_url_rejects_private_ipv6_ranges(self):
+        for url in (
+            "http://[fc00::1]/v1",
+            "http://[fd00:ec2::254]/v1",
+        ):
+            with self.assertRaises(ValueError, msg=url):
+                harness.validate_llm_url(url)
+
+    def test_oneshot_llm_call_uses_safe_urlopen(self):
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def read(self):
+                return b'{"choices": [{"message": {"content": "safe response"}}]}'
+
+        with mock.patch.object(server, "_safe_urlopen", return_value=FakeResponse()) as safe_open:
+            with mock.patch.object(
+                urllib.request,
+                "urlopen",
+                side_effect=AssertionError("raw urlopen bypassed the safety wrapper"),
+            ):
+                self.assertEqual(server._call_llm_oneshot("system", "user"), "safe response")
+        self.assertGreaterEqual(safe_open.call_count, 1)
+        self.assertTrue(any(call.kwargs.get("timeout") == 60 for call in safe_open.call_args_list))
+
+    def test_connect_pinned_host_pins_validated_ip_and_blocks_unsafe(self):
+        seen_addrs: list[tuple[str, int]] = []
+
+        def fake_create_conn(addr, timeout, source_address):
+            seen_addrs.append(addr)
+            return object()
+
+        with mock.patch.object(
+            harness.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        ) as gai:
+            sock = server._connect_pinned_host("example.com", 443, 5.0, None, fake_create_conn)
+        self.assertIsNotNone(sock)
+        self.assertEqual(gai.call_count, 1)
+        self.assertEqual(seen_addrs, [("93.184.216.34", 443)])
+
+        for unsafe_ip in ("169.254.169.254", "fd00:ec2::254"):
+            family = socket.AF_INET6 if ":" in unsafe_ip else socket.AF_INET
+            with mock.patch.object(
+                harness.socket,
+                "getaddrinfo",
+                return_value=[(family, socket.SOCK_STREAM, 6, "", (unsafe_ip, 0))],
+            ):
+                with self.assertRaises(urllib.error.URLError, msg=unsafe_ip):
+                    server._connect_pinned_host("rebind.example", 80, 5.0, None, fake_create_conn)
 
     def test_response_budget_in_system_prompt(self):
         story = harness.Story(

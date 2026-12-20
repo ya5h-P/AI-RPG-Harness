@@ -404,6 +404,54 @@ _METADATA_HOSTNAMES = {
     "metadata.goog",
     "instance-data",
 }
+_IPV6_ULA_NETWORK = ipaddress.IPv6Network("fc00::/7")
+
+
+def _check_llm_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        raise ValueError(f"Blocked unsafe IP address in LLM URL: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _IPV6_ULA_NETWORK:
+        raise ValueError(f"Blocked private IPv6 metadata range in LLM URL: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        mapped = ip_obj.ipv4_mapped
+        if mapped.is_link_local or mapped.is_multicast or mapped.is_unspecified:
+            raise ValueError(f"Blocked unsafe IPv4-mapped address in LLM URL: {ip_obj}")
+
+
+def resolve_safe_llm_ips(host: str) -> list[str]:
+    """Resolve and validate a host, returning safe numeric IP strings for IP pinning."""
+    cleaned = str(host or "").strip().lower()
+    if not cleaned:
+        raise ValueError("LLM URL must include a valid host")
+    if cleaned in _METADATA_HOSTNAMES:
+        raise ValueError("Blocked cloud metadata host in LLM URL")
+    host_no_zone = cleaned.split("%", 1)[0]
+    try:
+        ip_literal = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        _check_llm_ip(ip_literal)
+        return [str(ip_literal)]
+
+    infos = socket.getaddrinfo(cleaned, None, type=socket.SOCK_STREAM)
+    validated: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(addr_str)
+        except ValueError:
+            continue
+        _check_llm_ip(resolved_ip)
+        ip_str = str(resolved_ip)
+        if ip_str not in seen:
+            seen.add(ip_str)
+            validated.append(ip_str)
+    return validated
 
 
 def url_origin(url: str) -> tuple[str, str, int]:
@@ -437,37 +485,10 @@ def validate_llm_url(url: str) -> str:
     if host in _METADATA_HOSTNAMES:
         raise ValueError("Blocked cloud metadata host in LLM URL")
 
-    def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
-        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
-            raise ValueError(f"Blocked unsafe IP address in LLM URL: {ip_obj}")
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            mapped = ip_obj.ipv4_mapped
-            if mapped.is_link_local or mapped.is_multicast or mapped.is_unspecified:
-                raise ValueError(f"Blocked unsafe IPv4-mapped address in LLM URL: {ip_obj}")
-
-    host_no_zone = host.split("%", 1)[0]
     try:
-        ip_literal = ipaddress.ip_address(host_no_zone)
-    except ValueError:
-        ip_literal = None
-
-    if ip_literal is not None:
-        _check_ip(ip_literal)
-    else:
-        try:
-            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-        except OSError:
-            infos = []
-        for info in infos:
-            sockaddr = info[4]
-            if not sockaddr:
-                continue
-            addr_str = str(sockaddr[0]).split("%", 1)[0]
-            try:
-                resolved_ip = ipaddress.ip_address(addr_str)
-            except ValueError:
-                continue
-            _check_ip(resolved_ip)
+        resolve_safe_llm_ips(host)
+    except OSError:
+        pass
 
     return cleaned
 
