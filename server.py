@@ -45,6 +45,7 @@ from harness import (
     delete_script,
     delete_segment_by_id,
     delete_story,
+    detect_attached_scripts,
     ensure_community_script,
     ensure_scenarios_dir,
     erase_last_segment,
@@ -1469,6 +1470,36 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return
 
         parts = [p for p in path.split("/") if p]
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "scenarios" and parts[3] == "auto-scripts":
+            scenario_id = parts[2]
+            apply_changes = bool(body.get("apply", False))
+            reset_override = bool(body.get("reset", False))
+            with get_scenario_lock(scenario_id):
+                sc = load_scenario(scenario_id)
+                if sc is None:
+                    self._send_error_json(404, "Scenario not found")
+                    return
+                detected = detect_attached_scripts(sc.name, sc.description, sc.story_cards)
+                if sc.scripts_overridden and not reset_override:
+                    self._send_json(200, {
+                        "scenario": sc.to_dict(),
+                        "detected": detected,
+                        "applied": False,
+                        "skipped_reason": "scripts_overridden",
+                    })
+                    return
+                if apply_changes or reset_override:
+                    sc.attached_scripts = detected
+                    sc.scripts_overridden = False
+                    save_scenario(sc)
+                sc_dict = sc.to_dict()
+            self._send_json(200, {
+                "scenario": sc_dict,
+                "detected": detected,
+                "applied": bool(apply_changes or reset_override),
+            })
+            return
+
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "scenarios" and parts[3] == "auto-tags":
             scenario_id = parts[2]
             sc = load_scenario(scenario_id)
@@ -1552,6 +1583,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     quickstart=bool(body.get("quickstart", False)),
                     enable_inner_self=bool(body.get("enable_inner_self", False)),
                     enable_auto_cards=bool(body.get("enable_auto_cards", False)),
+                    attached_scripts=body.get("attached_scripts") if isinstance(body.get("attached_scripts"), list) else None,
                 )
             except ValueError as e:
                 self._send_error_json(400, str(e))
@@ -1716,6 +1748,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     sc.builtin_script = _normalize_builtin_script(body["builtin_script"])
                 if "attached_scripts" in body and isinstance(body["attached_scripts"], list):
                     sc.attached_scripts = reconcile_community_scripts(body["attached_scripts"])
+                    sc.scripts_overridden = bool(body.get("scripts_overridden", True))
+                elif "scripts_overridden" in body:
+                    sc.scripts_overridden = bool(body["scripts_overridden"])
                 save_scenario(sc)
                 sc_dict = sc.to_dict()
             self._send_json(200, {"scenario": sc_dict})

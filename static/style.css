@@ -1806,6 +1806,8 @@ button:disabled {
 .play-setup-script-pills {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
   background: var(--bg-panel);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1857,6 +1859,44 @@ button:disabled {
   color: #cef3f2;
   font-size: 0.88rem;
   white-space: pre-wrap;
+}
+
+.script-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.script-origin-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+.script-origin-badge.auto {
+  background: rgba(91, 192, 190, 0.14);
+  border: 1px solid rgba(91, 192, 190, 0.4);
+  color: #9de2e0;
+}
+
+.script-origin-badge.manual {
+  background: rgba(217, 155, 82, 0.16);
+  border: 1px solid rgba(217, 155, 82, 0.45);
+  color: var(--accent-strong);
+}
+
+.script-warning-banner {
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: rgba(217, 155, 82, 0.14);
+  border: 1px solid rgba(217, 155, 82, 0.45);
+  color: var(--accent-strong);
+  font-size: 0.8rem;
 }
 
 .script-attach-row {

@@ -22,6 +22,7 @@
     editingScenarioCards: [],
     editingScenarioBuiltinScript: { enabled: true, library: "", input: "", context: "", output: "" },
     editingScenarioAttachedScripts: [],
+    editingScenarioScriptsOverridden: false,
     playSetup: null,
     chatSetup: null,
     previewScenario: null,
@@ -104,6 +105,10 @@
     btnAddScenarioCard: document.getElementById("btn-add-scenario-card"),
     scenarioCardsList: document.getElementById("scenario-cards-list"),
     scenarioScriptStatus: document.getElementById("scenario-script-status"),
+    scenarioScriptsBadge: document.getElementById("scenario-scripts-badge"),
+    scenarioScriptWarning: document.getElementById("scenario-script-warning"),
+    btnRedetectScenarioScripts: document.getElementById("btn-redetect-scenario-scripts"),
+    btnClearScenarioScripts: document.getElementById("btn-clear-scenario-scripts"),
     btnEditScenarioScript: document.getElementById("btn-edit-scenario-script"),
     scenarioAttachScriptSelect: document.getElementById("scenario-attach-script-select"),
     btnAttachScenarioScript: document.getElementById("btn-attach-scenario-script"),
@@ -728,7 +733,53 @@
     }
   }
 
-  function renderScriptSelectOptions(selectEl) {
+  const SCRIPT_MUTUAL_EXCLUSIONS = {
+    "community-mms-v5": new Set([
+      "community-inner-self",
+      "community-inner-self-ac",
+      "community-auto-cards",
+      "community-lola-ac",
+      "community-living-characters",
+      "community-sce",
+    ]),
+    "community-lola-ac": new Set([
+      "community-auto-cards",
+      "community-inner-self-ac",
+      "community-mms-v5",
+    ]),
+    "community-inner-self-ac": new Set([
+      "community-inner-self",
+      "community-auto-cards",
+      "community-lola-ac",
+      "community-mms-v5",
+    ]),
+    "community-inner-self": new Set(["community-inner-self-ac", "community-mms-v5"]),
+    "community-auto-cards": new Set(["community-inner-self-ac", "community-lola-ac", "community-mms-v5"]),
+    "community-living-characters": new Set(["community-mms-v5"]),
+    "community-sce": new Set(["community-mms-v5"]),
+  };
+
+  function getScriptConflicts(scriptId) {
+    return SCRIPT_MUTUAL_EXCLUSIONS[scriptId] || new Set();
+  }
+
+  function findEnabledConflicts(list, scriptId) {
+    const conflicts = getScriptConflicts(scriptId);
+    if (!conflicts.size || !Array.isArray(list)) return [];
+    return list.filter((x) => x && x.enabled !== false && x.script_id !== scriptId && conflicts.has(x.script_id));
+  }
+
+  function disableConflictingScripts(list, scriptId) {
+    const conflicts = getScriptConflicts(scriptId);
+    if (!conflicts.size || !Array.isArray(list)) return;
+    for (const x of list) {
+      if (x && x.script_id !== scriptId && conflicts.has(x.script_id)) {
+        x.enabled = false;
+      }
+    }
+  }
+
+  function renderScriptSelectOptions(selectEl, attachedList = []) {
     selectEl.innerHTML = "";
     if (state.scripts.length === 0) {
       const opt = document.createElement("option");
@@ -740,7 +791,11 @@
     for (const sc of state.scripts) {
       const opt = document.createElement("option");
       opt.value = sc.id;
-      opt.textContent = `${sc.name} (${sc.version || "1.0"})`;
+      const conflicts = findEnabledConflicts(attachedList, sc.id);
+      const suffix = conflicts.length
+        ? ` — conflicts w/ ${conflicts.map((c) => getScriptPillMeta(c.script_id).label).join(", ")}`
+        : "";
+      opt.textContent = `${sc.name} (${sc.version || "1.0"})${suffix}`;
       selectEl.appendChild(opt);
     }
   }
@@ -801,13 +856,27 @@
       cb.checked = entry.enabled !== false;
       cb.onchange = () => {
         entry.enabled = cb.checked;
+        if (cb.checked) {
+          disableConflictingScripts(attachedList, entry.script_id);
+        }
         onChange();
       };
       const slider = document.createElement("span");
       slider.className = "toggle-slider";
       toggleLabel.append(cb, slider);
 
-      ctrls.append(upBtn, downBtn, toggleLabel);
+      const quickRemBtn = document.createElement("button");
+      quickRemBtn.type = "button";
+      quickRemBtn.className = "mini-btn";
+      quickRemBtn.title = "Remove script";
+      quickRemBtn.setAttribute("aria-label", "Remove script");
+      quickRemBtn.textContent = "×";
+      quickRemBtn.onclick = () => {
+        attachedList.splice(idx, 1);
+        onChange();
+      };
+
+      ctrls.append(upBtn, downBtn, toggleLabel, quickRemBtn);
       head.append(name, ctrls);
       card.appendChild(head);
 
@@ -859,7 +928,7 @@
     if (!Array.isArray(s.attached_scripts)) s.attached_scripts = [];
     els.storyBuiltinEnabled.checked = s.builtin_script.enabled !== false;
     els.storyBuiltinStatus.textContent = hasAnyScriptCode(s.builtin_script) ? "Active" : "Empty";
-    renderScriptSelectOptions(els.storyAttachScriptSelect);
+    renderScriptSelectOptions(els.storyAttachScriptSelect, s.attached_scripts);
     renderAttachedScripts(els.storyAttachedScriptsList, s.attached_scripts, () => {
       renderStoryScriptsPanel();
       persistAdventureSettings().catch((err) => showError(err.message));
@@ -868,15 +937,74 @@
     els.storyScriptLogs.textContent = logs.length > 0 ? logs.join("\n") : "(No logs yet)";
   }
 
+  const MMS_V5_BUNDLED_IDS = new Set([
+    "community-inner-self",
+    "community-inner-self-ac",
+    "community-auto-cards",
+    "community-living-characters",
+    "community-sce",
+  ]);
+
   function renderScenarioScriptsPanel() {
     els.scenarioScriptStatus.textContent = hasAnyScriptCode(state.editingScenarioBuiltinScript)
       ? "Configured"
       : "Empty";
-    renderScriptSelectOptions(els.scenarioAttachScriptSelect);
+
+    const list = state.editingScenarioAttachedScripts || [];
+    const hasId = Boolean(state.editingScenarioId);
+    const isOverridden = Boolean(state.editingScenarioScriptsOverridden);
+
+    if (els.scenarioScriptsBadge) {
+      if (hasId && isOverridden) {
+        els.scenarioScriptsBadge.textContent = "Manual override";
+        els.scenarioScriptsBadge.className = "script-origin-badge manual";
+      } else if (list.length > 0) {
+        els.scenarioScriptsBadge.textContent = "Auto-detected";
+        els.scenarioScriptsBadge.className = "script-origin-badge auto";
+      } else {
+        els.scenarioScriptsBadge.className = "script-origin-badge hidden";
+        els.scenarioScriptsBadge.textContent = "";
+      }
+    }
+
+    if (els.btnRedetectScenarioScripts) {
+      els.btnRedetectScenarioScripts.classList.toggle("hidden", !hasId);
+    }
+    if (els.btnClearScenarioScripts) {
+      els.btnClearScenarioScripts.classList.toggle("hidden", list.length === 0);
+    }
+
+    if (els.scenarioScriptWarning) {
+      const activeIds = list.filter((x) => x.enabled !== false).map((x) => x.script_id);
+      const seenPairs = new Set();
+      const conflictMsgs = [];
+      for (const sid of activeIds) {
+        const hits = findEnabledConflicts(list, sid);
+        for (const h of hits) {
+          const pair = [sid, h.script_id].sort().join("|");
+          if (seenPairs.has(pair)) continue;
+          seenPairs.add(pair);
+          conflictMsgs.push(`${getScriptPillMeta(sid).label} ↔ ${getScriptPillMeta(h.script_id).label}`);
+        }
+      }
+      if (conflictMsgs.length > 0) {
+        els.scenarioScriptWarning.textContent =
+          "Mutually exclusive scripts active: " + conflictMsgs.join("; ") + ". Disable or remove duplicates.";
+        els.scenarioScriptWarning.classList.remove("hidden");
+      } else {
+        els.scenarioScriptWarning.textContent = "";
+        els.scenarioScriptWarning.classList.add("hidden");
+      }
+    }
+
+    renderScriptSelectOptions(els.scenarioAttachScriptSelect, state.editingScenarioAttachedScripts);
     renderAttachedScripts(
       els.scenarioAttachedScriptsList,
       state.editingScenarioAttachedScripts,
-      renderScenarioScriptsPanel
+      () => {
+        state.editingScenarioScriptsOverridden = true;
+        renderScenarioScriptsPanel();
+      }
     );
   }
 
@@ -1793,6 +1921,7 @@
     state.editingScenarioCards = [];
     state.editingScenarioBuiltinScript = { enabled: true, library: "", input: "", context: "", output: "" };
     state.editingScenarioAttachedScripts = [];
+    state.editingScenarioScriptsOverridden = false;
     els.scenarioFormHeading.textContent = "Create Scenario";
     els.scenarioNameInput.value = "";
     if (els.scenarioTagsInput) els.scenarioTagsInput.value = "";
@@ -1831,6 +1960,7 @@
     state.editingScenarioCards = (sc.story_cards || []).map((c) => ({ ...c }));
     state.editingScenarioBuiltinScript = { ...(sc.builtin_script || { enabled: true, library: "", input: "", context: "", output: "" }) };
     state.editingScenarioAttachedScripts = (sc.attached_scripts || []).map((x) => ({ ...x }));
+    state.editingScenarioScriptsOverridden = Boolean(sc.scripts_overridden);
     els.scenarioFormHeading.textContent = "Edit Scenario";
     els.scenarioNameInput.value = sc.name;
     if (els.scenarioTagsInput) els.scenarioTagsInput.value = (sc.tags || []).join(", ");
@@ -2218,6 +2348,7 @@
       story_cards: state.editingScenarioCards,
       builtin_script: state.editingScenarioBuiltinScript,
       attached_scripts: state.editingScenarioAttachedScripts,
+      scripts_overridden: Boolean(state.editingScenarioScriptsOverridden),
     };
 
     let data;
@@ -2337,21 +2468,102 @@
     return steps;
   }
 
+  const SCRIPT_PILL_META = {
+    "community-inner-self": { label: "🎭 Inner Self", title: "Inner Self (NPC memory, goals & self-reflection)" },
+    "community-auto-cards": { label: "✨ Auto-Cards", title: "Auto-Cards (auto-create & update Story Cards)" },
+    "community-living-characters": { label: "🍀 Living Characters", title: "Living Characters (autonomous NPC social lives & relationships)" },
+    "community-lola-ac": { label: "🌐 LoLa + AC", title: "Localized Languages + Auto-Cards" },
+    "community-sce": { label: "📇 SCE", title: "Story Card Extension (context-aware recall & timed events)" },
+    "community-toolbox": { label: "🧰 Toolbox", title: "Toolbox (utility commands & prompt load order)" },
+    "community-mms-v5": { label: "⚙️ MMSv5", title: "Master Merged Script V5 (17-script bundle, configure via Control Panel card)" },
+  };
+
+  function getScriptPillMeta(scriptId) {
+    if (SCRIPT_PILL_META[scriptId]) return SCRIPT_PILL_META[scriptId];
+    const found = (state.scripts || []).find((s) => s.id === scriptId);
+    const label = found && found.name ? found.name : scriptId;
+    const title = found && found.description ? found.description : label;
+    return { label, title };
+  }
+
+  function buildSetupScriptPills(sc) {
+    const attached = Array.isArray(sc && sc.attached_scripts) ? sc.attached_scripts : [];
+    if (!attached.length) {
+      return [
+        { script_id: "community-inner-self", ...SCRIPT_PILL_META["community-inner-self"], enabled: false, optional: true },
+        { script_id: "community-auto-cards", ...SCRIPT_PILL_META["community-auto-cards"], enabled: false, optional: true },
+      ];
+    }
+    const pills = [];
+    const seen = new Set();
+    const pushPill = (scriptId, enabled) => {
+      if (!scriptId || seen.has(scriptId)) return;
+      seen.add(scriptId);
+      const meta = getScriptPillMeta(scriptId);
+      pills.push({ script_id: scriptId, label: meta.label, title: meta.title, enabled: Boolean(enabled), optional: false });
+    };
+    for (const item of attached) {
+      const sid = item && item.script_id ? String(item.script_id) : "";
+      if (!sid) continue;
+      const en = item.enabled !== false;
+      if (sid === "community-inner-self-ac") {
+        pushPill("community-inner-self", en);
+        pushPill("community-auto-cards", en);
+      } else {
+        pushPill(sid, en);
+      }
+    }
+    return pills;
+  }
+
+  function serializeSetupScriptPills(pills) {
+    if (!Array.isArray(pills)) return null;
+    const hasAttached = pills.some((p) => !p.optional);
+    const hasIs = pills.some((p) => p.script_id === "community-inner-self" && p.enabled);
+    const hasAc = pills.some((p) => p.script_id === "community-auto-cards" && p.enabled);
+    const out = [];
+    const seen = new Set();
+    for (const p of pills) {
+      if (p.optional && !p.enabled) continue;
+      if (seen.has(p.script_id)) continue;
+      if (p.script_id === "community-inner-self" && !p.enabled && hasAc) continue;
+      if (p.script_id === "community-auto-cards" && !p.enabled && hasIs) continue;
+      seen.add(p.script_id);
+      if (p.script_id === "community-inner-self" && hasIs && hasAc) {
+        out.push({ script_id: "community-inner-self-ac", enabled: true });
+        seen.add("community-auto-cards");
+      } else if (p.script_id === "community-auto-cards" && hasIs && hasAc) {
+        continue;
+      } else {
+        out.push({ script_id: p.script_id, enabled: Boolean(p.enabled) });
+      }
+    }
+    if (!hasAttached && !out.length) return null;
+    return out;
+  }
+
   function syncPlaySetupScriptPills(ps) {
     if (!ps) return;
-    const isOn = Boolean(ps.enableInnerSelf);
-    const acOn = Boolean(ps.enableAutoCards);
-    if (els.btnSetupInnerSelf) {
-      els.btnSetupInnerSelf.classList.toggle("active", isOn);
-      els.btnSetupInnerSelf.setAttribute("aria-pressed", String(isOn));
-    }
-    if (els.btnSetupAutoCards) {
-      els.btnSetupAutoCards.classList.toggle("active", acOn);
-      els.btnSetupAutoCards.setAttribute("aria-pressed", String(acOn));
-      els.btnSetupAutoCards.title =
-        isOn && acOn
-          ? "Auto-Cards enabled via Inner Self's integrated mode (no conflicts)"
-          : "Enable Auto-Cards (auto-create & update Story Cards)";
+    const pillsWrap = els.playSetupModal && els.playSetupModal.querySelector(".play-setup-script-pills");
+    if (!pillsWrap || !Array.isArray(ps.scriptPills)) return;
+    pillsWrap.innerHTML = "";
+    for (const p of ps.scriptPills) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "setup-pill-btn" + (p.enabled ? " active" : "");
+      btn.setAttribute("aria-pressed", String(Boolean(p.enabled)));
+      btn.title = p.title || p.label;
+      btn.textContent = p.label;
+      btn.addEventListener("click", () => {
+        p.enabled = !p.enabled;
+        if (p.enabled) {
+          disableConflictingScripts(ps.scriptPills, p.script_id);
+        }
+        ps.enableInnerSelf = ps.scriptPills.some((x) => x.script_id === "community-inner-self" && x.enabled);
+        ps.enableAutoCards = ps.scriptPills.some((x) => x.script_id === "community-auto-cards" && x.enabled);
+        syncPlaySetupScriptPills(ps);
+      });
+      pillsWrap.appendChild(btn);
     }
   }
 
@@ -2395,6 +2607,7 @@
               autoGenerate: true,
               enableInnerSelf: Boolean(ps.enableInnerSelf),
               enableAutoCards: Boolean(ps.enableAutoCards),
+              attachedScripts: serializeSetupScriptPills(ps.scriptPills),
             });
           } finally {
             qsBtn.disabled = false;
@@ -2873,7 +3086,7 @@
     const pillsWrap = document.createElement("div");
     pillsWrap.className = "play-setup-script-pills";
     pillsWrap.setAttribute("role", "group");
-    pillsWrap.setAttribute("aria-label", "Optional Scripts");
+    pillsWrap.setAttribute("aria-label", "Scenario Scripts");
 
     const syncScriptPill = (btn, label, active) => {
       btn.className = "setup-pill-btn" + (active ? " active" : "");
@@ -2889,33 +3102,36 @@
       btn.addEventListener("mousedown", preventBlur);
     };
 
-    const isBtn = document.createElement("button");
-    isBtn.type = "button";
-    syncScriptPill(isBtn, "🎭 Inner Self", cs.enableInnerSelf);
-    keepInputFocus(isBtn);
-    isBtn.addEventListener("click", () => {
-      if (cs.starting) return;
-      cs.enableInnerSelf = !cs.enableInnerSelf;
-      syncScriptPill(isBtn, "🎭 Inner Self", cs.enableInnerSelf);
-      if (focusTarget && document.activeElement !== focusTarget) {
-        focusTarget.focus({ preventScroll: true });
+    const pillButtons = [];
+    const syncAllSetupPills = () => {
+      for (const entry of pillButtons) {
+        syncScriptPill(entry.btn, entry.pill.label, entry.pill.enabled);
       }
-    });
-
-    const acBtn = document.createElement("button");
-    acBtn.type = "button";
-    syncScriptPill(acBtn, "✨ Auto-Cards", cs.enableAutoCards);
-    keepInputFocus(acBtn);
-    acBtn.addEventListener("click", () => {
-      if (cs.starting) return;
-      cs.enableAutoCards = !cs.enableAutoCards;
-      syncScriptPill(acBtn, "✨ Auto-Cards", cs.enableAutoCards);
-      if (focusTarget && document.activeElement !== focusTarget) {
-        focusTarget.focus({ preventScroll: true });
-      }
-    });
-
-    pillsWrap.append(isBtn, acBtn);
+    };
+    const scriptPills = Array.isArray(cs.scriptPills) ? cs.scriptPills : buildSetupScriptPills(cs.scenario);
+    cs.scriptPills = scriptPills;
+    for (const pill of scriptPills) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.title = pill.title || pill.label;
+      syncScriptPill(btn, pill.label, pill.enabled);
+      keepInputFocus(btn);
+      btn.addEventListener("click", () => {
+        if (cs.starting) return;
+        pill.enabled = !pill.enabled;
+        if (pill.enabled) {
+          disableConflictingScripts(scriptPills, pill.script_id);
+        }
+        cs.enableInnerSelf = scriptPills.some((x) => x.script_id === "community-inner-self" && x.enabled);
+        cs.enableAutoCards = scriptPills.some((x) => x.script_id === "community-auto-cards" && x.enabled);
+        syncAllSetupPills();
+        if (focusTarget && document.activeElement !== focusTarget) {
+          focusTarget.focus({ preventScroll: true });
+        }
+      });
+      pillButtons.push({ btn, pill });
+      pillsWrap.appendChild(btn);
+    }
     footer.appendChild(pillsWrap);
 
     const cancelBtn = document.createElement("button");
@@ -2961,6 +3177,7 @@
         placeholderAnswers: cs.answers,
         enableInnerSelf: cs.enableInnerSelf,
         enableAutoCards: cs.enableAutoCards,
+        attachedScripts: serializeSetupScriptPills(cs.scriptPills),
       });
     } catch (err) {
       if (state.chatSetup === cs) {
@@ -3086,13 +3303,9 @@
       return;
     }
 
-    const scAttached = sc.attached_scripts || [];
-    const preInnerSelf = scAttached.some(
-      (x) => (x.script_id === "community-inner-self" || x.script_id === "community-inner-self-ac") && x.enabled !== false
-    );
-    const preAutoCards = scAttached.some(
-      (x) => (x.script_id === "community-auto-cards" || x.script_id === "community-inner-self-ac") && x.enabled !== false
-    );
+    const scriptPills = buildSetupScriptPills(sc);
+    const preInnerSelf = scriptPills.some((x) => x.script_id === "community-inner-self" && x.enabled);
+    const preAutoCards = scriptPills.some((x) => x.script_id === "community-auto-cards" && x.enabled);
 
     if (sc.scenario_type !== "character_creator") {
       abortActiveStream();
@@ -3109,6 +3322,7 @@
         placeholderIndex: 0,
         transcript: [],
         historyStack: [],
+        scriptPills,
         enableInnerSelf: preInnerSelf,
         enableAutoCards: preAutoCards,
         starting: false,
@@ -3130,6 +3344,7 @@
       ccStep: 0,
       ccByCategory: {},
       ccSearch: "",
+      scriptPills,
       enableInnerSelf: preInnerSelf,
       enableAutoCards: preAutoCards,
     };
@@ -3157,22 +3372,28 @@
       autoGenerate = false,
       enableInnerSelf = false,
       enableAutoCards = false,
+      attachedScripts = null,
     } = {}
   ) {
     abortActiveStream();
     await flushPendingAdventureSave();
+    const payload = {
+      scenario_id: scenarioId,
+      choice_id: choiceId,
+      choice_path: choicePath,
+      placeholder_answers: placeholderAnswers,
+      selected_card_ids: selectedCardIds,
+      quickstart,
+    };
+    if (Array.isArray(attachedScripts)) {
+      payload.attached_scripts = attachedScripts;
+    } else {
+      payload.enable_inner_self = Boolean(enableInnerSelf);
+      payload.enable_auto_cards = Boolean(enableAutoCards);
+    }
     const data = await api("/api/stories", {
       method: "POST",
-      body: JSON.stringify({
-        scenario_id: scenarioId,
-        choice_id: choiceId,
-        choice_path: choicePath,
-        placeholder_answers: placeholderAnswers,
-        selected_card_ids: selectedCardIds,
-        quickstart,
-        enable_inner_self: Boolean(enableInnerSelf),
-        enable_auto_cards: Boolean(enableAutoCards),
-      }),
+      body: JSON.stringify(payload),
     });
     if (enableInnerSelf || enableAutoCards) {
       await refreshScriptsList();
@@ -5233,6 +5454,7 @@
           autoGenerate: sc.scenario_type === "character_creator",
           enableInnerSelf: Boolean(ps.enableInnerSelf),
           enableAutoCards: Boolean(ps.enableAutoCards),
+          attachedScripts: serializeSetupScriptPills(ps.scriptPills),
         });
       } catch (err) {
         showError(err.message);
@@ -5403,6 +5625,13 @@
         showError("Maximum of 10 scripts can be attached to an adventure.");
         return;
       }
+      const conflicts = findEnabledConflicts(state.currentStory.attached_scripts, scriptId);
+      if (conflicts.length > 0) {
+        showError(
+          `Cannot enable ${getScriptPillMeta(scriptId).label} while ${conflicts.map((c) => getScriptPillMeta(c.script_id).label).join(", ")} is enabled.`
+        );
+        return;
+      }
       state.currentStory.attached_scripts.push({ script_id: scriptId, enabled: true });
       renderStoryScriptsPanel();
       renderCommunityStatusPill();
@@ -5423,8 +5652,48 @@
         showError("Maximum of 10 scripts can be attached to a scenario.");
         return;
       }
+      const conflicts = findEnabledConflicts(state.editingScenarioAttachedScripts, scriptId);
+      if (conflicts.length > 0) {
+        showScenarioError(
+          `Cannot enable ${getScriptPillMeta(scriptId).label} while ${conflicts.map((c) => getScriptPillMeta(c.script_id).label).join(", ")} is enabled.`
+        );
+        return;
+      }
       state.editingScenarioAttachedScripts.push({ script_id: scriptId, enabled: true });
+      state.editingScenarioScriptsOverridden = true;
       renderScenarioScriptsPanel();
+    });
+
+    els.btnClearScenarioScripts?.addEventListener("click", () => {
+      state.editingScenarioAttachedScripts = [];
+      state.editingScenarioScriptsOverridden = true;
+      renderScenarioScriptsPanel();
+    });
+
+    els.btnRedetectScenarioScripts?.addEventListener("click", async () => {
+      if (!state.editingScenarioId) return;
+      const btn = els.btnRedetectScenarioScripts;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Detecting...";
+      try {
+        const data = await api(
+          `/api/scenarios/${encodeURIComponent(state.editingScenarioId)}/auto-scripts`,
+          { method: "POST", body: JSON.stringify({ reset: true }) }
+        );
+        const sc = data.scenario;
+        if (sc) {
+          state.editingScenarioAttachedScripts = (sc.attached_scripts || []).map((x) => ({ ...x }));
+          state.editingScenarioScriptsOverridden = Boolean(sc.scripts_overridden);
+          renderScenarioScriptsPanel();
+          await refreshScenariosList();
+        }
+      } catch (err) {
+        showScenarioError(err.message || "Failed to re-detect scripts.");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
     });
 
     els.btnClearStoryLogs.addEventListener("click", async () => {

@@ -372,3 +372,21 @@ _Baseline run: `python3 -m unittest test_harness.py` -> 50 tests passed in 25.21
 - **Issue / Gap**: Allowing `"seed"` passes silently if a probe fails due to an unrelated JS/runner error (`ok=False`) rather than confirming sandbox neutralization; environments without Node >= 20 fail obscurely instead of skipping/reporting clearly.
 - **Severity**: Low
 - **Suggested Fix**: Assert exact `ok` status and sandbox/TypeError output per probe (never matching `"seed"` blindly), gate Node integration tests with `@unittest.skipUnless` checking `node --permission`, and mock `run_js_hook` for pure Python context-plumbing tests.
+
+---
+
+## Community Script Compatibility & Auto-Attach Follow-ups
+
+Verified 8 scripts in `data/scripts/` via Node `vm` (5-turn stress test) and live LLM (`gemma-4-26b-a4b-qat`, 2 turns/script, `enable_thinking: false`): `community-inner-self`, `community-inner-self-ac`, `community-auto-cards`, `community-living-characters`, `community-sce`, `community-toolbox`, `community-lola-ac`, `community-mms-v5` (`v5.6.4`).
+
+- [ ] **Surface `state.message` notifications in the UI**
+  - **Locations:** `harness.py` (`run_story_scripts`); `server.py`; `static/app.js`
+  - **Issue:** Scripts such as `Auto-Cards` and `Toolbox` write user-facing alerts to `state.message`, which is preserved in state but never displayed in the frontend.
+- [ ] **Read `state.memory.backMemory` / `instructions` and preserve full card metadata**
+  - **Locations:** `harness.py:1588-1606`; `script_runner.py:156-179, 239-247, 315-318`
+  - **Issue:** `_effective_*` only reads `context`, `authorsNote`, and `frontMemory`; `serializeCompatCard` drops custom card fields; `updateStoryCard` object patches ignore `isPinned`/`useForCharacterCreation`; `finish()` only honors return objects whose keys are strictly `{text, stop}`.
+- [ ] **Investigate `True Automatic Stats` error inside `community-mms-v5`**
+  - **Issue:** With `Diagnostics: true` and `Enable All: true`, `True Automatic Stats` logs a caught `Cannot read properties of undefined (reading 'toLowerCase')` on `input`/`output` (16/17 other bundled sub-scripts run clean).
+- [ ] **Auto-attach scripts to scenarios & add frontend controls**
+  - **Notes:** Current `data/ai_dungeon.db` scenarios have empty `builtin_script` / `attached_scripts` despite orphaned config cards and references. Use tiered matching (config card titles → explicit text → structured tags like `(IS🎭)`/`[IS 🎭]`, skipping bare `🎭` due to decorative false positives, respecting `removed` exclusions and `disabled by default` → `enabled: false`). Avoid attaching `community-mms-v5` alongside `community-inner-self*`, `community-living-characters`, or `community-sce` (already bundled).
+  - **Unbundled references:** `World Calendar` (`73b29ae1b4`; upstream: `wertyqazx/ai-dungeon-world-calendar`, custom progression system is scenario-specific) and `Living Thread` (`dc2e018bd8`, no public GitHub repo found).

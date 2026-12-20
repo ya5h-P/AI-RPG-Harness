@@ -821,13 +821,23 @@
                 <div class="plot-card">
                   <div class="plot-card-head">
                     <div>
-                      <span class="plot-card-title">Scripting</span>
+                      <span class="plot-card-title">Scripting &amp; Default Scripts</span>
                       <span id="scenario-script-status" class="plot-card-sub">Empty</span>
+                      <span id="scenario-scripts-badge" class="script-origin-badge hidden"></span>
                     </div>
-                    <button type="button" id="btn-edit-scenario-script" class="chip-btn">
-                      Open Scripting
-                    </button>
+                    <div class="script-head-actions">
+                      <button type="button" id="btn-redetect-scenario-scripts" class="chip-btn hidden" title="Clear manual override and re-detect scripts from scenario text">
+                        Re-detect
+                      </button>
+                      <button type="button" id="btn-clear-scenario-scripts" class="chip-btn hidden" title="Remove all default scripts (marks manual override)">
+                        Clear
+                      </button>
+                      <button type="button" id="btn-edit-scenario-script" class="chip-btn">
+                        Open Scripting
+                      </button>
+                    </div>
                   </div>
+                  <div id="scenario-script-warning" class="script-warning-banner hidden"></div>
                   <div class="script-attach-row">
                     <select id="scenario-attach-script-select"></select>
                     <button type="button" id="btn-attach-scenario-script" class="secondary-btn">

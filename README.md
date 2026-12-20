@@ -274,7 +274,7 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 
 **Runtime files created locally under `data/` (gitignored):**
 - `data/ai_dungeon.db` — SQLite database (WAL mode) storing saved adventures (`stories`), seeded & user scenarios (`scenarios`), and key-value state (`settings`, `tag_library`, `scenarios_seeded`)
-- `data/scripts/` — Reusable scripts and cached community scripts (`Inner Self`, `Auto-Cards`)
+- `data/scripts/` — Reusable scripts and cached community scripts (`Inner Self`, `Auto-Cards`, `LoLa`, `Living Characters`, `Story Card Extension`, `Toolbox`, `MMSv5`)
 - `data/logs/` — Background server logs (`server.log`, `llama-server.log`)
 
 </details>

@@ -906,6 +906,7 @@ class Scenario:
     story_cards: list[StoryCard] = field(default_factory=list)
     builtin_script: dict[str, Any] = field(default_factory=_default_builtin_script)
     attached_scripts: list[dict[str, Any]] = field(default_factory=list)
+    scripts_overridden: bool = False
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -942,6 +943,7 @@ class Scenario:
             story_cards=[StoryCard.from_dict(c) for c in cards_list if isinstance(c, dict)],
             builtin_script=_normalize_builtin_script(data.get("builtin_script")),
             attached_scripts=_normalize_attached_scripts(data.get("attached_scripts")),
+            scripts_overridden=bool(data.get("scripts_overridden", False)),
             created_at=_safe_float(data.get("created_at"), time.time()),
             updated_at=_safe_float(data.get("updated_at"), time.time()),
         )
@@ -2545,9 +2547,58 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
     return save_script(sc)
 
 
+SCRIPT_MUTUAL_EXCLUSIONS: dict[str, set[str]] = {
+    "community-mms-v5": {
+        "community-inner-self",
+        "community-inner-self-ac",
+        "community-auto-cards",
+        "community-lola-ac",
+        "community-living-characters",
+        "community-sce",
+    },
+    "community-lola-ac": {
+        "community-auto-cards",
+        "community-inner-self-ac",
+        "community-mms-v5",
+    },
+    "community-inner-self-ac": {
+        "community-inner-self",
+        "community-auto-cards",
+        "community-lola-ac",
+        "community-mms-v5",
+    },
+    "community-inner-self": {
+        "community-inner-self-ac",
+        "community-mms-v5",
+    },
+    "community-auto-cards": {
+        "community-inner-self-ac",
+        "community-lola-ac",
+        "community-mms-v5",
+    },
+    "community-living-characters": {"community-mms-v5"},
+    "community-sce": {"community-mms-v5"},
+}
+
+
 def reconcile_community_scripts(attached: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Upgrade standalone Inner Self + Auto-Cards pairs to the coordinated combo script."""
     items = _normalize_attached_scripts(attached)
+    enabled_ids = {s["script_id"] for s in items if s.get("enabled", True)}
+
+    if "community-mms-v5" in enabled_ids:
+        mms_conflicts = SCRIPT_MUTUAL_EXCLUSIONS["community-mms-v5"]
+        for s in items:
+            if s["script_id"] in mms_conflicts:
+                s["enabled"] = False
+        return items[:10]
+
+    if "community-lola-ac" in enabled_ids:
+        lola_conflicts = {"community-auto-cards", "community-inner-self-ac"}
+        for s in items:
+            if s["script_id"] in lola_conflicts:
+                s["enabled"] = False
+        return items[:10]
+
     ids = {s["script_id"] for s in items}
     has_is = "community-inner-self" in ids
     has_ac = "community-auto-cards" in ids
@@ -2573,6 +2624,139 @@ def reconcile_community_scripts(attached: list[dict[str, Any]]) -> list[dict[str
         else:
             result.append(s)
     return result[:10]
+
+
+_SCRIPT_RE_REMOVED_IS = re.compile(
+    r"\b(removed|deleted|stripped)\s+(inner[\s-]*self|is\s*🎭)|\b(no|without)\s+(inner[\s-]*self)\b",
+    re.I,
+)
+_SCRIPT_RE_REMOVED_AC = re.compile(
+    r"\b(removed|deleted|stripped)\s+(auto[\s-]*cards?)|\b(no|without)\s+(auto[\s-]*cards?)\b",
+    re.I,
+)
+_SCRIPT_RE_DIS_IS = re.compile(
+    r"(inner[\s-]*self|is\s*🎭|🎭).{0,55}(disabled|off|inactive)\s+by\s+default|"
+    r"(disabled|off|inactive)\s+by\s+default.{0,20}(inner[\s-]*self)",
+    re.I,
+)
+_SCRIPT_RE_DIS_AC = re.compile(
+    r"(auto[\s-]*cards?|autocards?).{0,55}(disabled|off|inactive)\s+by\s+default|"
+    r"(disabled|off|inactive)\s+by\s+default.{0,20}(auto[\s-]*cards?|autocards?)",
+    re.I,
+)
+_SCRIPT_RE_DIS_ALL = re.compile(r"\ball\s+scripts?\s+(are\s+)?(disabled|off)\s+by\s+default", re.I)
+
+_SCRIPT_RE_IS_CARD = re.compile(
+    r"(configure\s+inner\s*self|inner\s*self\s+activation|innerself.{0,20}activat|"
+    r"list\s+of\s+characters\s+for\s+inner\s*self|config\s+inner\s+thoughts)",
+    re.I,
+)
+_SCRIPT_RE_AC_CARD = re.compile(
+    r"(configure\s+auto[\s-]*cards?|edit\s+to\s+enable\s+auto[\s-]*cards?|innerself\s+and\s+autocard\s+activat)",
+    re.I,
+)
+_SCRIPT_RE_LC_CARD = re.compile(
+    r"(living\s*characters\s*(config|relationships)|thought\s*cards\s*config)",
+    re.I,
+)
+_SCRIPT_RE_SCE_CARD = re.compile(r"\bsce\s+config\b", re.I)
+_SCRIPT_RE_MMS_CARD = re.compile(r"(master\s*script\s*control\s*panel|_master\s*control\s*panel_)", re.I)
+
+_SCRIPT_RE_IS_TEXT = re.compile(r"\binner[\s-]*self\b", re.I)
+_SCRIPT_RE_IS_TAG = re.compile(
+    r"(\(\s*IS\s*🎭?\s*\)|\[\s*IS\s*🎭?\s*\]|\(\s*🎭\s*I/?S\s*\)|\[\s*🎭\s*I/?S\s*\]|"
+    r"\[\s*🎭\s*IS\b|\(\s*🎭\s*(?:\+[^)]{1,10})?\)|IS\s*🎭|I/S\s*🎭|🎭\s*\(\s*IS\s*\))",
+    re.I,
+)
+_SCRIPT_RE_IS_CREDIT = re.compile(r"(?i:lewd\s*leah.{0,25}(?-i:\bIS\b)|(?-i:\bIS\b).{0,25}lewd\s*leah)")
+_SCRIPT_RE_AC_TEXT = re.compile(
+    r"\bauto[\s-]*cards?\b|\bAC\s*[⭐️⭐🎴]|\[\s*[^]]*\bAC\b[^]]*\]|\bAC-enabled\b",
+    re.I,
+)
+_SCRIPT_RE_AC_CREDIT = re.compile(r"(?i:lewd\s*leah.{0,25}(?-i:\bAC\b)|(?-i:\bAC\b).{0,25}lewd\s*leah)")
+_SCRIPT_RE_LOLA = re.compile(r"\blola\b|localized[\s-]*languages?", re.I)
+_SCRIPT_RE_LC = re.compile(r"\bliving\s*characters?\b", re.I)
+_SCRIPT_RE_SCE = re.compile(r"\bstory\s*card\s*extension\b|\(\s*sce\s*\)", re.I)
+_SCRIPT_RE_TOOLBOX = re.compile(
+    r"\btoolbox\b.{0,40}(farac|script|tool|sticker|prompt)|using\s+toolbox|easy\s*scenario\s*script",
+    re.I,
+)
+_SCRIPT_RE_MMS = re.compile(r"\bmmsv\d*\b|master\s*merged\s*script|master\s*script\s*control\s*panel", re.I)
+
+
+def detect_attached_scripts(
+    name: str,
+    description: str = "",
+    story_cards: list[Any] | None = None,
+    available_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    if available_ids is None:
+        available_ids = {s["id"] for s in list_scripts()}
+
+    card_titles = "\n".join(
+        (c.title if isinstance(c, StoryCard) else str((c or {}).get("title") or ""))
+        for c in (story_cards or [])
+        if isinstance(c, (StoryCard, dict))
+    )
+    title_desc = f"{name or ''}\n{description or ''}"
+    combined = f"{title_desc}\n{card_titles}"
+    desc = description or ""
+
+    def _keep(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return _normalize_attached_scripts([it for it in items if it["script_id"] in available_ids])
+
+    if _SCRIPT_RE_MMS.search(combined) or _SCRIPT_RE_MMS_CARD.search(card_titles):
+        if "community-mms-v5" in available_ids:
+            return [{"script_id": "community-mms-v5", "enabled": True}]
+
+    has_is = bool(
+        _SCRIPT_RE_IS_CARD.search(card_titles)
+        or _SCRIPT_RE_IS_TEXT.search(title_desc)
+        or _SCRIPT_RE_IS_TAG.search(title_desc)
+        or _SCRIPT_RE_IS_CREDIT.search(title_desc)
+    )
+    has_ac = bool(
+        _SCRIPT_RE_AC_CARD.search(card_titles)
+        or _SCRIPT_RE_AC_TEXT.search(title_desc)
+        or _SCRIPT_RE_AC_CREDIT.search(title_desc)
+    )
+    has_lola = bool(_SCRIPT_RE_LOLA.search(title_desc))
+    has_lc = bool(_SCRIPT_RE_LC_CARD.search(card_titles) or _SCRIPT_RE_LC.search(title_desc))
+    has_sce = bool(_SCRIPT_RE_SCE_CARD.search(card_titles) or _SCRIPT_RE_SCE.search(title_desc))
+    has_tb = bool(_SCRIPT_RE_TOOLBOX.search(title_desc))
+    if "easy scenario script" in desc.lower():
+        has_tb = has_is = has_ac = True
+
+    if has_is and _SCRIPT_RE_REMOVED_IS.search(desc):
+        has_is = False
+    if has_ac and _SCRIPT_RE_REMOVED_AC.search(desc):
+        has_ac = False
+
+    dis_all = bool(_SCRIPT_RE_DIS_ALL.search(desc))
+    dis_is = dis_all or bool(_SCRIPT_RE_DIS_IS.search(desc))
+    dis_ac = dis_all or bool(_SCRIPT_RE_DIS_AC.search(desc))
+
+    attached: list[dict[str, Any]] = []
+    if has_lola and "community-lola-ac" in available_ids:
+        attached.append({"script_id": "community-lola-ac", "enabled": not dis_ac})
+        if has_is:
+            attached.append({"script_id": "community-inner-self", "enabled": not dis_is})
+    elif has_is and has_ac and "community-inner-self-ac" in available_ids:
+        attached.append({"script_id": "community-inner-self-ac", "enabled": not (dis_is and dis_ac)})
+    else:
+        if has_is:
+            attached.append({"script_id": "community-inner-self", "enabled": not dis_is})
+        if has_ac:
+            attached.append({"script_id": "community-auto-cards", "enabled": not dis_ac})
+
+    if has_lc:
+        attached.append({"script_id": "community-living-characters", "enabled": not dis_all})
+    if has_sce:
+        attached.append({"script_id": "community-sce", "enabled": not dis_all})
+    if has_tb:
+        attached.append({"script_id": "community-toolbox", "enabled": not dis_all})
+
+    return _keep(attached)
 
 
 def create_script(
@@ -3118,7 +3302,12 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
     raw_builtin = raw.get("builtin_script") or src.get("builtin_script") or sc_obj.get("builtin_script")
     builtin_script = _normalize_builtin_script(raw_builtin) if isinstance(raw_builtin, dict) else _default_builtin_script()
     raw_attached = raw.get("attached_scripts") or src.get("attached_scripts") or sc_obj.get("attached_scripts")
-    attached_scripts = _normalize_attached_scripts(raw_attached) if isinstance(raw_attached, list) else []
+    if isinstance(raw_attached, list):
+        attached_scripts = _normalize_attached_scripts(raw_attached)
+        scripts_overridden = True
+    else:
+        attached_scripts = detect_attached_scripts(title, description, cards)
+        scripts_overridden = False
     sc = Scenario(
         id=uuid.uuid4().hex[:10],
         name=title,
@@ -3136,6 +3325,7 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
         story_cards=cards,
         builtin_script=builtin_script,
         attached_scripts=attached_scripts,
+        scripts_overridden=scripts_overridden,
     )
     return save_scenario(sc)
 
@@ -3190,6 +3380,7 @@ def create_story_from_scenario(
     quickstart: bool = False,
     enable_inner_self: bool = False,
     enable_auto_cards: bool = False,
+    attached_scripts: list[dict[str, Any]] | None = None,
 ) -> Story:
     scenario = load_scenario(scenario_id) if scenario_id else None
     if scenario is None:
@@ -3216,9 +3407,13 @@ def create_story_from_scenario(
         else _default_builtin_script()
     )
     story_attached_scripts = (
-        _normalize_attached_scripts(scenario.attached_scripts)
-        if scenario
-        else []
+        reconcile_community_scripts(attached_scripts)
+        if attached_scripts is not None
+        else (
+            _normalize_attached_scripts(scenario.attached_scripts)
+            if scenario
+            else []
+        )
     )
     resolved_mc_title: str | None = None
 
