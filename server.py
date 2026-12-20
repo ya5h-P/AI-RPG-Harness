@@ -91,6 +91,7 @@ from harness import (
     validate_llm_url,
 )
 from script_runner import run_js_hook
+import chronicle
 
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
@@ -1301,6 +1302,29 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_dict()})
                 return
+            if len(rest) == 2 and rest[1] == "chronicle":
+                story_id = rest[0]
+                qs = urllib.parse.parse_qs(parsed.query)
+                want_wait = qs.get("wait", ["0"])[0] in ("1", "true", "yes")
+                raw_spoilers = qs.get("spoilers", [None])[0]
+                include_spoilers = None if raw_spoilers is None else (raw_spoilers in ("1", "true", "yes"))
+                if want_wait and _is_chronicle_updating(story_id):
+                    _wait_chronicle_idle(story_id, timeout=30.0)
+                story = load_story(story_id)
+                if story is None:
+                    self._send_error_json(404, "Story not found")
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "chronicle": chronicle.build_chronicle_summary(
+                            story, include_spoilers=include_spoilers
+                        ),
+                        "updating": _is_chronicle_updating(story.id),
+                        "last_error": _chronicle_last_error.get(story.id, ""),
+                    },
+                )
+                return
             if len(rest) != 1:
                 self._send_error_json(404, "Story not found")
                 return
@@ -1308,7 +1332,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if story is None:
                 self._send_error_json(404, "Story not found")
                 return
-            self._send_json(200, {"story": story.to_dict(), "generating": _is_story_generating(story.id)})
+            self._send_json(
+                200,
+                {
+                    "story": story.to_dict(),
+                    "generating": _is_story_generating(story.id),
+                    "chronicle_updating": _is_chronicle_updating(story.id),
+                },
+            )
             return
 
         if not path.startswith("/api/"):
@@ -1658,6 +1689,30 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._handle_summarize(story_id)
                 return
 
+        if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "chronicle" and parts[4] == "update":
+            story_id = parts[2]
+            if _is_story_generating(story_id):
+                self._send_error_json(409, "Generation already in progress for this story")
+                return
+            if _is_chronicle_updating(story_id):
+                self._send_error_json(409, "Background generation is running, please wait")
+                return
+            story = load_story(story_id)
+            if story is None:
+                self._send_error_json(404, "Story not found")
+                return
+            if not chronicle.is_chronicle_active(story):
+                self._send_error_json(400, "Chronicle is not active for this story")
+                return
+            last_ai = next((s.text for s in reversed(story.segments) if s.kind == "ai" and s.text.strip()), "")
+            last_user = next((s.text for s in reversed(story.segments) if s.kind in ("do", "say", "story") and s.text.strip()), "")
+            if not last_ai:
+                self._send_error_json(400, "No AI narrative segment to process yet")
+                return
+            started_ch = _schedule_chronicle_update(story_id, last_ai, last_user)
+            self._send_json(202, {"updating": started_ch})
+            return
+
         self._send_error_json(404, "Unknown endpoint")
 
     def do_PATCH(self) -> None:
@@ -1705,6 +1760,25 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 save_script(sc)
                 sc_dict = sc.to_dict()
             self._send_json(200, {"script": sc_dict})
+            return
+
+        if len(parts) == 4 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "chronicle":
+            story_id = parts[2]
+            with get_story_lock(story_id):
+                story = load_story(story_id)
+                if story is None:
+                    self._send_error_json(404, "Story not found")
+                    return
+                summary = chronicle.apply_manual_override(story, body)
+                save_story(story)
+            self._send_json(
+                200,
+                {
+                    "chronicle": summary,
+                    "updating": _is_chronicle_updating(story_id),
+                    "story": story.to_dict(),
+                },
+            )
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scenarios":
@@ -1831,6 +1905,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     target.text = new_text
                 if "kind" in body and body["kind"] in ("opening", "say", "do", "story", "ai"):
                     target.kind = str(body["kind"])
+                _bump_chronicle_epoch(story_id)
                 save_story(story)
             self._send_json(200, {"story": story.to_dict()})
             return
@@ -1878,6 +1953,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not deleted:
                 self._send_error_json(404, "Story not found")
                 return
+            _bump_chronicle_epoch(story_id)
+            with _chronicle_lock:
+                _chronicle_last_error.pop(story_id, None)
             with _story_locks_guard:
                 lock = _story_locks.get(story_id)
                 if lock is not None and not lock.locked():
@@ -2102,6 +2180,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             changed = undo_story(story)
             if changed:
+                _bump_chronicle_epoch(story_id)
                 save_story(story)
         self._send_json(200, {"undone": changed, "story": story.to_dict()})
 
@@ -2117,6 +2196,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             changed = redo_story(story)
             if changed:
+                _bump_chronicle_epoch(story_id)
                 save_story(story)
         self._send_json(200, {"redone": changed, "story": story.to_dict()})
 
@@ -2132,6 +2212,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             erased = erase_last_segment(story)
             if erased:
+                _bump_chronicle_epoch(story_id)
                 save_story(story)
         self._send_json(200, {"erased": erased, "story": story.to_dict()})
 
@@ -2152,6 +2233,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             changed = cycle_retry_variant(story, direction, variant_idx=variant_idx)
             if changed:
+                _bump_chronicle_epoch(story_id)
                 save_story(story)
         self._send_json(200, {"changed": changed, "story": story.to_dict()})
 
@@ -2207,10 +2289,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             erased = erase_to_here(story, seg_id)
             if erased > 0:
+                _bump_chronicle_epoch(story_id)
                 save_story(story)
         self._send_json(200, {"erased": erased, "story": story.to_dict()})
 
     def _handle_generate_stream(self, story_id: str, body: dict[str, Any]) -> None:
+        if _is_chronicle_updating(story_id):
+            self._send_error_json(409, "Background generation is running, please wait")
+            return
         job = _reserve_generation_job(story_id)
         if job is None:
             self._send_error_json(409, "Generation already in progress for this story")
@@ -2873,12 +2959,21 @@ def _run_generation_job(
         if persisted_text != streamed_text:
             job.emit("text_replace", {"text": persisted_text})
 
+        chronicle_updating = False
+        if not cancelled and ai_seg is not None and chronicle.is_chronicle_active(story) and not replaced_wholesale:
+            chronicle_updating = _schedule_chronicle_update(
+                story_id,
+                ai_seg.text,
+                user_seg.text if user_seg is not None else "",
+            )
+
         job.emit(
             "done",
             {
                 "segment": ai_seg.__dict__ if ai_seg else None,
                 "reasoning": "".join(collected_reasoning).strip(),
                 "story": story.to_dict(),
+                "chronicle_updating": chronicle_updating,
             },
         )
     except Exception as e:
@@ -2888,25 +2983,24 @@ def _run_generation_job(
         job.finish()
 
 
-def _call_llm_oneshot(
-    system_prompt: str,
-    user_prompt: str,
-    max_tokens: int = 200,
-    timeout: int = 60,
+def _call_llm_messages_oneshot(
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int = 1200,
+    temperature: float = 0.2,
+    timeout: int = 90,
 ) -> str:
     cfg = _active_endpoint()
     active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
     api_key = str(cfg.get("api_key") or "")
     payload = _build_chat_payload(
         cfg,
-        [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
+        messages,
         stream=False,
-        temperature=0.3,
+        temperature=temperature,
         max_tokens=max_tokens,
         enable_thinking=False,
+        reasoning_effort="off",
     )
     req = urllib.request.Request(
         _v1_url(active_url, "/chat/completions"),
@@ -2919,6 +3013,23 @@ def _call_llm_oneshot(
         return (
             ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         ).strip()
+
+
+def _call_llm_oneshot(
+    system_prompt: str,
+    user_prompt: str,
+    max_tokens: int = 200,
+    timeout: int = 60,
+) -> str:
+    return _call_llm_messages_oneshot(
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=max_tokens,
+        temperature=0.3,
+        timeout=timeout,
+    )
 
 
 _SCENARIO_TAG_SYSTEM_PROMPT = (
@@ -3124,6 +3235,180 @@ def _trim_transcript_for_summary(
             break
     kept.reverse()
     return "\n\n".join(kept)
+
+
+_chronicle_lock = threading.Lock()
+_chronicle_cond = threading.Condition(_chronicle_lock)
+_chronicle_epochs: dict[str, int] = {}
+_chronicle_inflight: dict[str, int] = {}
+_chronicle_last_error: dict[str, str] = {}
+
+
+def _is_chronicle_updating(story_id: str) -> bool:
+    with _chronicle_lock:
+        return story_id in _chronicle_inflight
+
+
+def _bump_chronicle_epoch(story_id: str) -> int:
+    with _chronicle_lock:
+        epoch = _chronicle_epochs.get(story_id, 0) + 1
+        _chronicle_epochs[story_id] = epoch
+        return epoch
+
+
+def _wait_chronicle_idle(story_id: str, timeout: float = 30.0) -> bool:
+    deadline = time.time() + max(0.1, timeout)
+    with _chronicle_cond:
+        while story_id in _chronicle_inflight:
+            rem = deadline - time.time()
+            if rem <= 0:
+                return False
+            _chronicle_cond.wait(timeout=rem)
+        return True
+
+
+def _schedule_chronicle_update(
+    story_id: str,
+    latest_ai_text: str,
+    recent_user_text: str = "",
+) -> bool:
+    with _chronicle_lock:
+        if story_id in _chronicle_inflight:
+            return False
+        epoch = _chronicle_epochs.get(story_id, 0) + 1
+        _chronicle_epochs[story_id] = epoch
+        _chronicle_inflight[story_id] = epoch
+        _chronicle_last_error.pop(story_id, None)
+    threading.Thread(
+        target=_run_chronicle_update,
+        args=(story_id, epoch, latest_ai_text, recent_user_text),
+        daemon=True,
+    ).start()
+    return True
+
+
+def _run_chronicle_update(
+    story_id: str,
+    epoch: int,
+    latest_ai_text: str,
+    recent_user_text: str = "",
+) -> None:
+    try:
+        with get_story_lock(story_id):
+            story = load_story(story_id)
+            if story is None or not chronicle.is_chronicle_active(story):
+                return
+            ch = chronicle.ensure_chronicle_state(story)
+            candidates: list[str] = []
+            if ch["turns_since_card"] + 1 >= ch["config"]["card_cooldown"]:
+                candidates = chronicle.scan_card_candidates(story, ch)
+            updater_msgs = chronicle.build_updater_messages(
+                story,
+                ch,
+                latest_ai_text,
+                recent_user_text=recent_user_text,
+                card_candidates=candidates,
+            )
+
+        raw = _call_llm_messages_oneshot(updater_msgs, max_tokens=1100, temperature=0.2, timeout=90)
+        delta = chronicle.parse_json_object(raw)
+        if delta is None:
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) == epoch:
+                    _chronicle_last_error[story_id] = "Chronicle updater returned invalid JSON"
+            return
+
+        with get_story_lock(story_id):
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) != epoch:
+                    return
+            latest = load_story(story_id)
+            if latest is None or not chronicle.is_chronicle_active(latest):
+                return
+            follow_up = chronicle.apply_updater_delta(latest, delta)
+            save_story(latest)
+
+        # Follow-up Auto-Cards generation (only when cooldown ready & LLM picked a worthy entity)
+        for req in follow_up.get("new_card_requests") or []:
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) != epoch:
+                    return
+            with get_story_lock(story_id):
+                latest = load_story(story_id)
+                if latest is None or not chronicle.is_chronicle_active(latest):
+                    return
+                ch = chronicle.ensure_chronicle_state(latest)
+                gen_msgs = chronicle.build_card_generation_messages(
+                    latest, ch, req["title"], req.get("type", "Lore")
+                )
+            entry_text = _call_llm_messages_oneshot(gen_msgs, max_tokens=220, temperature=0.45, timeout=60)
+            if not entry_text:
+                continue
+            with get_story_lock(story_id):
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) != epoch:
+                        return
+                latest = load_story(story_id)
+                if latest is None:
+                    return
+                existing_titles = {c.title.strip().lower() for c in latest.story_cards}
+                if req["title"].strip().lower() not in existing_titles:
+                    latest.story_cards.append(
+                        StoryCard(
+                            id=uuid.uuid4().hex[:10],
+                            title=req["title"],
+                            card_type=req.get("type", "Lore"),
+                            keys=req["title"],
+                            entry=entry_text.strip(),
+                        )
+                    )
+                    ch = chronicle.ensure_chronicle_state(latest)
+                    ch["turns_since_card"] = 0
+                    chronicle._append_log(ch, f"card:+{req['title']}")
+                    save_story(latest)
+
+        # Follow-up Auto-Cards memory compression
+        for comp in follow_up.get("compress_cards") or []:
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) != epoch:
+                    return
+            with get_story_lock(story_id):
+                latest = load_story(story_id)
+                if latest is None:
+                    return
+                ch = chronicle.ensure_chronicle_state(latest)
+                slot = ch["card_memories"].get(comp["card_id"])
+                if not isinstance(slot, dict) or not slot.get("memory"):
+                    continue
+                ratio = int(ch["config"].get("card_compression_ratio", 25))
+                comp_msgs = chronicle.build_card_compression_messages(comp["title"], slot["memory"], ratio)
+            compressed = _call_llm_messages_oneshot(comp_msgs, max_tokens=300, temperature=0.2, timeout=60)
+            if not compressed:
+                continue
+            with get_story_lock(story_id):
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) != epoch:
+                        return
+                latest = load_story(story_id)
+                if latest is None:
+                    return
+                ch = chronicle.ensure_chronicle_state(latest)
+                if comp["card_id"] in set(ch["config"].get("locked_card_ids") or []):
+                    continue
+                slot = ch["card_memories"].get(comp["card_id"])
+                if isinstance(slot, dict):
+                    slot["memory"] = compressed.strip()
+                    chronicle._append_log(ch, f"compressed:{comp['title']}")
+                    save_story(latest)
+    except Exception as e:
+        with _chronicle_lock:
+            if _chronicle_epochs.get(story_id) == epoch:
+                _chronicle_last_error[story_id] = str(e)[:200]
+    finally:
+        with _chronicle_cond:
+            if _chronicle_inflight.get(story_id) == epoch:
+                _chronicle_inflight.pop(story_id, None)
+            _chronicle_cond.notify_all()
 
 
 def _schedule_memory_maintenance(story_id: str) -> None:

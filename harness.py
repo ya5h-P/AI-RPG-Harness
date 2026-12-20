@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from script_runner import run_js_hook
+import chronicle
 import db
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -1992,6 +1993,15 @@ def build_context_plan(
         system_parts.append(f"## World Description\n{used_world_desc}")
     if used_plot:
         system_parts.append(f"## Plot Essentials\n{used_plot}")
+    chronicle_blocks = (
+        chronicle.build_prompt_blocks(
+            story, triggered_card_ids={c.id for c in triggered_cards}
+        )
+        if chronicle.is_chronicle_active(story)
+        else {"static_prefix": "", "volatile_tail": ""}
+    )
+    if chronicle_blocks["static_prefix"]:
+        system_parts.append(chronicle_blocks["static_prefix"])
 
     messages: list[dict[str, str]] = [
         {"role": "system", "content": "\n\n".join(system_parts)}
@@ -2109,6 +2119,8 @@ def build_context_plan(
         tail_additions.append(f"## Memories\n{memories_text}")
     if used_authors:
         tail_additions.append(f"[Author's Note: {used_authors}]")
+    if chronicle_blocks["volatile_tail"]:
+        tail_additions.append(chronicle_blocks["volatile_tail"])
     if guide_block:
         tail_additions.append(guide_block)
     if retry_block:
@@ -2368,6 +2380,16 @@ def build_context_plan(
                 else []
             ),
             *(
+                [{"key": "chronicle_static", "label": "Chronicle (Facts & Timeline)", "text": chronicle_blocks["static_prefix"]}]
+                if chronicle_blocks["static_prefix"]
+                else []
+            ),
+            *(
+                [{"key": "chronicle_state", "label": "Chronicle (Clock, NPCs & Cues)", "text": chronicle_blocks["volatile_tail"]}]
+                if chronicle_blocks["volatile_tail"]
+                else []
+            ),
+            *(
                 [{"key": "guide_text", "label": "Guide Steering", "text": guide_text.strip()}]
                 if guide_text.strip()
                 else []
@@ -2548,7 +2570,15 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
 
 
 SCRIPT_MUTUAL_EXCLUSIONS: dict[str, set[str]] = {
+    chronicle.NATIVE_CHRONICLE_ID: {
+        "community-inner-self",
+        "community-inner-self-ac",
+        "community-auto-cards",
+        "community-lola-ac",
+        "community-mms-v5",
+    },
     "community-mms-v5": {
+        chronicle.NATIVE_CHRONICLE_ID,
         "community-inner-self",
         "community-inner-self-ac",
         "community-auto-cards",
@@ -2557,21 +2587,25 @@ SCRIPT_MUTUAL_EXCLUSIONS: dict[str, set[str]] = {
         "community-sce",
     },
     "community-lola-ac": {
+        chronicle.NATIVE_CHRONICLE_ID,
         "community-auto-cards",
         "community-inner-self-ac",
         "community-mms-v5",
     },
     "community-inner-self-ac": {
+        chronicle.NATIVE_CHRONICLE_ID,
         "community-inner-self",
         "community-auto-cards",
         "community-lola-ac",
         "community-mms-v5",
     },
     "community-inner-self": {
+        chronicle.NATIVE_CHRONICLE_ID,
         "community-inner-self-ac",
         "community-mms-v5",
     },
     "community-auto-cards": {
+        chronicle.NATIVE_CHRONICLE_ID,
         "community-inner-self-ac",
         "community-lola-ac",
         "community-mms-v5",
@@ -2584,6 +2618,13 @@ SCRIPT_MUTUAL_EXCLUSIONS: dict[str, set[str]] = {
 def reconcile_community_scripts(attached: list[dict[str, Any]]) -> list[dict[str, Any]]:
     items = _normalize_attached_scripts(attached)
     enabled_ids = {s["script_id"] for s in items if s.get("enabled", True)}
+
+    if chronicle.NATIVE_CHRONICLE_ID in enabled_ids:
+        ch_conflicts = SCRIPT_MUTUAL_EXCLUSIONS[chronicle.NATIVE_CHRONICLE_ID]
+        for s in items:
+            if s["script_id"] in ch_conflicts:
+                s["enabled"] = False
+        return items[:10]
 
     if "community-mms-v5" in enabled_ids:
         mms_conflicts = SCRIPT_MUTUAL_EXCLUSIONS["community-mms-v5"]
@@ -2782,6 +2823,8 @@ def create_script(
 
 
 def load_script(script_id: str) -> Script | None:
+    if script_id == chronicle.NATIVE_CHRONICLE_ID:
+        return Script.from_dict(chronicle.native_script_descriptor())
     ensure_scripts_dir()
     try:
         path = _script_path(script_id)
@@ -2815,6 +2858,7 @@ def list_scripts() -> list[dict[str, Any]]:
         except Exception:
             continue
     items.sort(key=lambda x: x["updated_at"], reverse=True)
+    items.insert(0, chronicle.native_script_descriptor())
     return items
 
 

@@ -734,7 +734,15 @@
   }
 
   const SCRIPT_MUTUAL_EXCLUSIONS = {
+    "native-chronicle": new Set([
+      "community-inner-self",
+      "community-inner-self-ac",
+      "community-auto-cards",
+      "community-lola-ac",
+      "community-mms-v5",
+    ]),
     "community-mms-v5": new Set([
+      "native-chronicle",
       "community-inner-self",
       "community-inner-self-ac",
       "community-auto-cards",
@@ -743,18 +751,20 @@
       "community-sce",
     ]),
     "community-lola-ac": new Set([
+      "native-chronicle",
       "community-auto-cards",
       "community-inner-self-ac",
       "community-mms-v5",
     ]),
     "community-inner-self-ac": new Set([
+      "native-chronicle",
       "community-inner-self",
       "community-auto-cards",
       "community-lola-ac",
       "community-mms-v5",
     ]),
-    "community-inner-self": new Set(["community-inner-self-ac", "community-mms-v5"]),
-    "community-auto-cards": new Set(["community-inner-self-ac", "community-lola-ac", "community-mms-v5"]),
+    "community-inner-self": new Set(["native-chronicle", "community-inner-self-ac", "community-mms-v5"]),
+    "community-auto-cards": new Set(["native-chronicle", "community-inner-self-ac", "community-lola-ac", "community-mms-v5"]),
     "community-living-characters": new Set(["community-mms-v5"]),
     "community-sce": new Set(["community-mms-v5"]),
   };
@@ -2469,6 +2479,7 @@
   }
 
   const SCRIPT_PILL_META = {
+    "native-chronicle": { label: "⏳ Chronicle", title: "Chronicle (native living time, obligations, Inner Self++ & Auto-Cards++)" },
     "community-inner-self": { label: "🎭 Inner Self", title: "Inner Self (NPC memory, goals & self-reflection)" },
     "community-auto-cards": { label: "✨ Auto-Cards", title: "Auto-Cards (auto-create & update Story Cards)" },
     "community-living-characters": { label: "🍀 Living Characters", title: "Living Characters (autonomous NPC social lives & relationships)" },
@@ -2492,15 +2503,16 @@
       return [
         { script_id: "community-inner-self", ...SCRIPT_PILL_META["community-inner-self"], enabled: false, optional: true },
         { script_id: "community-auto-cards", ...SCRIPT_PILL_META["community-auto-cards"], enabled: false, optional: true },
+        { script_id: "native-chronicle", ...SCRIPT_PILL_META["native-chronicle"], enabled: false, optional: true },
       ];
     }
     const pills = [];
     const seen = new Set();
-    const pushPill = (scriptId, enabled) => {
+    const pushPill = (scriptId, enabled, optional = false) => {
       if (!scriptId || seen.has(scriptId)) return;
       seen.add(scriptId);
       const meta = getScriptPillMeta(scriptId);
-      pills.push({ script_id: scriptId, label: meta.label, title: meta.title, enabled: Boolean(enabled), optional: false });
+      pills.push({ script_id: scriptId, label: meta.label, title: meta.title, enabled: Boolean(enabled), optional: Boolean(optional) });
     };
     for (const item of attached) {
       const sid = item && item.script_id ? String(item.script_id) : "";
@@ -2512,6 +2524,9 @@
       } else {
         pushPill(sid, en);
       }
+    }
+    if (!seen.has("native-chronicle")) {
+      pushPill("native-chronicle", false, true);
     }
     return pills;
   }
