@@ -5201,11 +5201,15 @@ class TestMediumBatch3(unittest.TestCase):
             harness.apply_placeholders("Hi ${a} ${b} ${c}", {"a": None, "b": "", "c": "Aria"}),
             "Hi ${a} ${b} Aria",
         )
+        orig_data_dir, orig_db_path = harness.DATA_DIR, harness.DB_PATH
         orig_scenarios = harness.SCENARIOS_DIR
         orig_stories = harness.STORIES_DIR
         tmp = TemporaryDirectory()
-        harness.SCENARIOS_DIR = Path(tmp.name) / "scenarios"
-        harness.STORIES_DIR = Path(tmp.name) / "stories"
+        harness.DATA_DIR = Path(tmp.name)
+        harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
+        harness.SCENARIOS_DIR = harness.DATA_DIR / "scenarios"
+        harness.STORIES_DIR = harness.DATA_DIR / "stories"
+        harness.db.reset_init_cache(harness.DB_PATH)
         try:
             raw = {
                 "adventure": {
@@ -5241,14 +5245,20 @@ class TestMediumBatch3(unittest.TestCase):
             self.assertEqual(st.description, "A tale of Lyra.")
             self.assertEqual(st.story_cards[0].description, "Notes for Lyra.")
         finally:
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.DATA_DIR, harness.DB_PATH = orig_data_dir, orig_db_path
             harness.SCENARIOS_DIR = orig_scenarios
             harness.STORIES_DIR = orig_stories
             tmp.cleanup()
 
     def test_11_script_separate_output_token_budget(self):
+        orig_data_dir, orig_db_path = harness.DATA_DIR, harness.DB_PATH
         orig_stories = harness.STORIES_DIR
         tmp = TemporaryDirectory()
-        harness.STORIES_DIR = Path(tmp.name)
+        harness.DATA_DIR = Path(tmp.name)
+        harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
+        harness.STORIES_DIR = harness.DATA_DIR / "stories"
+        harness.db.reset_init_cache(harness.DB_PATH)
         try:
             # 1. Wholesale script turn: max_tokens omitted upstream, no length trim
             st = harness.Story(
@@ -5310,6 +5320,8 @@ class TestMediumBatch3(unittest.TestCase):
             saved_text = harness.load_story("m11b").segments[-1].text
             self.assertIn("The door opens.", saved_text)
         finally:
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.DATA_DIR, harness.DB_PATH = orig_data_dir, orig_db_path
             harness.STORIES_DIR = orig_stories
             tmp.cleanup()
 
