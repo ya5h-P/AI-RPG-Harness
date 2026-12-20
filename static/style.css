@@ -3107,6 +3107,8 @@ button:disabled {
   max-width: 100%;
   overflow: hidden;
   transition: border-color 0.15s, background 0.15s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 190px;
 }
 
 .home-card.clickable {

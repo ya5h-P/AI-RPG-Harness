@@ -3367,6 +3367,7 @@ class TestServerAPI(_IsolatedStateMixin):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 409)
+            ctx.exception.close()
 
             # Concurrent mutations must also return 409
             for method, path, payload in (
@@ -3377,6 +3378,7 @@ class TestServerAPI(_IsolatedStateMixin):
                 with self.assertRaises(urllib.error.HTTPError) as mctx:
                     self._req(method, path, payload)
                 self.assertEqual(mctx.exception.code, 409)
+                mctx.exception.close()
 
             release_llm.set()
             t.join(timeout=5)
@@ -5054,7 +5056,8 @@ class TestMediumBatch2(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as resp:
                 return resp.status, resp.read().decode("utf-8")
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8")
+            with e:
+                return e.code, e.read().decode("utf-8")
 
     def test_1_malformed_ids_nondict_json_and_bad_ints(self):
         with self.assertRaises(ValueError):

@@ -1016,6 +1016,14 @@ class Story:
             "updated_at": self.updated_at,
         }
 
+    def to_client_dict(self) -> dict[str, Any]:
+        payload = self.to_dict()
+        undo = payload.pop("undo_stack", None)
+        redo = payload.pop("redo_stack", None)
+        payload["can_undo"] = bool(undo)
+        payload["can_redo"] = bool(redo)
+        return payload
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Story:
         if not isinstance(data, dict) or not str(data.get("id") or "").strip():
@@ -3176,6 +3184,13 @@ def list_scenarios() -> list[dict[str, Any]]:
     return items
 
 
+def list_scenario_summaries() -> list[dict[str, Any]]:
+    ensure_scenarios_dir()
+    items = db.list_scenario_summaries(DB_PATH)
+    items.sort(key=lambda x: x.get("updated_at", 0.0), reverse=True)
+    return items
+
+
 def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 75) -> dict[str, Any]:
     """Fetch full Scenario JSON from play.aidungeon.com via the Playwright helper."""
     target = str(url_or_id or "").strip()
@@ -3428,9 +3443,9 @@ def create_story_from_scenario(
 ) -> Story:
     scenario = load_scenario(scenario_id) if scenario_id else None
     if scenario is None:
-        scenarios = list_scenarios()
+        scenarios = list_scenario_summaries()
         if scenarios:
-            scenario = Scenario.from_dict(scenarios[0])
+            scenario = load_scenario(scenarios[0]["id"])
 
     answers = dict(placeholder_answers or {})
     raw_opening = scenario.opening if scenario else ""

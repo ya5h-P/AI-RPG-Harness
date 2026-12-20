@@ -32,6 +32,7 @@
     homeSearch: "",
     homeSort: "newest",
     homeTagFilters: [],
+    scenariosGridDirty: false,
   };
 
   const els = {
@@ -343,8 +344,8 @@
     const lastIsAi = segs.length > 0 && segs[segs.length - 1].kind === "ai";
     const onlyFixedOpening = segs.length === 1 && segs[0].kind === "opening";
 
-    const hasUndoStack = (state.currentStory?.undo_stack || []).length > 0;
-    const hasRedoStack = (state.currentStory?.redo_stack || []).length > 0;
+    const hasUndoStack = Boolean(state.currentStory?.can_undo) || (state.currentStory?.undo_stack || []).length > 0;
+    const hasRedoStack = Boolean(state.currentStory?.can_redo) || (state.currentStory?.redo_stack || []).length > 0;
 
     const hasInput = Boolean(els.playerInput.value.trim());
 
@@ -1599,8 +1600,11 @@
       if (!isAdv && (state.homeSort === "segments_desc" || state.homeSort === "segments_asc")) {
         state.homeSort = "newest";
         els.homeSortSelect.value = "newest";
-        renderScenariosGrid();
+        state.scenariosGridDirty = true;
       }
+    }
+    if (state.homeTab === "scenarios" && state.scenariosGridDirty) {
+      renderScenariosGrid();
     }
     syncHomeTagFilterVisibility();
   }
@@ -1689,6 +1693,7 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     for (const item of filteredStories) {
       const card = document.createElement("div");
       card.className = "home-card clickable";
@@ -1739,8 +1744,9 @@
 
       actions.append(delBtn);
       card.append(head, preview, actions);
-      els.homeAdventuresGrid.appendChild(card);
+      frag.appendChild(card);
     }
+    els.homeAdventuresGrid.appendChild(frag);
   }
 
   function showScenarioError(msg) {
@@ -1993,6 +1999,12 @@
     showScenarioError("");
   }
 
+  async function ensureFullScenario(sc) {
+    if (!sc || !sc.summary_only) return sc;
+    const data = await api(`/api/scenarios/${encodeURIComponent(sc.id)}`);
+    return data.scenario || sc;
+  }
+
   function openScenarioPreview(sc) {
     if (!els.scenarioPreviewModal || !sc) return;
     state.previewScenario = sc;
@@ -2021,6 +2033,18 @@
     els.scenarioPreviewDesc.textContent = descText || "(No description)";
     els.scenarioPreviewOpening.textContent = openingText || "(No opening text)";
     els.scenarioPreviewModal.classList.remove("hidden");
+
+    if (sc.summary_only) {
+      const targetId = sc.id;
+      ensureFullScenario(sc)
+        .then((full) => {
+          if (!state.previewScenario || state.previewScenario.id !== targetId) return;
+          state.previewScenario = full;
+          els.scenarioPreviewDesc.textContent = String(full.description || "").trim() || "(No description)";
+          els.scenarioPreviewOpening.textContent = String(full.opening || "").trim() || "(No opening text)";
+        })
+        .catch(() => {});
+    }
   }
 
   function closeScenarioPreview() {
@@ -2038,7 +2062,7 @@
     const summaryText = sc.scenario_type === "multiple_choice"
       ? (sc.choices || []).map((c) => `• ${c.label}`).join("  ") || "Multiple choices"
       : sc.scenario_type === "character_creator"
-      ? `Character Creator (${(sc.story_cards || []).length} Story Cards)`
+      ? `Character Creator (${sc.story_card_count ?? (sc.story_cards || []).length} Story Cards)`
       : sc.opening || "(No opening message)";
 
     const card = document.createElement("div");
@@ -2111,11 +2135,19 @@
     editBtn.type = "button";
     editBtn.className = "ghost-btn";
     editBtn.textContent = "Edit";
-    editBtn.onclick = (e) => {
+    editBtn.onclick = async (e) => {
       e.stopPropagation();
-      loadScenarioIntoEditor(sc);
-      if (isHome) openScenarioModal();
-      els.scenarioNameInput.focus();
+      editBtn.disabled = true;
+      try {
+        const full = await ensureFullScenario(sc);
+        loadScenarioIntoEditor(full);
+        if (isHome) openScenarioModal();
+        els.scenarioNameInput.focus();
+      } catch (err) {
+        showError(err.message);
+      } finally {
+        editBtn.disabled = false;
+      }
     };
 
     const delBtn = document.createElement("button");
@@ -2262,6 +2294,11 @@
   }
 
   function renderScenariosGrid() {
+    if (state.homeTab !== "scenarios") {
+      state.scenariosGridDirty = true;
+      return;
+    }
+    state.scenariosGridDirty = false;
     renderHomeTagFilterUI();
     els.homeScenariosGrid.innerHTML = "";
     if (state.scenarios.length === 0) {
@@ -2308,9 +2345,11 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     for (const sc of filteredScenarios) {
-      els.homeScenariosGrid.appendChild(buildScenarioCardElement(sc, { isHome: true }));
+      frag.appendChild(buildScenarioCardElement(sc, { isHome: true }));
     }
+    els.homeScenariosGrid.appendChild(frag);
   }
 
   async function refreshScenariosList() {
@@ -3305,6 +3344,12 @@
   }
 
   async function initiatePlayScenario(sc) {
+    try {
+      sc = await ensureFullScenario(sc);
+    } catch (err) {
+      showError(err.message);
+      return;
+    }
     const keys = extractScenarioPlaceholderKeys(sc);
     const needsThirdPersonName = Boolean(sc.third_person && !sc.character_name && !keys.includes("character.name"));
     const needsSetup =
@@ -5384,13 +5429,18 @@
     els.scenarioPreviewModal?.addEventListener("click", (e) => {
       if (e.target === els.scenarioPreviewModal) closeScenarioPreview();
     });
-    els.btnScenarioPreviewEdit?.addEventListener("click", () => {
+    els.btnScenarioPreviewEdit?.addEventListener("click", async () => {
       const sc = state.previewScenario;
       closeScenarioPreview();
       if (sc) {
-        loadScenarioIntoEditor(sc);
-        openScenarioModal();
-        els.scenarioNameInput.focus();
+        try {
+          const full = await ensureFullScenario(sc);
+          loadScenarioIntoEditor(full);
+          openScenarioModal();
+          els.scenarioNameInput.focus();
+        } catch (err) {
+          showError(err.message);
+        }
       }
     });
     els.btnScenarioPreviewPlay?.addEventListener("click", () => {
@@ -6340,13 +6390,12 @@
     state.scripts = scriptsData.scripts || [];
     state.scenarios = scenData.scenarios || [];
     state.defaultAiInstructions = scenData.default_ai_instructions || "";
-    renderScenariosGrid();
-    renderScenarioScriptsPanel();
-
     state.stories = storiesData.stories || [];
-    renderStoriesList();
     setActiveView("home");
     setHomeTab(state.stories.length > 0 ? "adventures" : "scenarios");
+    renderStoriesList();
+    renderScenariosGrid();
+    renderScenarioScriptsPanel();
 
     await pollLlmStatus();
     setInterval(pollLlmStatus, 4000);

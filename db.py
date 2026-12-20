@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS scenarios (
     scenario_type TEXT NOT NULL DEFAULT 'story',
     created_at REAL NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scenarios_updated_at ON scenarios(updated_at DESC);
@@ -32,11 +33,106 @@ CREATE TABLE IF NOT EXISTS stories (
 );
 CREATE INDEX IF NOT EXISTS idx_stories_updated_at ON stories(updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS story_history (
+    story_id TEXT PRIMARY KEY,
+    undo_stack TEXT NOT NULL DEFAULT '[]',
+    redo_stack TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
+
+_SUMMARY_DESC_LIMIT = 300
+_SUMMARY_OPENING_LIMIT = 240
+_SUMMARY_CHOICE_LIMIT = 12
+_SUMMARY_CHOICE_LABEL_LIMIT = 60
+
+
+def build_scenario_summary(data: dict[str, Any]) -> dict[str, Any]:
+    raw_desc = str(data.get("description") or "")
+    raw_opening = str(data.get("opening") or "")
+    raw_choices = data.get("choices") if isinstance(data.get("choices"), list) else []
+    raw_cards = data.get("story_cards") if isinstance(data.get("story_cards"), list) else []
+    raw_tags = data.get("tags") if isinstance(data.get("tags"), list) else []
+    choices_preview: list[dict[str, str]] = []
+    for ch in raw_choices[:_SUMMARY_CHOICE_LIMIT]:
+        if isinstance(ch, dict):
+            label = str(ch.get("label") or "")[:_SUMMARY_CHOICE_LABEL_LIMIT]
+            if label:
+                choices_preview.append({"label": label})
+    return {
+        "id": str(data.get("id") or ""),
+        "name": str(data.get("name") or ""),
+        "scenario_type": str(data.get("scenario_type") or "story"),
+        "description": raw_desc[:_SUMMARY_DESC_LIMIT],
+        "opening": raw_opening[:_SUMMARY_OPENING_LIMIT],
+        "tags": [str(t) for t in raw_tags if t],
+        "story_card_count": len(raw_cards),
+        "choice_count": len(raw_choices),
+        "choices": choices_preview,
+        "created_at": float(data.get("created_at") or 0.0),
+        "updated_at": float(data.get("updated_at") or 0.0),
+        "summary_only": True,
+    }
+
+
+def _migrate_db(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(scenarios)").fetchall()}
+    if "summary" not in cols:
+        conn.execute("ALTER TABLE scenarios ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
+    pending_sc = conn.execute(
+        "SELECT id, data FROM scenarios WHERE summary = ''"
+    ).fetchall()
+    sc_updates: list[tuple[str, str]] = []
+    for row in pending_sc:
+        try:
+            parsed = json.loads(row["data"])
+            if isinstance(parsed, dict):
+                sc_updates.append(
+                    (json.dumps(build_scenario_summary(parsed), ensure_ascii=False), row["id"])
+                )
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+    if sc_updates:
+        conn.executemany("UPDATE scenarios SET summary = ? WHERE id = ?", sc_updates)
+
+    pending_st = conn.execute(
+        "SELECT s.id, s.data FROM stories s "
+        "LEFT JOIN story_history h ON h.story_id = s.id "
+        "WHERE h.story_id IS NULL"
+    ).fetchall()
+    st_history_inserts: list[tuple[str, str, str]] = []
+    st_data_updates: list[tuple[str, str]] = []
+    for row in pending_st:
+        try:
+            parsed = json.loads(row["data"])
+            if not isinstance(parsed, dict):
+                continue
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+        undo = parsed.pop("undo_stack", None)
+        redo = parsed.pop("redo_stack", None)
+        undo_list = undo if isinstance(undo, list) else []
+        redo_list = redo if isinstance(redo, list) else []
+        st_history_inserts.append(
+            (
+                row["id"],
+                json.dumps(undo_list, ensure_ascii=False),
+                json.dumps(redo_list, ensure_ascii=False),
+            )
+        )
+        if undo is not None or redo is not None:
+            st_data_updates.append((json.dumps(parsed, ensure_ascii=False), row["id"]))
+    if st_history_inserts:
+        conn.executemany(
+            "INSERT OR IGNORE INTO story_history (story_id, undo_stack, redo_stack) VALUES (?, ?, ?)",
+            st_history_inserts,
+        )
+    if st_data_updates:
+        conn.executemany("UPDATE stories SET data = ? WHERE id = ?", st_data_updates)
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -49,6 +145,7 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     if key not in _INITIALIZED or not db_path.exists():
         with _INIT_LOCK:
             conn.executescript(_SCHEMA_SQL)
+            _migrate_db(conn)
             conn.commit()
             _INITIALIZED.add(key)
     return conn
@@ -85,16 +182,18 @@ def set_kv(db_path: Path, key: str, value: str) -> None:
 
 
 def save_scenario_row(db_path: Path, data: dict[str, Any]) -> None:
+    summary_json = json.dumps(build_scenario_summary(data), ensure_ascii=False)
     conn = _connect(db_path)
     try:
         conn.execute(
-            "INSERT INTO scenarios (id, name, scenario_type, created_at, updated_at, data) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO scenarios (id, name, scenario_type, created_at, updated_at, summary, data) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
             "name = excluded.name, "
             "scenario_type = excluded.scenario_type, "
             "created_at = excluded.created_at, "
             "updated_at = excluded.updated_at, "
+            "summary = excluded.summary, "
             "data = excluded.data",
             (
                 str(data["id"]),
@@ -102,6 +201,7 @@ def save_scenario_row(db_path: Path, data: dict[str, Any]) -> None:
                 str(data.get("scenario_type") or "story"),
                 float(data.get("created_at") or 0.0),
                 float(data.get("updated_at") or 0.0),
+                summary_json,
                 json.dumps(data, ensure_ascii=False),
             ),
         )
@@ -156,9 +256,53 @@ def list_scenario_rows(db_path: Path) -> list[dict[str, Any]]:
         conn.close()
 
 
+def list_scenario_summaries(db_path: Path) -> list[dict[str, Any]]:
+    conn = _connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, summary, CASE WHEN summary = '' THEN data ELSE NULL END AS raw_data "
+            "FROM scenarios ORDER BY updated_at DESC"
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        backfill: list[tuple[str, str]] = []
+        for row in rows:
+            raw_summary = row["summary"]
+            if raw_summary:
+                try:
+                    parsed = json.loads(raw_summary)
+                    if isinstance(parsed, dict):
+                        out.append(parsed)
+                        continue
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            raw_data = row["raw_data"]
+            if raw_data is None:
+                continue
+            try:
+                parsed = json.loads(raw_data)
+                if isinstance(parsed, dict):
+                    summary = build_scenario_summary(parsed)
+                    out.append(summary)
+                    backfill.append((json.dumps(summary, ensure_ascii=False), row["id"]))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+        if backfill:
+            conn.executemany("UPDATE scenarios SET summary = ? WHERE id = ?", backfill)
+            conn.commit()
+        return out
+    finally:
+        conn.close()
+
+
 def save_story_row(db_path: Path, data: dict[str, Any]) -> None:
     segments = data.get("segments") or []
     preview = str(segments[-1].get("text", ""))[:120] if segments and isinstance(segments[-1], dict) else ""
+    payload = dict(data)
+    undo_stack = payload.pop("undo_stack", None)
+    redo_stack = payload.pop("redo_stack", None)
+    undo_list = undo_stack if isinstance(undo_stack, list) else []
+    redo_list = redo_stack if isinstance(redo_stack, list) else []
+    story_id = str(payload["id"])
     conn = _connect(db_path)
     try:
         conn.execute(
@@ -171,12 +315,24 @@ def save_story_row(db_path: Path, data: dict[str, Any]) -> None:
             "updated_at = excluded.updated_at, "
             "data = excluded.data",
             (
-                str(data["id"]),
-                str(data.get("title") or "Untitled Adventure"),
+                story_id,
+                str(payload.get("title") or "Untitled Adventure"),
                 len(segments),
                 preview,
-                float(data.get("updated_at") or 0.0),
-                json.dumps(data, ensure_ascii=False),
+                float(payload.get("updated_at") or 0.0),
+                json.dumps(payload, ensure_ascii=False),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO story_history (story_id, undo_stack, redo_stack) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(story_id) DO UPDATE SET "
+            "undo_stack = excluded.undo_stack, "
+            "redo_stack = excluded.redo_stack",
+            (
+                story_id,
+                json.dumps(undo_list, ensure_ascii=False),
+                json.dumps(redo_list, ensure_ascii=False),
             ),
         )
         conn.commit()
@@ -194,7 +350,22 @@ def load_story_row(db_path: Path, story_id: str) -> dict[str, Any] | None:
         if row is None:
             return None
         parsed = json.loads(row["data"])
-        return parsed if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict):
+            return None
+        hist = conn.execute(
+            "SELECT undo_stack, redo_stack FROM story_history WHERE story_id = ?",
+            (story_id,),
+        ).fetchone()
+        if hist is not None:
+            try:
+                parsed["undo_stack"] = json.loads(hist["undo_stack"])
+            except (json.JSONDecodeError, TypeError):
+                parsed["undo_stack"] = []
+            try:
+                parsed["redo_stack"] = json.loads(hist["redo_stack"])
+            except (json.JSONDecodeError, TypeError):
+                parsed["redo_stack"] = []
+        return parsed
     except (sqlite3.Error, json.JSONDecodeError, TypeError):
         return None
     finally:
@@ -204,6 +375,7 @@ def load_story_row(db_path: Path, story_id: str) -> dict[str, Any] | None:
 def delete_story_row(db_path: Path, story_id: str) -> bool:
     conn = _connect(db_path)
     try:
+        conn.execute("DELETE FROM story_history WHERE story_id = ?", (story_id,))
         cur = conn.execute("DELETE FROM stories WHERE id = ?", (story_id,))
         conn.commit()
         return cur.rowcount > 0

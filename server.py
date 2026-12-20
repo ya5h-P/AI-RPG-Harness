@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hmac
 import http.client
 import json
@@ -60,6 +61,7 @@ from harness import (
     import_aidungeon_json,
     import_story_cards_aidungeon,
     inspect_story_context,
+    list_scenario_summaries,
     list_scenarios,
     list_scripts,
     list_stories,
@@ -313,6 +315,8 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
             ids = _cache_models_payload(url, mdata)
             if ids:
                 return ids[0]
+    except urllib.error.HTTPError as e:
+        e.close()
     except Exception:
         pass
     return "default"
@@ -683,6 +687,9 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
             req = urllib.request.Request(f"{base}{path}", headers=headers, method="GET")
             with _safe_urlopen(req, timeout=1.5) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as e:
+            e.close()
+            continue
         except Exception:
             continue
         n_ctx: Any = None
@@ -870,7 +877,8 @@ def check_llm_status() -> dict[str, Any]:
                     status_info["state"] = str(status_val)
                     status_info["detail"] = body
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
+            with e:
+                body = e.read().decode("utf-8", errors="replace")
             if e.code == 503:
                 status_info["state"] = "loading"
                 status_info["detail"] = "Loading model into VRAM/RAM..."
@@ -903,18 +911,19 @@ def check_llm_status() -> dict[str, Any]:
             if not status_info["model"] and models:
                 status_info["model"] = models[0]
     except urllib.error.HTTPError as e:
-        if status_info["state"] == "offline":
-            body = e.read().decode("utf-8", errors="replace")
-            if e.code in (401, 403):
-                status_info["state"] = "error"
-                status_info["detail"] = f"Authentication failed (HTTP {e.code})"
-            elif e.code == 404 and cfg.get("model"):
-                # Some minimal OpenAI-compatible proxies omit /v1/models
-                status_info["state"] = "ready"
-                status_info["detail"] = "Configured endpoint (model list unavailable)"
-            else:
-                status_info["state"] = "error"
-                status_info["detail"] = f"HTTP {e.code}: {body[:200]}"
+        with e:
+            if status_info["state"] == "offline":
+                body = e.read().decode("utf-8", errors="replace")
+                if e.code in (401, 403):
+                    status_info["state"] = "error"
+                    status_info["detail"] = f"Authentication failed (HTTP {e.code})"
+                elif e.code == 404 and cfg.get("model"):
+                    # Some minimal OpenAI-compatible proxies omit /v1/models
+                    status_info["state"] = "ready"
+                    status_info["detail"] = "Configured endpoint (model list unavailable)"
+                else:
+                    status_info["state"] = "error"
+                    status_info["detail"] = f"HTTP {e.code}: {body[:200]}"
     except Exception as e:
         if status_info["state"] == "offline":
             status_info["detail"] = str(e)
@@ -1112,8 +1121,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload).encode("utf-8")
+        accept_enc = self.headers.get("Accept-Encoding", "") if getattr(self, "headers", None) else ""
+        use_gzip = "gzip" in accept_enc.lower() and len(body) >= 1024
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1141,8 +1157,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             "application/xml",
         )
         content_type = f"{mime}; charset=utf-8" if is_text else mime
+        accept_enc = self.headers.get("Accept-Encoding", "") if getattr(self, "headers", None) else ""
+        use_gzip = is_text and "gzip" in accept_enc.lower() and len(content) >= 1024
+        if use_gzip:
+            content = gzip.compress(content, compresslevel=5)
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -1217,7 +1240,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 {
-                    "scenarios": list_scenarios(),
+                    "scenarios": list_scenario_summaries(),
                     "default_ai_instructions": DEFAULT_AI_INSTRUCTIONS,
                 },
             )
@@ -1300,7 +1323,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_dict()})
+                self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_client_dict()})
                 return
             if len(rest) == 2 and rest[1] == "chronicle":
                 story_id = rest[0]
@@ -1335,7 +1358,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 {
-                    "story": story.to_dict(),
+                    "story": story.to_client_dict(),
                     "generating": _is_story_generating(story.id),
                     "chronicle_updating": _is_chronicle_updating(story.id),
                 },
@@ -1414,6 +1437,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     models = _cache_models_payload(probe_url, mdata)
                     self._send_json(200, {"models": models[:100]})
             except urllib.error.HTTPError as e:
+                e.close()
                 self._send_error_json(502, f"Could not fetch models from {probe_url}: HTTP {e.code}")
             except urllib.error.URLError:
                 self._send_error_json(502, f"Could not fetch models from {probe_url}: Connection failed")
@@ -1625,7 +1649,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if "plot_essentials" in body and body["plot_essentials"] is not None:
                 story.plot_essentials = str(body["plot_essentials"])
             save_story(story)
-            self._send_json(201, {"story": story.to_dict()})
+            self._send_json(201, {"story": story.to_client_dict()})
             return
 
         parts = [p for p in path.split("/") if p]
@@ -1642,7 +1666,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return
                 stats = import_story_cards_aidungeon(story, raw_cards)
                 save_story(story)
-            self._send_json(200, {"stats": stats, "story": story.to_dict()})
+            self._send_json(200, {"stats": stats, "story": story.to_client_dict()})
             return
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "cards" and parts[4] == "generate":
@@ -1776,7 +1800,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 {
                     "chronicle": summary,
                     "updating": _is_chronicle_updating(story_id),
-                    "story": story.to_dict(),
+                    "story": story.to_client_dict(),
                 },
             )
             return
@@ -1876,7 +1900,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     if body.get("save_as_default"):
                         save_default_settings(story.settings)
                 save_story(story)
-            self._send_json(200, {"story": story.to_dict()})
+            self._send_json(200, {"story": story.to_client_dict()})
             return
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "segments":
@@ -1899,7 +1923,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     if new_text.lower() in ("/erase-to-here", "/eth"):
                         erase_to_here(story, seg_id)
                         save_story(story)
-                        self._send_json(200, {"erased_to_here": True, "story": story.to_dict()})
+                        self._send_json(200, {"erased_to_here": True, "story": story.to_client_dict()})
                         return
                     push_undo_snapshot(story)
                     target.text = new_text
@@ -1907,7 +1931,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     target.kind = str(body["kind"])
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
-            self._send_json(200, {"story": story.to_dict()})
+            self._send_json(200, {"story": story.to_client_dict()})
             return
 
         self._send_error_json(404, "Unknown endpoint")
@@ -1972,7 +1996,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return
                 story.memories = [m for m in story.memories if m.id != mem_id]
                 save_story(story)
-            self._send_json(200, {"story": story.to_dict()})
+            self._send_json(200, {"story": story.to_client_dict()})
             return
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "segments":
@@ -1990,7 +2014,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json(404, "Segment not found")
                     return
                 save_story(story)
-            self._send_json(200, {"story": story.to_dict()})
+            self._send_json(200, {"story": story.to_client_dict()})
             return
 
         self._send_error_json(404, "Unknown endpoint")
@@ -2012,6 +2036,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             with _safe_urlopen(req, timeout=1.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return len(data.get("tokens") or []), True
+        except urllib.error.HTTPError as e:
+            e.close()
+            return max(1, (len(text) + 3) // 4), False
         except Exception:
             return max(1, (len(text) + 3) // 4), False
 
@@ -2081,6 +2108,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 summary = (
                     ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
                 ).strip()
+        except urllib.error.HTTPError as e:
+            e.close()
+            self._send_error_json(503, f"Could not summarize via LLM endpoint: {e}")
+            return
         except Exception as e:
             self._send_error_json(503, f"Could not summarize via LLM endpoint: {e}")
             return
@@ -2094,7 +2125,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             latest.last_summarized_count = min(seg_count, len(latest.segments))
             save_story(latest)
 
-        self._send_json(200, {"story_summary": summary, "story": latest.to_dict()})
+        self._send_json(200, {"story_summary": summary, "story": latest.to_client_dict()})
 
     def _dismiss_prior_script_message(self, story: Story) -> None:
         """Mark prior turn's state.message dismissed without deleting it from script_state.
@@ -2151,7 +2182,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     {
                         "stopped": bool(hook_res.get("stop")),
                         "segment": None,
-                        "story": story.to_dict(),
+                        "story": story.to_client_dict(),
                     },
                 )
                 return
@@ -2166,7 +2197,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             story.segments.append(seg)
             save_story(story)
 
-        self._send_json(200, {"segment": seg.__dict__, "story": story.to_dict()})
+        self._send_json(200, {"segment": seg.__dict__, "story": story.to_client_dict()})
 
     def _handle_undo(self, story_id: str) -> None:
         if self._reject_if_generating(story_id):
@@ -2182,7 +2213,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if changed:
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
-        self._send_json(200, {"undone": changed, "story": story.to_dict()})
+        self._send_json(200, {"undone": changed, "story": story.to_client_dict()})
 
     def _handle_redo(self, story_id: str) -> None:
         if self._reject_if_generating(story_id):
@@ -2198,7 +2229,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if changed:
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
-        self._send_json(200, {"redone": changed, "story": story.to_dict()})
+        self._send_json(200, {"redone": changed, "story": story.to_client_dict()})
 
     def _handle_erase_last(self, story_id: str) -> None:
         if self._reject_if_generating(story_id):
@@ -2214,7 +2245,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if erased:
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
-        self._send_json(200, {"erased": erased, "story": story.to_dict()})
+        self._send_json(200, {"erased": erased, "story": story.to_client_dict()})
 
     def _handle_retry_cycle(
         self,
@@ -2235,7 +2266,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if changed:
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
-        self._send_json(200, {"changed": changed, "story": story.to_dict()})
+        self._send_json(200, {"changed": changed, "story": story.to_client_dict()})
 
     def _handle_generate_story_card(self, story_id: str, body: dict[str, Any]) -> None:
         story = load_story(story_id)
@@ -2267,6 +2298,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 "\n\n".join(context_bits),
                 max_tokens=220,
             )
+        except urllib.error.HTTPError as e:
+            e.close()
+            self._send_error_json(502, f"Could not generate Story Card entry: {e}")
+            return
         except Exception as e:
             self._send_error_json(502, f"Could not generate Story Card entry: {e}")
             return
@@ -2291,7 +2326,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if erased > 0:
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
-        self._send_json(200, {"erased": erased, "story": story.to_dict()})
+        self._send_json(200, {"erased": erased, "story": story.to_client_dict()})
 
     def _handle_generate_stream(self, story_id: str, body: dict[str, Any]) -> None:
         if _is_chronicle_updating(story_id):
@@ -2431,13 +2466,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 if user_seg is not None:
                     self._send_sse_event("user_segment", {"segment": user_seg.__dict__})
-                self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_dict()})
+                self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_client_dict()})
                 return
 
             if user_seg is not None:
                 job.emit("user_segment", {"segment": user_seg.__dict__})
             elif retry:
-                job.emit("story_sync", {"story": story.to_dict()})
+                job.emit("story_sync", {"story": story.to_client_dict()})
 
             t = threading.Thread(
                 target=_run_generation_job,
@@ -2499,7 +2534,7 @@ def _run_generation_job(
                 latest.undo_stack.pop()
             save_story(latest)
             story = latest
-        job.emit("story_sync", {"story": story.to_dict()})
+        job.emit("story_sync", {"story": story.to_client_dict()})
 
     try:
         cfg = _active_endpoint()
@@ -2711,10 +2746,11 @@ def _run_generation_job(
                                     break
                     return True, turn_finish_reason, False
             except urllib.error.HTTPError as e:
-                try:
-                    err_body = e.read().decode("utf-8", errors="replace")
-                except Exception:
-                    err_body = str(e)
+                with e:
+                    try:
+                        err_body = e.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        err_body = str(e)
                 job.emit(
                     "error",
                     {"message": f"LLM returned HTTP {e.code}: {err_body[:300]}"},
@@ -2868,7 +2904,7 @@ def _run_generation_job(
                     {
                         "segment": ai_seg.__dict__ if ai_seg else None,
                         "reasoning": "".join(collected_reasoning).strip(),
-                        "story": story.to_dict(),
+                        "story": story.to_client_dict(),
                         "partial": True,
                     },
                 )
@@ -2972,7 +3008,7 @@ def _run_generation_job(
             {
                 "segment": ai_seg.__dict__ if ai_seg else None,
                 "reasoning": "".join(collected_reasoning).strip(),
-                "story": story.to_dict(),
+                "story": story.to_client_dict(),
                 "chronicle_updating": chronicle_updating,
             },
         )
@@ -3474,6 +3510,9 @@ def _run_memory_maintenance_once(story_id: str) -> None:
                     chunk_text,
                     max_tokens=160,
                 )
+            except urllib.error.HTTPError as e:
+                e.close()
+                break
             except Exception:
                 break
             if mem_text:
@@ -3524,6 +3563,9 @@ def _run_memory_maintenance_once(story_id: str) -> None:
                 "\n\n".join(parts),
                 max_tokens=220,
             )
+        except urllib.error.HTTPError as e:
+            e.close()
+            return
         except Exception:
             return
         if new_summary:
