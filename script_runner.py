@@ -38,6 +38,18 @@ const GUEST_BOOTSTRAP_JS = `
   const _Number_isInteger = Number.isInteger;
   const _String = String;
   const _Boolean = Boolean;
+  const _WeakSet = WeakSet;
+
+  const safeJsonStringify = (val) => {
+    const seen = new _WeakSet();
+    return _JSON_stringify(val, (_k, v) => {
+      if (v && typeof v === "object") {
+        if (seen.has(v)) return "[Circular]";
+        seen.add(v);
+      }
+      return v;
+    });
+  };
 
   const MAX_LOGS = 200;
   const MAX_LOG_LEN = 2000;
@@ -81,15 +93,13 @@ const GUEST_BOOTSTRAP_JS = `
     const src = raw && typeof raw === "object" ? raw : {};
     let entryVal = _String(src.entry ?? src.value ?? "");
     let typeVal = _String(src.type ?? src.card_type ?? "Custom");
+    let isPinnedVal = _Boolean(src.is_pinned ?? src.isPinned ?? false);
+    let useForCharVal = _Boolean(src.use_for_character_creation ?? src.useForCharacterCreation ?? false);
     const card = {
       id: _String(src.id || _Math_random().toString(16).slice(2, 12)),
       title: _String(src.title ?? src.keys ?? "Card"),
       keys: _String(src.keys ?? ""),
       description: _String(src.description ?? ""),
-      is_pinned: _Boolean(src.is_pinned ?? src.isPinned ?? false),
-      isPinned: _Boolean(src.isPinned ?? src.is_pinned ?? false),
-      use_for_character_creation: _Boolean(src.use_for_character_creation ?? src.useForCharacterCreation ?? false),
-      useForCharacterCreation: _Boolean(src.useForCharacterCreation ?? src.use_for_character_creation ?? false),
       _origEntry: entryVal,
     };
     _Object_defineProperty(card, "entry", {
@@ -115,6 +125,30 @@ const GUEST_BOOTSTRAP_JS = `
       configurable: true,
       get: () => typeVal,
       set: (v) => { typeVal = _String(v ?? "Custom"); },
+    });
+    _Object_defineProperty(card, "is_pinned", {
+      enumerable: true,
+      configurable: true,
+      get: () => isPinnedVal,
+      set: (v) => { isPinnedVal = _Boolean(v); },
+    });
+    _Object_defineProperty(card, "isPinned", {
+      enumerable: true,
+      configurable: true,
+      get: () => isPinnedVal,
+      set: (v) => { isPinnedVal = _Boolean(v); },
+    });
+    _Object_defineProperty(card, "use_for_character_creation", {
+      enumerable: true,
+      configurable: true,
+      get: () => useForCharVal,
+      set: (v) => { useForCharVal = _Boolean(v); },
+    });
+    _Object_defineProperty(card, "useForCharacterCreation", {
+      enumerable: true,
+      configurable: true,
+      get: () => useForCharVal,
+      set: (v) => { useForCharVal = _Boolean(v); },
     });
     return card;
   };
@@ -250,42 +284,63 @@ const GUEST_BOOTSTRAP_JS = `
   };
 
   const cleanupMemory = () => {
-    if (!hadInitialMemory && globalThis.state && typeof globalThis.state.memory === "object" && _Object_keys(globalThis.state.memory).length === 0) {
+    if (
+      !hadInitialMemory
+      && globalThis.state
+      && typeof globalThis.state === "object"
+      && globalThis.state.memory !== null
+      && typeof globalThis.state.memory === "object"
+      && _Object_keys(globalThis.state.memory).length === 0
+    ) {
       delete globalThis.state.memory;
     }
+  };
+
+  const serializeCardsSafe = (cards) => {
+    if (!_Array_isArray(cards)) return [];
+    const out = [];
+    for (let i = 0; i < cards.length; i++) {
+      const c = cards[i];
+      if (c && typeof c === "object") {
+        out.push(serializeCompatCard(c));
+      }
+    }
+    return out;
   };
 
   const finish = (result) => {
     let outText = globalThis.text;
     let stop = _Boolean(globalThis.stop);
-    if (result && typeof result === "object") {
-      if ("text" in result) outText = result.text;
-      if ("stop" in result) stop = _Boolean(result.stop);
-    } else if (typeof result === "string") {
-      outText = result;
+    if (result && typeof result === "object" && !_Array_isArray(result)) {
+      const keys = _Object_keys(result);
+      const isModifierReturn = keys.length > 0 && keys.every((k) => k === "text" || k === "stop");
+      if (isModifierReturn) {
+        if ("text" in result) outText = result.text;
+        if ("stop" in result) stop = _Boolean(result.stop);
+      }
     }
     cleanupMemory();
-    return _JSON_stringify({
+    return safeJsonStringify({
       ok: true,
       text: outText,
       stop,
-      state: globalThis.state,
-      storyCards: _Array_isArray(globalThis.storyCards) ? globalThis.storyCards.map(serializeCompatCard) : [],
-      quests: globalThis.quests,
+      state: globalThis.state && typeof globalThis.state === "object" ? globalThis.state : {},
+      storyCards: serializeCardsSafe(globalThis.storyCards),
+      quests: _Array_isArray(globalThis.quests) ? globalThis.quests : [],
       logs,
     });
   };
 
   const fail = (errMsg) => {
     cleanupMemory();
-    return _JSON_stringify({
+    return safeJsonStringify({
       ok: false,
       error: _String(errMsg || "Script error"),
       text: origInputText,
       stop: false,
-      state: globalThis.state,
-      storyCards: _Array_isArray(globalThis.storyCards) ? globalThis.storyCards.map(serializeCompatCard) : [],
-      quests: globalThis.quests,
+      state: globalThis.state && typeof globalThis.state === "object" ? globalThis.state : {},
+      storyCards: serializeCardsSafe(globalThis.storyCards),
+      quests: _Array_isArray(globalThis.quests) ? globalThis.quests : [],
       logs,
     });
   };

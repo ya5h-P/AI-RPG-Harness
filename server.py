@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -42,6 +43,7 @@ from harness import (
     cycle_retry_variant,
     delete_scenario,
     delete_script,
+    delete_segment_by_id,
     delete_story,
     ensure_community_script,
     ensure_scenarios_dir,
@@ -171,6 +173,15 @@ def _connect_pinned_host(host: str, port: int, timeout: Any, source_address: Any
     raise last_err
 
 
+_thread_generation_job = threading.local()
+
+
+def _register_thread_job_socket(sock: Any) -> None:
+    active_job = getattr(_thread_generation_job, "job", None)
+    if active_job is not None:
+        active_job.register_socket(sock)
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     def connect(self):
         self.sock = _connect_pinned_host(
@@ -180,6 +191,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
             self.source_address,
             self._create_connection,
         )
+        _register_thread_job_socket(self.sock)
         if self._tunnel_host:
             self._tunnel()
 
@@ -193,12 +205,14 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             self.source_address,
             self._create_connection,
         )
+        _register_thread_job_socket(self.sock)
         if self._tunnel_host:
             server_hostname = self._tunnel_host
             self._tunnel()
         else:
             server_hostname = self.host
         self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        _register_thread_job_socket(self.sock)
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
@@ -454,8 +468,43 @@ class _GenerationJob:
         self.events: list[tuple[str, dict[str, Any]]] = []
         self.done = False
         self.cancel_event = threading.Event()
+        self._active_sock_lock = threading.Lock()
+        self._active_sock: Any = None
         self.created_at = time.time()
         self.finished_at: float | None = None
+
+    def register_socket(self, sock: Any) -> None:
+        with self._active_sock_lock:
+            if self.cancel_event.is_set():
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise OSError("Generation cancelled")
+            self._active_sock = sock
+
+    def clear_socket(self) -> None:
+        with self._active_sock_lock:
+            self._active_sock = None
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        with self._active_sock_lock:
+            sock = self._active_sock
+            self._active_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def emit(self, event_name: str, payload: dict[str, Any]) -> None:
         with self.cond:
@@ -504,6 +553,25 @@ def _get_generation_job(story_id: str, include_recent_finished: bool = False) ->
 
 def _is_story_generating(story_id: str) -> bool:
     return _get_generation_job(story_id, include_recent_finished=False) is not None
+
+
+def _reserve_generation_job(story_id: str) -> _GenerationJob | None:
+    now = time.time()
+    with _generation_jobs_lock:
+        _prune_generation_jobs_locked(now)
+        existing = _generation_jobs.get(story_id)
+        if existing is not None and not existing.done:
+            return None
+        job = _GenerationJob(story_id)
+        _generation_jobs[story_id] = job
+        return job
+
+
+def _release_generation_job(story_id: str, job: _GenerationJob) -> None:
+    job.finish()
+    with _generation_jobs_lock:
+        if _generation_jobs.get(story_id) is job:
+            _generation_jobs.pop(story_id, None)
 
 
 def get_story_lock(story_id: str) -> threading.Lock:
@@ -1493,7 +1561,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if action == "stop":
                 job = _get_generation_job(story_id, include_recent_finished=False)
                 if job is not None:
-                    job.cancel_event.set()
+                    job.cancel()
                 self._send_json(200, {"stopped": job is not None})
                 return
             if action == "summarize":
@@ -1645,7 +1713,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "segments":
             story_id, seg_id = parts[2], parts[4]
+            if self._reject_if_generating(story_id):
+                return
             with get_story_lock(story_id):
+                if self._reject_if_generating(story_id):
+                    return
                 story = load_story(story_id)
                 if story is None:
                     self._send_error_json(404, "Story not found")
@@ -1700,7 +1772,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "stories":
             story_id = parts[2]
+            if self._reject_if_generating(story_id):
+                return
             with get_story_lock(story_id):
+                if self._reject_if_generating(story_id):
+                    return
                 deleted = delete_story(story_id)
             if not deleted:
                 self._send_error_json(404, "Story not found")
@@ -1726,16 +1802,16 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "segments":
             story_id, seg_id = parts[2], parts[4]
+            if self._reject_if_generating(story_id):
+                return
             with get_story_lock(story_id):
+                if self._reject_if_generating(story_id):
+                    return
                 story = load_story(story_id)
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
-                before = len(story.segments)
-                push_undo_snapshot(story)
-                story.segments = [s for s in story.segments if s.id != seg_id]
-                if len(story.segments) == before:
-                    story.undo_stack.pop()
+                if not delete_segment_by_id(story, seg_id):
                     self._send_error_json(404, "Segment not found")
                     return
                 save_story(story)
@@ -1852,7 +1928,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         )
         story.dismissed_script_message = str(msg) if msg else None
 
+    def _reject_if_generating(self, story_id: str) -> bool:
+        if _is_story_generating(story_id):
+            self._send_error_json(409, "Cannot modify story while generation is in progress")
+            return True
+        return False
+
     def _handle_append(self, story_id: str, body: dict[str, Any]) -> None:
+        if self._reject_if_generating(story_id):
+            return
         mode = str(body.get("mode") or "")
         raw_text = str(body.get("text") or "")
         if mode not in ("say", "do", "story"):
@@ -1863,6 +1947,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return
 
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
             story = load_story(story_id)
             if story is None:
                 self._send_error_json(404, "Story not found")
@@ -1901,7 +1987,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"segment": seg.__dict__, "story": story.to_dict()})
 
     def _handle_undo(self, story_id: str) -> None:
+        if self._reject_if_generating(story_id):
+            return
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
             story = load_story(story_id)
             if story is None:
                 self._send_error_json(404, "Story not found")
@@ -1912,7 +2002,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"undone": changed, "story": story.to_dict()})
 
     def _handle_redo(self, story_id: str) -> None:
+        if self._reject_if_generating(story_id):
+            return
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
             story = load_story(story_id)
             if story is None:
                 self._send_error_json(404, "Story not found")
@@ -1923,7 +2017,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"redone": changed, "story": story.to_dict()})
 
     def _handle_erase_last(self, story_id: str) -> None:
+        if self._reject_if_generating(story_id):
+            return
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
             story = load_story(story_id)
             if story is None:
                 self._send_error_json(404, "Story not found")
@@ -1939,7 +2037,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         direction: int = 1,
         variant_idx: int | None = None,
     ) -> None:
+        if self._reject_if_generating(story_id):
+            return
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
             story = load_story(story_id)
             if story is None:
                 self._send_error_json(404, "Story not found")
@@ -1990,7 +2092,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"entry": entry})
 
     def _handle_erase_to_here(self, story_id: str, seg_id: str) -> None:
+        if self._reject_if_generating(story_id):
+            return
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
             story = load_story(story_id)
             if story is None:
                 self._send_error_json(404, "Story not found")
@@ -2001,168 +2107,170 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"erased": erased, "story": story.to_dict()})
 
     def _handle_generate_stream(self, story_id: str, body: dict[str, Any]) -> None:
-        if _is_story_generating(story_id):
+        job = _reserve_generation_job(story_id)
+        if job is None:
             self._send_error_json(409, "Generation already in progress for this story")
             return
 
-        mode = body.get("mode")
-        raw_text = str(body.get("text") or "")
-        retry = bool(body.get("retry", False))
-        retry_instructions = str(body.get("retry_instructions") or "").strip()
+        started = False
+        try:
+            mode = body.get("mode")
+            raw_text = str(body.get("text") or "")
+            retry = bool(body.get("retry", False))
+            retry_instructions = str(body.get("retry_instructions") or "").strip()
 
-        with get_story_lock(story_id):
-            story = load_story(story_id)
-            if story is None:
-                self._send_error_json(404, "Story not found")
-                return
-            self._dismiss_prior_script_message(story)
-
-            user_seg: Segment | None = None
-            input_stopped = False
-            guide_text = ""
-            previous_draft = ""
-            prior_variants: list[str] = []
-            if mode is not None and raw_text.strip():
-                if mode not in ("say", "do", "story", "guide"):
-                    self._send_error_json(400, "Mode must be one of: say, do, story, guide")
+            with get_story_lock(story_id):
+                story = load_story(story_id)
+                if story is None:
+                    self._send_error_json(404, "Story not found")
                     return
-                if mode == "guide":
-                    hook_res = run_story_scripts(story, "input", raw_text.strip())
-                    if hook_res.get("stop"):
-                        input_stopped = True
-                        save_story(story)
+                self._dismiss_prior_script_message(story)
+
+                user_seg: Segment | None = None
+                popped_retry_seg: Segment | None = None
+                input_stopped = False
+                guide_text = ""
+                previous_draft = ""
+                prior_variants: list[str] = []
+                if mode is not None and raw_text.strip():
+                    if mode not in ("say", "do", "story", "guide"):
+                        self._send_error_json(400, "Mode must be one of: say, do, story, guide")
+                        return
+                    if mode == "guide":
+                        hook_res = run_story_scripts(story, "input", raw_text.strip())
+                        if hook_res.get("stop"):
+                            input_stopped = True
+                            save_story(story)
+                        else:
+                            guide_text = str(hook_res.get("text") or raw_text).strip()
                     else:
-                        guide_text = str(hook_res.get("text") or raw_text).strip()
-                else:
-                    formatted = format_player_text(
-                        str(mode),
-                        raw_text,
-                        third_person=story.third_person,
-                        character_name=story.character_name,
-                    )
-                    hook_res = run_story_scripts(story, "input", formatted)
-                    mod_text = hook_res.get("text")
-                    if hook_res.get("stop"):
-                        input_stopped = True
-                        save_story(story)
-                    elif mod_text is not None and str(mod_text).strip():
-                        push_undo_snapshot(story)
-                        user_seg = Segment(
-                            id=uuid.uuid4().hex[:10],
-                            kind=str(mode),
-                            text=str(mod_text).strip(),
-                            raw_input=raw_text.strip(),
+                        formatted = format_player_text(
+                            str(mode),
+                            raw_text,
+                            third_person=story.third_person,
+                            character_name=story.character_name,
                         )
-                        story.segments.append(user_seg)
-                        save_story(story)
-                    else:
-                        save_story(story)
-            elif retry and story.segments and story.segments[-1].kind == "ai":
-                push_undo_snapshot(story)
-                popped = story.segments.pop()
-                previous_draft = popped.text
-                prior_variants = (
-                    list(popped.variants)
-                    if popped.variants
-                    else ([popped.text] if popped.text.strip() else [])
-                )
-                save_story(story)
+                        hook_res = run_story_scripts(story, "input", formatted)
+                        mod_text = hook_res.get("text")
+                        if hook_res.get("stop"):
+                            input_stopped = True
+                            save_story(story)
+                        elif mod_text is not None and str(mod_text).strip():
+                            push_undo_snapshot(story)
+                            user_seg = Segment(
+                                id=uuid.uuid4().hex[:10],
+                                kind=str(mode),
+                                text=str(mod_text).strip(),
+                                raw_input=raw_text.strip(),
+                            )
+                            story.segments.append(user_seg)
+                            save_story(story)
+                        else:
+                            save_story(story)
+                elif retry and story.segments and story.segments[-1].kind == "ai":
+                    push_undo_snapshot(story)
+                    popped_retry_seg = story.segments.pop()
+                    previous_draft = popped_retry_seg.text
+                    prior_variants = (
+                        list(popped_retry_seg.variants)
+                        if popped_retry_seg.variants
+                        else ([popped_retry_seg.text] if popped_retry_seg.text.strip() else [])
+                    )
+                    save_story(story)
 
-            context_stopped = False
-            replaced_wholesale = False
-            used_memory_ids: set[str] = set()
-            messages: list[dict[str, str]] = []
-            settings = story.settings
-            if not input_stopped:
-                max_ctx = get_effective_max_context()
-                cfg_for_plan = _active_endpoint()
-                active_url_for_plan = str(cfg_for_plan.get("llm_url") or LLM_URL).rstrip("/")
-                eff_for_plan = (
-                    story.settings.reasoning_effort
-                    or ("medium" if story.settings.enable_thinking else "off")
-                ).strip().lower()
-                if eff_for_plan not in _CANONICAL_EFFORT_ORDER:
-                    eff_for_plan = "medium" if story.settings.enable_thinking else "off"
-                eff_for_plan = _resolve_supported_effort(
-                    eff_for_plan,
-                    active_url_for_plan,
-                    model_id=_resolve_model_name(cfg_for_plan),
-                )
-                plan = build_context_plan(
-                    story,
-                    apply_context_scripts=True,
-                    bump_memory_uses=False,
-                    guide_text=guide_text,
-                    retry_instructions=retry_instructions,
-                    previous_draft=previous_draft,
-                    max_context_limit=max_ctx,
-                    thinking_active=(eff_for_plan != "off"),
-                )
-                context_stopped = bool(plan.get("script_stop"))
-                replaced_wholesale = bool(plan.get("replaced_wholesale", False))
-                if not context_stopped:
-                    used_memory_ids = {
-                        m["id"] for m in plan.get("used_memories", []) if isinstance(m, dict) and m.get("id")
-                    }
-                messages = plan["messages"]
+                context_stopped = False
+                replaced_wholesale = False
+                used_memory_ids: set[str] = set()
+                messages: list[dict[str, str]] = []
                 settings = story.settings
-                story.last_generation_context = {
-                    "context_limit": plan["context_limit"],
-                    "sections": plan["sections"],
-                    "triggered_cards": plan["triggered_cards"],
-                    "used_memories": plan["used_memories"],
-                    "warnings": plan.get("warnings", []),
-                    "reserved_response_tokens": plan.get("reserved_response_tokens", settings.max_tokens),
-                    "messages": messages,
-                    "guide_text": guide_text,
-                    "retry_instructions": retry_instructions,
-                    "removed_context": [],
-                    "captured_at": time.time(),
-                }
-                save_story(story)
+                if not input_stopped:
+                    max_ctx = get_effective_max_context()
+                    cfg_for_plan = _active_endpoint()
+                    active_url_for_plan = str(cfg_for_plan.get("llm_url") or LLM_URL).rstrip("/")
+                    eff_for_plan = (
+                        story.settings.reasoning_effort
+                        or ("medium" if story.settings.enable_thinking else "off")
+                    ).strip().lower()
+                    if eff_for_plan not in _CANONICAL_EFFORT_ORDER:
+                        eff_for_plan = "medium" if story.settings.enable_thinking else "off"
+                    eff_for_plan = _resolve_supported_effort(
+                        eff_for_plan,
+                        active_url_for_plan,
+                        model_id=_resolve_model_name(cfg_for_plan),
+                    )
+                    plan = build_context_plan(
+                        story,
+                        apply_context_scripts=True,
+                        bump_memory_uses=False,
+                        guide_text=guide_text,
+                        retry_instructions=retry_instructions,
+                        previous_draft=previous_draft,
+                        max_context_limit=max_ctx,
+                        thinking_active=(eff_for_plan != "off"),
+                    )
+                    context_stopped = bool(plan.get("script_stop"))
+                    replaced_wholesale = bool(plan.get("replaced_wholesale", False))
+                    if not context_stopped:
+                        used_memory_ids = {
+                            m["id"] for m in plan.get("used_memories", []) if isinstance(m, dict) and m.get("id")
+                        }
+                    messages = plan["messages"]
+                    settings = story.settings
+                    story.last_generation_context = {
+                        "context_limit": plan["context_limit"],
+                        "sections": plan["sections"],
+                        "triggered_cards": plan["triggered_cards"],
+                        "used_memories": plan["used_memories"],
+                        "warnings": plan.get("warnings", []),
+                        "reserved_response_tokens": plan.get("reserved_response_tokens", settings.max_tokens),
+                        "messages": messages,
+                        "guide_text": guide_text,
+                        "retry_instructions": retry_instructions,
+                        "removed_context": [],
+                        "captured_at": time.time(),
+                    }
+                    save_story(story)
 
-        if input_stopped or context_stopped:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if user_seg is not None:
-                self._send_sse_event("user_segment", {"segment": user_seg.__dict__})
-            self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_dict()})
-            return
-
-        job = _GenerationJob(story_id)
-        if user_seg is not None:
-            job.emit("user_segment", {"segment": user_seg.__dict__})
-        elif retry:
-            job.emit("story_sync", {"story": story.to_dict()})
-
-        with _generation_jobs_lock:
-            _prune_generation_jobs_locked(time.time())
-            existing = _generation_jobs.get(story_id)
-            if existing is not None and not existing.done:
-                self._send_error_json(409, "Generation already in progress for this story")
+            if input_stopped or context_stopped:
+                _release_generation_job(story_id, job)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if user_seg is not None:
+                    self._send_sse_event("user_segment", {"segment": user_seg.__dict__})
+                self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_dict()})
                 return
-            _generation_jobs[story_id] = job
 
-        t = threading.Thread(
-            target=_run_generation_job,
-            kwargs={
-                "job": job,
-                "story": story,
-                "messages": messages,
-                "settings": settings,
-                "user_seg": user_seg,
-                "retry": retry,
-                "guide_text": guide_text,
-                "prior_variants": prior_variants,
-                "used_memory_ids": used_memory_ids,
-                "replaced_wholesale": replaced_wholesale,
-            },
-            daemon=True,
-        )
-        t.start()
+            if user_seg is not None:
+                job.emit("user_segment", {"segment": user_seg.__dict__})
+            elif retry:
+                job.emit("story_sync", {"story": story.to_dict()})
+
+            t = threading.Thread(
+                target=_run_generation_job,
+                kwargs={
+                    "job": job,
+                    "story": story,
+                    "messages": messages,
+                    "settings": settings,
+                    "user_seg": user_seg,
+                    "retry": retry,
+                    "guide_text": guide_text,
+                    "prior_variants": prior_variants,
+                    "used_memory_ids": used_memory_ids,
+                    "replaced_wholesale": replaced_wholesale,
+                    "popped_retry_seg": popped_retry_seg,
+                },
+                daemon=True,
+            )
+            t.start()
+            started = True
+        finally:
+            if not started:
+                _release_generation_job(story_id, job)
+
         self._stream_job_sse(job, after_index=0)
 
 
@@ -2178,9 +2286,28 @@ def _run_generation_job(
     prior_variants: list[str],
     used_memory_ids: set[str],
     replaced_wholesale: bool = False,
+    popped_retry_seg: Segment | None = None,
 ) -> None:
     """Execute one LLM generation in the background, decoupled from client socket lifetime."""
     story_id = job.story_id
+    retry_restored = False
+
+    def _restore_popped_retry() -> None:
+        nonlocal retry_restored, story
+        if popped_retry_seg is None or retry_restored:
+            return
+        retry_restored = True
+        with get_story_lock(story_id):
+            latest = load_story(story_id)
+            if latest is None:
+                return
+            latest.segments.append(popped_retry_seg)
+            if latest.undo_stack:
+                latest.undo_stack.pop()
+            save_story(latest)
+            story = latest
+        job.emit("story_sync", {"story": story.to_dict()})
+
     try:
         cfg = _active_endpoint()
         active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
@@ -2246,6 +2373,7 @@ def _run_generation_job(
             nonlocal collected_chars
             turn_finish_reason: str | None = None
             content_tokens_seen = 0
+            _thread_generation_job.job = job
             try:
                 req = urllib.request.Request(
                     chat_url,
@@ -2281,12 +2409,32 @@ def _run_generation_job(
                         except json.JSONDecodeError:
                             continue
 
-                        choices = chunk.get("choices") or []
+                        if isinstance(chunk, dict) and chunk.get("error"):
+                            err_obj = chunk["error"]
+                            err_msg = (
+                                str(err_obj.get("message") or err_obj)
+                                if isinstance(err_obj, dict)
+                                else str(err_obj)
+                            )
+                            job.emit("error", {"message": f"LLM stream error: {err_msg[:300]}"})
+                            return False, "error", False
+
+                        choices = chunk.get("choices") or [] if isinstance(chunk, dict) else []
                         if not choices:
                             continue
-                        if choices[0].get("finish_reason"):
-                            turn_finish_reason = choices[0].get("finish_reason")
-                        delta = choices[0].get("delta") or {}
+                        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+                        if first_choice.get("error") or first_choice.get("finish_reason") == "error":
+                            err_obj = first_choice.get("error") or "Upstream returned finish_reason=error"
+                            err_msg = (
+                                str(err_obj.get("message") or err_obj)
+                                if isinstance(err_obj, dict)
+                                else str(err_obj)
+                            )
+                            job.emit("error", {"message": f"LLM stream error: {err_msg[:300]}"})
+                            return False, "error", False
+                        if first_choice.get("finish_reason"):
+                            turn_finish_reason = first_choice.get("finish_reason")
+                        delta = first_choice.get("delta") or {}
 
                         r_tok = delta.get("reasoning_content") or delta.get("reasoning")
                         if r_tok:
@@ -2326,6 +2474,9 @@ def _run_generation_job(
                     {"message": f"Could not reach LLM endpoint at {active_url}: {e}."},
                 )
                 return False, None, False
+            finally:
+                job.clear_socket()
+                _thread_generation_job.job = None
 
         if thinking_on:
             # Single-turn generation keeps token-0 reasoning_effort constant for KV prompt caching
@@ -2359,8 +2510,6 @@ def _run_generation_job(
                 payload,
                 max_content_tokens=settings.max_tokens,
             )
-            if not ok and not cancelled:
-                return
         else:
             payload = _build_chat_payload(
                 cfg,
@@ -2377,8 +2526,41 @@ def _run_generation_job(
                 reasoning_effort="off",
             )
             ok, finish_reason, cancelled = _stream_llm_turn(payload)
-            if not ok and not cancelled:
-                return
+
+        if not ok and not cancelled:
+            if not prefix_flushed and collected_tokens:
+                _flush_continue_prefix()
+            partial_text = "".join(collected_tokens).strip()
+            if partial_text:
+                ai_seg = None
+                with get_story_lock(story_id):
+                    latest = load_story(story_id)
+                    if latest is not None:
+                        if user_seg is None and popped_retry_seg is None:
+                            push_undo_snapshot(latest)
+                        variants = (prior_variants + [partial_text]) if prior_variants else [partial_text]
+                        ai_seg = Segment(
+                            id=uuid.uuid4().hex[:10],
+                            kind="ai",
+                            text=partial_text,
+                            variants=variants,
+                            variant_idx=len(variants) - 1,
+                        )
+                        latest.segments.append(ai_seg)
+                        save_story(latest)
+                        story = latest
+                job.emit(
+                    "done",
+                    {
+                        "segment": ai_seg.__dict__ if ai_seg else None,
+                        "reasoning": "".join(collected_reasoning).strip(),
+                        "story": story.to_dict(),
+                        "partial": True,
+                    },
+                )
+            else:
+                _restore_popped_retry()
+            return
 
         if not cancelled and not prefix_flushed and collected_tokens:
             _flush_continue_prefix()
@@ -2389,58 +2571,72 @@ def _run_generation_job(
         removed_sentences: list[str] = list(pre_removed_sentences)
         ai_seg: Segment | None = None
         if not cancelled:
+            should_restore_retry = False
             with get_story_lock(story_id):
                 latest = load_story(story_id)
-                if latest is not None:
-                    if full_text and not latest.settings.raw_model_output and not replaced_wholesale:
-                        recent_texts = [s.text for s in latest.segments[-4:] if s.text.strip()]
-                        full_text, post_removed = remove_repeated_leading_sentences(
-                            full_text, recent_texts
-                        )
-                        if post_removed:
-                            removed_sentences.extend(post_removed)
-                        if removed_sentences and isinstance(latest.last_generation_context, dict):
-                            latest.last_generation_context["removed_context"] = removed_sentences
-                    out_res = run_story_scripts(latest, "output", full_text)
-                    final_out = out_res.get("text")
-                    final_text = str(final_out).strip() if final_out is not None else ""
-                    if final_text and not out_res.get("stop"):
-                        if user_seg is None:
-                            push_undo_snapshot(latest)
-                        variants = (prior_variants + [final_text]) if prior_variants else [final_text]
-                        ai_seg = Segment(
-                            id=uuid.uuid4().hex[:10],
-                            kind="ai",
-                            text=final_text,
-                            variants=variants,
-                            variant_idx=len(variants) - 1,
-                        )
-                        latest.segments.append(ai_seg)
-                        if used_memory_ids:
-                            for mem in latest.memories:
-                                if mem.id in used_memory_ids:
-                                    mem.uses += 1
+                if latest is None:
+                    job.emit("error", {"message": "Story was deleted during generation"})
+                    return
+                if full_text and not latest.settings.raw_model_output and not replaced_wholesale:
+                    recent_texts = [s.text for s in latest.segments[-4:] if s.text.strip()]
+                    full_text, post_removed = remove_repeated_leading_sentences(
+                        full_text, recent_texts
+                    )
+                    if post_removed:
+                        removed_sentences.extend(post_removed)
+                    if removed_sentences and isinstance(latest.last_generation_context, dict):
+                        latest.last_generation_context["removed_context"] = removed_sentences
+                out_res = run_story_scripts(latest, "output", full_text)
+                final_out = out_res.get("text")
+                final_text = str(final_out).strip() if final_out is not None else ""
+                if final_text and not out_res.get("stop"):
+                    if user_seg is None and popped_retry_seg is None:
+                        push_undo_snapshot(latest)
+                    variants = (prior_variants + [final_text]) if prior_variants else [final_text]
+                    ai_seg = Segment(
+                        id=uuid.uuid4().hex[:10],
+                        kind="ai",
+                        text=final_text,
+                        variants=variants,
+                        variant_idx=len(variants) - 1,
+                    )
+                    latest.segments.append(ai_seg)
+                    if used_memory_ids:
+                        for mem in latest.memories:
+                            if mem.id in used_memory_ids:
+                                mem.uses += 1
                     save_story(latest)
                     story = latest
+                elif popped_retry_seg is not None:
+                    should_restore_retry = True
+                else:
+                    save_story(latest)
+                    story = latest
+            if should_restore_retry:
+                _restore_popped_retry()
             if story.settings.auto_summarize or story.settings.memory_bank_enabled:
                 _schedule_memory_maintenance(story_id)
         elif full_text:
             with get_story_lock(story_id):
                 latest = load_story(story_id)
-                if latest is not None:
-                    if user_seg is None:
-                        push_undo_snapshot(latest)
-                    variants = (prior_variants + [full_text]) if prior_variants else [full_text]
-                    ai_seg = Segment(
-                        id=uuid.uuid4().hex[:10],
-                        kind="ai",
-                        text=full_text,
-                        variants=variants,
-                        variant_idx=len(variants) - 1,
-                    )
-                    latest.segments.append(ai_seg)
-                    save_story(latest)
-                    story = latest
+                if latest is None:
+                    job.emit("error", {"message": "Story was deleted during generation"})
+                    return
+                if user_seg is None and popped_retry_seg is None:
+                    push_undo_snapshot(latest)
+                variants = (prior_variants + [full_text]) if prior_variants else [full_text]
+                ai_seg = Segment(
+                    id=uuid.uuid4().hex[:10],
+                    kind="ai",
+                    text=full_text,
+                    variants=variants,
+                    variant_idx=len(variants) - 1,
+                )
+                latest.segments.append(ai_seg)
+                save_story(latest)
+                story = latest
+        else:
+            _restore_popped_retry()
 
         job.emit(
             "done",
@@ -2451,6 +2647,7 @@ def _run_generation_job(
             },
         )
     except Exception as e:
+        _restore_popped_retry()
         job.emit("error", {"message": f"Generation error: {e}"})
     finally:
         job.finish()

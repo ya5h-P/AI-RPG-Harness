@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import io
 import ipaddress
 import json
@@ -1363,23 +1364,55 @@ def _sync_memory_bounds(story: Story) -> None:
         story.memories = [m for m in story.memories if m.end_idx <= seg_count]
 
 
+def _capture_story_snapshot(story: Story) -> dict[str, Any]:
+    return {
+        "segments": [asdict(s) for s in story.segments],
+        "memories": [asdict(m) for m in story.memories],
+        "last_summarized_count": story.last_summarized_count,
+        "last_memory_bank_count": story.last_memory_bank_count,
+        "script_state": copy.deepcopy(story.script_state),
+        "quests": copy.deepcopy(story.quests),
+        "story_cards": [asdict(c) for c in story.story_cards],
+    }
+
+
+def _restore_story_snapshot(story: Story, snap: Any) -> None:
+    if isinstance(snap, dict):
+        raw_segs = snap.get("segments") if isinstance(snap.get("segments"), list) else []
+        story.segments = [Segment.from_dict(s) for s in raw_segs if isinstance(s, dict)]
+        raw_mems = snap.get("memories") if isinstance(snap.get("memories"), list) else []
+        story.memories = [MemoryItem.from_dict(m) for m in raw_mems if isinstance(m, dict)]
+        if "last_summarized_count" in snap:
+            story.last_summarized_count = max(0, int(snap["last_summarized_count"]))
+        if "last_memory_bank_count" in snap:
+            story.last_memory_bank_count = max(0, int(snap["last_memory_bank_count"]))
+        if isinstance(snap.get("script_state"), dict):
+            story.script_state = copy.deepcopy(snap["script_state"])
+        if isinstance(snap.get("quests"), list):
+            story.quests = copy.deepcopy(snap["quests"])
+        if isinstance(snap.get("story_cards"), list):
+            story.story_cards = [StoryCard.from_dict(c) for c in snap["story_cards"] if isinstance(c, dict)]
+        _sync_memory_bounds(story)
+    elif isinstance(snap, list):
+        story.segments = [Segment.from_dict(s) for s in snap if isinstance(s, dict)]
+        _sync_memory_bounds(story)
+
+
 def push_undo_snapshot(story: Story) -> None:
-    snap = [asdict(s) for s in story.segments]
-    story.undo_stack.append(snap)
+    story.undo_stack.append(_capture_story_snapshot(story))
     story.undo_stack = story.undo_stack[-25:]
     story.redo_stack = []
 
 
 def undo_story(story: Story) -> bool:
     if story.undo_stack:
-        story.redo_stack.append([asdict(s) for s in story.segments])
+        story.redo_stack.append(_capture_story_snapshot(story))
         story.redo_stack = story.redo_stack[-25:]
         prev = story.undo_stack.pop()
-        story.segments = [Segment.from_dict(s) for s in prev]
-        _sync_memory_bounds(story)
+        _restore_story_snapshot(story, prev)
         return True
     if story.segments and not (len(story.segments) == 1 and story.segments[0].kind == "opening"):
-        story.redo_stack.append([asdict(s) for s in story.segments])
+        story.redo_stack.append(_capture_story_snapshot(story))
         story.redo_stack = story.redo_stack[-25:]
         story.segments.pop()
         _sync_memory_bounds(story)
@@ -1390,10 +1423,36 @@ def undo_story(story: Story) -> bool:
 def redo_story(story: Story) -> bool:
     if not story.redo_stack:
         return False
-    story.undo_stack.append([asdict(s) for s in story.segments])
+    story.undo_stack.append(_capture_story_snapshot(story))
     story.undo_stack = story.undo_stack[-25:]
     nxt = story.redo_stack.pop()
-    story.segments = [Segment.from_dict(s) for s in nxt]
+    _restore_story_snapshot(story, nxt)
+    return True
+
+
+def delete_segment_by_id(story: Story, seg_id: str) -> bool:
+    idx = next((i for i, s in enumerate(story.segments) if s.id == seg_id), -1)
+    if idx < 0:
+        return False
+    push_undo_snapshot(story)
+    story.segments.pop(idx)
+    remapped_memories: list[MemoryItem] = []
+    for m in story.memories:
+        if idx < m.start_idx:
+            m.start_idx = max(0, m.start_idx - 1)
+            m.end_idx = max(0, m.end_idx - 1)
+            remapped_memories.append(m)
+        elif m.start_idx <= idx < m.end_idx:
+            m.end_idx = max(m.start_idx, m.end_idx - 1)
+            if m.end_idx > m.start_idx:
+                remapped_memories.append(m)
+        else:
+            remapped_memories.append(m)
+    story.memories = remapped_memories
+    if idx < story.last_summarized_count:
+        story.last_summarized_count = max(0, story.last_summarized_count - 1)
+    if idx < story.last_memory_bank_count:
+        story.last_memory_bank_count = max(0, story.last_memory_bank_count - 1)
     _sync_memory_bounds(story)
     return True
 
@@ -1629,23 +1688,23 @@ def run_story_scripts(
             story_cards=cards_payload,
             quests=story.quests,
         )
-        story.script_state = res.get("state") if isinstance(res.get("state"), dict) else story.script_state
-        if isinstance(res.get("quests"), list):
-            story.quests = res["quests"]
-        if isinstance(res.get("storyCards"), list):
-            cards_payload = res["storyCards"]
-            story.story_cards = [StoryCard.from_dict(c) for c in cards_payload]
-
         for line in res.get("logs") or []:
             entry_line = f"[{sc['name']}/{hook}] {line}"
             all_logs.append(entry_line)
             story.script_logs.append(entry_line)
 
-        if not res.get("ok", True) and res.get("error"):
-            err_line = f"[{sc['name']}/{hook}] ERROR: {res['error']}"
+        if not res.get("ok", True):
+            err_msg = res.get("error") or "Script execution failed"
+            err_line = f"[{sc['name']}/{hook}] ERROR: {err_msg}"
             all_errors.append(err_line)
             story.script_logs.append(err_line)
         else:
+            story.script_state = res.get("state") if isinstance(res.get("state"), dict) else story.script_state
+            if isinstance(res.get("quests"), list):
+                story.quests = res["quests"]
+            if isinstance(res.get("storyCards"), list):
+                cards_payload = [c for c in res["storyCards"] if isinstance(c, dict)]
+                story.story_cards = [StoryCard.from_dict(c) for c in cards_payload]
             current_text = res.get("text")
             if res.get("stop"):
                 stopped = True
@@ -1677,8 +1736,24 @@ def build_context_plan(
     """
     ctx_limit = resolve_context_limit(story.settings.context_length, max_context_limit)
     reserved_response = max(0, int(story.settings.max_tokens))
-    overhead = min(64, max(16, ctx_limit // 16))
-    prompt_budget = max(64, ctx_limit - reserved_response - overhead)
+    is_thinking = (
+        bool(thinking_active)
+        if thinking_active is not None
+        else (
+            (story.settings.reasoning_effort or ("medium" if story.settings.enable_thinking else "off"))
+            .strip()
+            .lower()
+            != "off"
+        )
+    )
+    thinking_reserve = 0
+    if is_thinking:
+        if story.settings.thinking_max_tokens is not None:
+            thinking_reserve = max(0, int(story.settings.thinking_max_tokens))
+        else:
+            thinking_reserve = min(reserved_response, ctx_limit // 4)
+    overhead = min(160, max(32, ctx_limit // 8))
+    prompt_budget = max(64, ctx_limit - reserved_response - thinking_reserve - overhead)
     req_cap = int(prompt_budget * 0.70)
 
     raw_instructions = story.ai_instructions.strip() or DEFAULT_AI_INSTRUCTIONS
@@ -1705,13 +1780,37 @@ def build_context_plan(
     else:
         retry_block = ""
 
-    # Required elements priority (never cut Front Memory, Last Action, or active Guide/Retry instructions):
-    # 1. Front Memory & Last Action -> 2. Author's Note -> 3. Plot Essentials -> 4. World Description -> 5. AI Instructions -> 6. Story Summary
+    # Prioritize AI Instructions alongside capped reserved_req so huge frontMemory/retry blocks
+    # cannot starve AI Instructions or overflow ctx_limit.
+    instr_floor = min(estimate_tokens(raw_instructions), max(32, int(req_cap * 0.35)))
+    reserved_cap = max(32, req_cap - instr_floor)
+    reserved_budget_left = reserved_cap
+
+    def alloc_reserved(txt: str) -> str:
+        nonlocal reserved_budget_left
+        if not txt or reserved_budget_left <= 0:
+            return ""
+        toks = estimate_tokens(txt)
+        if toks <= reserved_budget_left:
+            reserved_budget_left -= toks
+            return txt
+        trimmed = _trim_to_token_budget(txt, reserved_budget_left)
+        reserved_budget_left = 0
+        return trimmed
+
+    used_last_seg = alloc_reserved(last_seg_text)
+    used_front = alloc_reserved(raw_front)
+    used_guide = alloc_reserved(guide_block)
+    used_retry = alloc_reserved(retry_block)
+    raw_front = used_front
+    guide_block = used_guide
+    retry_block = used_retry
+
     reserved_req = (
-        estimate_tokens(raw_front)
-        + estimate_tokens(last_seg_text)
-        + estimate_tokens(guide_block)
-        + estimate_tokens(retry_block)
+        estimate_tokens(used_front)
+        + estimate_tokens(used_last_seg)
+        + estimate_tokens(used_guide)
+        + estimate_tokens(used_retry)
     )
     rem_req = max(0, req_cap - reserved_req)
 
@@ -1727,10 +1826,10 @@ def build_context_plan(
         rem_req = 0
         return trimmed
 
+    used_instructions = alloc_req(raw_instructions)
     used_authors = alloc_req(raw_authors)
     used_plot = alloc_req(raw_plot)
     used_world_desc = alloc_req(raw_world_desc)
-    used_instructions = alloc_req(raw_instructions)
     used_summary = alloc_req(raw_summary)
 
     req_used_tokens = (
@@ -1981,6 +2080,11 @@ def build_context_plan(
     script_stop = False
     replaced_wholesale = False
     if apply_context_scripts and any(s.get("context", "").strip() for s in _active_scripts_for_story(story)):
+        pre_plot = _effective_plot_essentials(story)
+        pre_authors = _effective_authors_note(story)
+        pre_front = _effective_front_memory(story)
+        pre_cards_sig = [(c.id, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
+
         mem_prefix = (used_plot + "\n\n") if used_plot else ""
         story_marker = "Recent Story:\n"
         body_text = "\n\n".join(m["content"] for m in messages[1:])
@@ -1991,20 +2095,70 @@ def build_context_plan(
             full_ctx,
             extra_info={
                 "memoryLength": len(mem_prefix),
-                "maxChars": ctx_limit * 4,
+                "maxChars": max(256, prompt_budget * 4),
             },
         )
         script_stop = bool(res.get("stop"))
         modified_ctx = res.get("text")
+
+        # Re-read script_state.memory and story_cards mutations for the current turn (#24)
+        post_plot = _effective_plot_essentials(story)
+        post_authors = _effective_authors_note(story)
+        post_front = _effective_front_memory(story)
+        post_cards_sig = [(c.id, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
+
+        if post_plot != pre_plot:
+            old_section = f"## Plot Essentials\n{used_plot}" if used_plot else ""
+            if old_section and old_section in messages[0]["content"]:
+                rep = f"## Plot Essentials\n{post_plot}" if post_plot else ""
+                messages[0]["content"] = messages[0]["content"].replace(old_section, rep, 1).strip()
+            elif post_plot:
+                messages[0]["content"] = messages[0]["content"] + f"\n\n## Plot Essentials\n{post_plot}"
+            used_plot = post_plot
+
+        if post_authors != pre_authors:
+            old_an = f"[Author's Note: {used_authors}]" if used_authors else ""
+            new_an = f"[Author's Note: {post_authors}]" if post_authors else ""
+            if old_an and old_an in messages[-1]["content"]:
+                messages[-1]["content"] = messages[-1]["content"].replace(old_an, new_an, 1).strip()
+            elif new_an:
+                messages[-1]["content"] = f"{new_an}\n\n{messages[-1]['content']}"
+            used_authors = post_authors
+
+        if post_front != pre_front:
+            if raw_front and raw_front in messages[-1]["content"]:
+                messages[-1]["content"] = messages[-1]["content"].replace(raw_front, post_front, 1).strip()
+            elif post_front:
+                messages[-1]["content"] = f"{post_front}\n\n{messages[-1]['content']}"
+            raw_front = post_front
+
+        if post_cards_sig != pre_cards_sig:
+            new_triggered = find_triggered_story_cards(
+                story, scan_segments=card_scan_segments, card_budget_tokens=cards_budget
+            )
+            old_lore = f"World Lore:\n{cards_text}" if cards_text else ""
+            new_cards_text = "\n\n".join(c.entry.strip() for c in new_triggered)
+            new_lore = f"World Lore:\n{new_cards_text}" if new_cards_text else ""
+            if old_lore and old_lore in messages[-1]["content"]:
+                messages[-1]["content"] = messages[-1]["content"].replace(old_lore, new_lore, 1).strip()
+            elif new_lore:
+                messages[-1]["content"] = f"{new_lore}\n\n{messages[-1]['content']}"
+            triggered_cards = new_triggered
+            cards_text = new_cards_text
+
         if isinstance(modified_ctx, str) and modified_ctx != full_ctx:
-            # If the script replaced the prompt wholesale (e.g., Auto-Cards generating a card),
-            # omit the RPG narrator system prompt so it doesn't fight the script's meta-prompt.
             tail_probe = body_text[-40:] if len(body_text) >= 40 else body_text
             head_probe = full_ctx[:40] if len(full_ctx) >= 40 else full_ctx
+            mid_probe = ""
+            if len(body_text) >= 80:
+                mid_start = len(body_text) // 2 - 20
+                mid_probe = body_text[mid_start : mid_start + 40]
             replaced_wholesale = (
                 bool(tail_probe)
                 and tail_probe not in modified_ctx
                 and head_probe not in modified_ctx
+                and (not mid_probe or mid_probe not in modified_ctx)
+                and story_marker not in modified_ctx
             )
             if replaced_wholesale:
                 messages = [{"role": "user", "content": modified_ctx}]
@@ -2032,6 +2186,10 @@ def build_context_plan(
                                 messages[0]["content"] = (
                                     messages[0]["content"] + f"\n\n## Plot Essentials\n{new_plot}"
                                 )
+                elif story_marker in modified_body:
+                    before_marker, after_marker = modified_body.split(story_marker, 1)
+                    before_clean = before_marker.strip()
+                    modified_body = f"{before_clean}\n\n{after_marker}" if before_clean else after_marker
                 if modified_body.startswith(story_marker):
                     modified_body = modified_body[len(story_marker):]
                 if len(messages) > 2:
@@ -2050,9 +2208,53 @@ def build_context_plan(
                         if earlier_body and modified_body.startswith(earlier_body + "\n\n"):
                             messages[-1]["content"] = modified_body[len(earlier_body) + 2:]
                         else:
-                            messages = [messages[0], {"role": "user", "content": modified_body}]
+                            # Match unchanged turns from front and back to preserve user/assistant boundaries
+                            orig_turns = messages[1:]
+                            rem_body = modified_body
+                            front_idx = 0
+                            while front_idx < len(orig_turns) - 1:
+                                c = orig_turns[front_idx]["content"]
+                                if c and rem_body.startswith(c + "\n\n"):
+                                    rem_body = rem_body[len(c) + 2:]
+                                    front_idx += 1
+                                else:
+                                    break
+                            back_idx = len(orig_turns)
+                            while back_idx > front_idx + 1:
+                                c = orig_turns[back_idx - 1]["content"]
+                                if c and rem_body.endswith("\n\n" + c):
+                                    rem_body = rem_body[: len(rem_body) - len(c) - 2]
+                                    back_idx -= 1
+                                else:
+                                    break
+                            if back_idx - front_idx == 1:
+                                orig_turns[front_idx]["content"] = rem_body
+                            else:
+                                middle_turns = orig_turns[front_idx:back_idx]
+                                parts_mod = rem_body.split("\n\n")
+                                if len(parts_mod) == len(middle_turns):
+                                    for m_turn, new_part in zip(middle_turns, parts_mod):
+                                        m_turn["content"] = new_part
+                                else:
+                                    messages = (
+                                        [messages[0]]
+                                        + orig_turns[:front_idx]
+                                        + [{"role": "user", "content": rem_body}]
+                                        + orig_turns[back_idx:]
+                                    )
                 else:
                     messages[-1]["content"] = modified_body
+
+        # Final token budget enforcement after context scripts (#25)
+        total_msg_tokens = sum(estimate_tokens(m.get("content", "")) for m in messages)
+        if total_msg_tokens > prompt_budget:
+            while len(messages) > 2 and total_msg_tokens > prompt_budget:
+                dropped = messages.pop(1)
+                total_msg_tokens -= estimate_tokens(dropped.get("content", ""))
+            if total_msg_tokens > prompt_budget and messages:
+                other_tokens = sum(estimate_tokens(m.get("content", "")) for m in messages[:-1])
+                avail_last = max(32, prompt_budget - other_tokens)
+                messages[-1]["content"] = _trim_to_token_budget(messages[-1]["content"], avail_last)
 
     if bump_memory_uses and not script_stop and used_mem_pairs:
         for mem, entry in used_mem_pairs:
