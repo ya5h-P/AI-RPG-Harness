@@ -716,19 +716,19 @@ button:disabled {
 }
 
 .segment.segment-inline.segment-editing {
+  display: block;
+  width: calc(100% + 12px);
+  min-height: calc(1.75em + 8px);
+  padding: 4px 6px;
+  margin: 2px -6px;
   background: rgba(217, 155, 82, 0.14);
-  box-shadow: -3px 0 0 rgba(217, 155, 82, 0.14), 3px 0 0 rgba(217, 155, 82, 0.14);
-  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgba(217, 155, 82, 0.45);
+  border-radius: 6px;
   color: #ffffff;
   text-decoration: none;
-  min-width: 1ch;
-}
-
-.segment.segment-inline.segment-editing:empty {
-  display: inline-block;
-  min-width: 1ch;
-  min-height: 1.2em;
-  vertical-align: bottom;
+  box-decoration-break: slice;
+  -webkit-box-decoration-break: slice;
+  transition: none;
 }
 
 .segment.segment-action.segment-editing {

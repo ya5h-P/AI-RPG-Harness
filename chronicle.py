@@ -66,6 +66,7 @@ _STOPWORDS = frozenset({
 
 _VALID_OBLIGATION_STATUSES = frozenset({"upcoming", "due_now", "late", "missed", "done", "cancelled"})
 _VALID_OBLIGATION_KINDS = frozenset({"routine", "appointment", "duty", "deadline", "promise"})
+_VALID_OBLIGATION_REPEATS = frozenset({"", "daily"})
 _VALID_TEMPOS = frozenset({"calm", "rising", "tense", "climax", "aftermath", "stalling"})
 _VALID_CARD_TYPES = frozenset({"Character", "Location", "Faction", "Item", "Lore", "Concept", "Custom", "class"})
 
@@ -256,6 +257,55 @@ def format_relative_delta(diff_minutes: int) -> str:
     return f"in {span}" if diff_minutes > 0 else f"{span} late"
 
 
+def _normalize_repeat(value: Any) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in ("daily", "everyday", "every day", "each day"):
+        return "daily"
+    return raw if raw in _VALID_OBLIGATION_REPEATS else ""
+
+
+def _parse_minutes(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value < 1440 else None
+
+
+def _obligation_end_total(due_day: int, due_min: int, end_min: int | None) -> int:
+    start_t = _total_minutes(due_day, due_min)
+    if end_min is None:
+        return start_t
+    span = (end_min - due_min) % 1440
+    return start_t + (span if span > 0 else 1440)
+
+
+def _format_obligation_time_range(ob: dict[str, Any]) -> str:
+    start_min = _parse_minutes(ob.get("due_minutes"))
+    if start_min is None:
+        return ""
+    end_min = _parse_minutes(ob.get("end_minutes"))
+    if end_min is not None:
+        return f"{format_hhmm(start_min)}–{format_hhmm(end_min)}"
+    return format_hhmm(start_min)
+
+
+def _format_obligation_relative(ob: dict[str, Any], now_t: int) -> str:
+    due_day = ob.get("due_day")
+    due_min = _parse_minutes(ob.get("due_minutes"))
+    if isinstance(due_day, int) and due_min is not None:
+        start_t = _total_minutes(due_day, due_min)
+        end_min = _parse_minutes(ob.get("end_minutes"))
+        if end_min is not None:
+            end_t = _obligation_end_total(due_day, due_min, end_min)
+            if now_t < start_t - 5:
+                return format_relative_delta(start_t - now_t)
+            if now_t <= end_t:
+                left = end_t - now_t
+                return f"ends in {format_duration(left)}" if left > 5 else "ending now"
+            return f"ended {format_duration(now_t - end_t)} ago"
+        return format_relative_delta(start_t - now_t)
+    return str(ob.get("due_label") or "")
+
+
 def refresh_obligation_statuses(
     obligations: list[dict[str, Any]],
     day: int,
@@ -264,21 +314,61 @@ def refresh_obligation_statuses(
     now_t = _total_minutes(day, minutes)
     for ob in obligations:
         status = str(ob.get("status") or "upcoming")
-        if status in ("done", "cancelled"):
+        if status == "cancelled":
             continue
+        repeat = _normalize_repeat(ob.get("repeat"))
         due_day = ob.get("due_day")
-        due_min = ob.get("due_minutes")
-        if not isinstance(due_day, int) or not isinstance(due_min, int):
+        due_min = _parse_minutes(ob.get("due_minutes"))
+        end_min = _parse_minutes(ob.get("end_minutes"))
+
+        if repeat == "daily":
+            if status == "done":
+                done_day = ob.get("done_day")
+                if isinstance(done_day, int) and day > done_day:
+                    ob["due_day"] = day
+                    ob["status"] = "upcoming"
+                    ob.pop("done_day", None)
+                    due_day = day
+                else:
+                    continue
+            elif isinstance(due_day, int) and due_day < day:
+                if due_min is not None:
+                    prev_end_t = _obligation_end_total(due_day, due_min, end_min)
+                    if now_t > prev_end_t + 180:
+                        ob["due_day"] = day
+                        due_day = day
+                else:
+                    ob["due_day"] = day
+                    due_day = day
+            elif due_day is None:
+                ob["due_day"] = day
+                due_day = day
+        elif status == "done":
             continue
-        diff = _total_minutes(due_day, due_min) - now_t
-        if diff > 10:
-            ob["status"] = "upcoming"
-        elif diff >= -10:
-            ob["status"] = "due_now"
-        elif diff >= -180:
-            ob["status"] = "late"
+
+        if not isinstance(due_day, int) or due_min is None:
+            continue
+        start_t = _total_minutes(due_day, due_min)
+        if end_min is not None:
+            end_t = _obligation_end_total(due_day, due_min, end_min)
+            if now_t < start_t - 10:
+                ob["status"] = "upcoming"
+            elif now_t <= end_t:
+                ob["status"] = "due_now"
+            elif now_t <= end_t + 180:
+                ob["status"] = "late"
+            else:
+                ob["status"] = "missed"
         else:
-            ob["status"] = "missed"
+            diff = start_t - now_t
+            if diff > 10:
+                ob["status"] = "upcoming"
+            elif diff >= -10:
+                ob["status"] = "due_now"
+            elif diff >= -180:
+                ob["status"] = "late"
+            else:
+                ob["status"] = "missed"
 
 
 def default_chronicle_state() -> dict[str, Any]:
@@ -704,18 +794,28 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
         if st in ("done", "cancelled"):
             continue
         due_txt = ""
-        if isinstance(ob.get("due_day"), int) and isinstance(ob.get("due_minutes"), int):
+        repeat = _normalize_repeat(ob.get("repeat"))
+        end_min = _parse_minutes(ob.get("end_minutes"))
+        time_range = _format_obligation_time_range(ob)
+        if isinstance(ob.get("due_day"), int) and _parse_minutes(ob.get("due_minutes")) is not None:
             diff = _total_minutes(ob["due_day"], ob["due_minutes"]) - now_t
             if st == "upcoming" and diff > 60 * 36:
                 continue
-            due_txt = format_relative_delta(diff)
+            due_txt = _format_obligation_relative(ob, now_t)
         elif ob.get("due_label"):
             due_txt = ob["due_label"]
         label = ob.get("title", "").strip()
         if not label:
             continue
         note = f" — {ob['note']}" if ob.get("note") else ""
-        tag = f" [{st.upper().replace('_', ' ')}{', ' + due_txt if due_txt else ''}]" if (st != "upcoming" or due_txt) else ""
+        meta_bits: list[str] = []
+        if repeat == "daily":
+            meta_bits.append(f"daily {time_range}".strip())
+        elif end_min is not None and time_range:
+            meta_bits.append(time_range)
+        if due_txt:
+            meta_bits.append(due_txt)
+        tag = f" [{st.upper().replace('_', ' ')}{', ' + ', '.join(meta_bits) if meta_bits else ''}]" if (st != "upcoming" or meta_bits) else ""
         active_obs.append(f"- {label}{tag}{note}")
     if active_obs:
         tail_parts.append(
@@ -862,6 +962,8 @@ def build_updater_messages(
             "title": ob.get("title"),
             "due_day": ob.get("due_day"),
             "due_minutes": ob.get("due_minutes"),
+            "end_minutes": ob.get("end_minutes"),
+            "repeat": _normalize_repeat(ob.get("repeat")),
             "status": ob.get("status"),
             "kind": ob.get("kind"),
         }
@@ -908,8 +1010,8 @@ def build_updater_messages(
         "   - On Turn 1 (`current_clock=UNSET`), you MUST infer `set_day` (int>=1) and `set_minutes` (0-1439) from scene cues! E.g. 'night', 'after dark', 'wine', 'dinner', 'bedtime', 'work tomorrow' -> 1200-1380 (20:00-23:00); 'sunrise', 'breakfast', 'morning class' -> 420-570 (07:00-09:30); 'afternoon' -> 780-960. Do NOT default to 09:00 for evening/night scenes.\n"
         "   - Leave `weather`, `location`, `date_label` empty `\"\"` if not stated (never write 'unknown' or 'n/a').\n"
         "   - Set `world_note` concisely only when time affects the world (e.g. 'Morning lecture starts soon', 'Market closing in 20m', 'Night watch rotating').\n"
-        "2. OBLIGATIONS (natural routines/deadlines): Track real commitments mentioned or implied — e.g. 'work tomorrow at 7am' -> `due_day=2, due_minutes=420`, 'moving in tomorrow' -> `due_day=2`, 'class at 9' -> `due_minutes=540`. Keep active if skipped/delayed so lateness causes natural consequences.\n"
-        "   - `due_minutes` is minutes since midnight (07:00 = 420, 09:00 = 540, 21:30 = 1290).\n"
+        "2. OBLIGATIONS (natural routines/deadlines): Track real commitments mentioned or implied — e.g. 'work tomorrow at 7am' -> `due_day=2, due_minutes=420`, 'work every day 9-5' -> `due_day=1, due_minutes=540, end_minutes=1020, repeat=\"daily\"`, 'moving in tomorrow' -> `due_day=2`, 'class at 9' -> `due_minutes=540`. Keep active if skipped/delayed so lateness causes natural consequences.\n"
+        "   - `due_minutes` / `end_minutes` are minutes since midnight (07:00 = 420, 09:00 = 540, 17:00 = 1020, 21:30 = 1290). Leave `end_minutes: null` for point-in-time events and `repeat: \"\"` for one-offs.\n"
         "3. PLAYER: Keep light-touch & genre-agnostic. Only fill fields that are actually notable right now (omit generic fluff).\n"
         "4. CHARACTERS (Inner Self++): Track named NPCs (never the protagonist). Record `voice` (1 short line), `goal`, `mood`, private `thought`, `relationship` to protagonist, `knows` vs `does_not_know` (enforce anti-omniscience!), `present` (true/false), `location`, `offscreen_status`, and brief `memory_add` (1 crisp NEW fact only; leave empty if nothing meaningfully new happened). Do NOT repeat facts already in `knows` or prior memories. Use `op`: `upsert`, `rename` (with `old_name`), or `delete`.\n"
         "5. FACTS: Add ONLY settled hard truths (deaths, unique item ownership, revealed secrets, major status changes). Remove invalidated ones via `facts_remove`.\n"
@@ -922,7 +1024,7 @@ def build_updater_messages(
         '{"time":{"delta_minutes":3,"reason":"brief conversation","set_day":null,"set_minutes":null,'
         '"date_label":"","weather":"","location":"","world_note":""},'
         '"obligations_upsert":[{"id":"","title":"","kind":"routine|appointment|duty|deadline|promise",'
-        '"due_day":1,"due_minutes":540,"due_label":"","status":"upcoming|due_now|late|missed|done|cancelled","note":""}],'
+        '"due_day":1,"due_minutes":540,"end_minutes":null,"repeat":"|daily","due_label":"","status":"upcoming|due_now|late|missed|done|cancelled","note":""}],'
         '"player":{"attire":"","condition":"","carrying":[],"focus":""},'
         '"characters":[{"op":"upsert|rename|delete","old_name":"","name":"","aliases":[],"role":"","voice":"",'
         '"goal":"","mood":"","thought":"","relationship":"","knows_add":[],"does_not_know_add":[],'
@@ -1086,15 +1188,15 @@ def apply_updater_delta(
                     "title": title or ob_id,
                     "kind": kind,
                     "due_day": item.get("due_day") if isinstance(item.get("due_day"), int) else None,
-                    "due_minutes": (
-                        item.get("due_minutes")
-                        if isinstance(item.get("due_minutes"), int) and 0 <= item["due_minutes"] < 1440
-                        else None
-                    ),
+                    "due_minutes": _parse_minutes(item.get("due_minutes")),
+                    "end_minutes": _parse_minutes(item.get("end_minutes")),
+                    "repeat": _normalize_repeat(item.get("repeat")),
                     "due_label": _clean_str(item.get("due_label"), 60),
                     "status": status,
                     "note": _clean_str(item.get("note"), 140),
                 }
+                if status == "done":
+                    new_ob["done_day"] = day
                 obs.append(new_ob)
                 changes.append(f"ob:{new_ob['title']}")
             else:
@@ -1102,20 +1204,36 @@ def apply_updater_delta(
                     existing["title"] = title
                 if isinstance(item.get("due_day"), int):
                     existing["due_day"] = item["due_day"]
-                if isinstance(item.get("due_minutes"), int) and 0 <= item["due_minutes"] < 1440:
+                if _parse_minutes(item.get("due_minutes")) is not None:
                     existing["due_minutes"] = item["due_minutes"]
+                if "end_minutes" in item:
+                    parsed_end = _parse_minutes(item.get("end_minutes"))
+                    if parsed_end is not None:
+                        existing["end_minutes"] = parsed_end
+                    elif item.get("end_minutes") is None and not _normalize_repeat(existing.get("repeat")):
+                        existing["end_minutes"] = None
+                if "repeat" in item and item.get("repeat"):
+                    existing["repeat"] = _normalize_repeat(item.get("repeat"))
                 if item.get("due_label"):
                     existing["due_label"] = _clean_str(item.get("due_label"), 60)
                 if item.get("note"):
                     existing["note"] = _clean_str(item.get("note"), 140)
-                if status in ("done", "cancelled"):
-                    existing["status"] = status
+                if status == "done":
+                    existing["status"] = "done"
+                    existing["done_day"] = day
+                elif status == "cancelled":
+                    existing["status"] = "cancelled"
+                    existing.pop("done_day", None)
                 elif existing.get("status") not in ("done", "cancelled"):
                     existing["status"] = status
         if len(obs) > _MAX_OBLIGATIONS:
-            # Drop oldest completed/cancelled first
-            active = [o for o in obs if o.get("status") not in ("done", "cancelled")]
-            done = [o for o in obs if o.get("status") in ("done", "cancelled")]
+            # Drop oldest completed/cancelled one-offs first; preserve daily routines.
+            active = [
+                o for o in obs
+                if o.get("status") not in ("done", "cancelled")
+                or (_normalize_repeat(o.get("repeat")) == "daily" and o.get("status") != "cancelled")
+            ]
+            done = [o for o in obs if o not in active]
             ch["obligations"] = (done[-8:] + active)[-_MAX_OBLIGATIONS:]
     refresh_obligation_statuses(ch["obligations"], day, minutes)
 
@@ -1427,7 +1545,12 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
             for ob in ch["obligations"]:
                 if ob.get("id") == oid:
                     ob["status"] = st
+                    if st == "done":
+                        ob["done_day"] = clock["day"]
+                    else:
+                        ob.pop("done_day", None)
                     break
+            refresh_obligation_statuses(ch["obligations"], clock["day"], clock["minutes"])
 
     if isinstance(patch.get("obligation_delete"), str):
         oid = patch["obligation_delete"]
@@ -1444,17 +1567,47 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                 "id": uuid.uuid4().hex[:8],
                 "title": title,
                 "kind": kind,
-                "due_day": item.get("due_day") if isinstance(item.get("due_day"), int) else clock["day"],
-                "due_minutes": (
-                    item.get("due_minutes")
-                    if isinstance(item.get("due_minutes"), int) and 0 <= item["due_minutes"] < 1440
-                    else None
-                ),
+                "due_day": item.get("due_day") if isinstance(item.get("due_day"), int) and not isinstance(item.get("due_day"), bool) else clock["day"],
+                "due_minutes": _parse_minutes(item.get("due_minutes")),
+                "end_minutes": _parse_minutes(item.get("end_minutes")),
+                "repeat": _normalize_repeat(item.get("repeat")),
                 "due_label": _clean_str(item.get("due_label"), 60),
                 "status": "upcoming",
                 "note": _clean_str(item.get("note"), 140),
             })
             refresh_obligation_statuses(ch["obligations"], clock["day"], clock["minutes"])
+
+    if isinstance(patch.get("obligation_update"), dict):
+        item = patch["obligation_update"]
+        oid = str(item.get("id") or "")
+        for ob in ch["obligations"]:
+            if ob.get("id") != oid:
+                continue
+            if "title" in item:
+                title = _clean_str(item.get("title"), 100)
+                if title:
+                    ob["title"] = title
+            if "kind" in item:
+                kind = str(item.get("kind") or "routine").strip().lower()
+                if kind in _VALID_OBLIGATION_KINDS:
+                    ob["kind"] = kind
+            if "due_day" in item and isinstance(item.get("due_day"), int) and not isinstance(item.get("due_day"), bool):
+                ob["due_day"] = max(1, item["due_day"])
+            if "due_minutes" in item:
+                ob["due_minutes"] = _parse_minutes(item.get("due_minutes"))
+            if "end_minutes" in item:
+                ob["end_minutes"] = _parse_minutes(item.get("end_minutes"))
+            if "repeat" in item:
+                ob["repeat"] = _normalize_repeat(item.get("repeat"))
+            if "due_label" in item:
+                ob["due_label"] = _clean_str(item.get("due_label"), 60)
+            if "note" in item:
+                ob["note"] = _clean_str(item.get("note"), 140)
+            if ob.get("status") != "cancelled":
+                ob["status"] = "upcoming"
+                ob.pop("done_day", None)
+            refresh_obligation_statuses(ch["obligations"], clock["day"], clock["minutes"])
+            break
 
     if isinstance(patch.get("fact_add"), str):
         f = _clean_str(patch["fact_add"], 180)
@@ -1555,10 +1708,16 @@ def build_chronicle_summary(story: Any, *, include_spoilers: bool | None = None)
     obs_out = []
     for ob in ch["obligations"]:
         entry = dict(ob)
-        if isinstance(ob.get("due_day"), int) and isinstance(ob.get("due_minutes"), int):
-            entry["relative"] = format_relative_delta(_total_minutes(ob["due_day"], ob["due_minutes"]) - now_t)
+        repeat = _normalize_repeat(ob.get("repeat"))
+        entry["repeat"] = repeat
+        entry["time_range"] = _format_obligation_time_range(ob)
+        entry["relative"] = _format_obligation_relative(ob, now_t)
+        due_min = _parse_minutes(ob.get("due_minutes"))
+        if repeat == "daily" and ob.get("status") == "done":
+            next_day = max(day + 1, _safe_int(ob.get("done_day"), day) + 1)
+            entry["next_label"] = f"next D{next_day} {format_hhmm(due_min)}" if due_min is not None else f"next D{next_day}"
         else:
-            entry["relative"] = ob.get("due_label", "")
+            entry["next_label"] = ""
         obs_out.append(entry)
 
     chars_out = []

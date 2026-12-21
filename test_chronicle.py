@@ -72,6 +72,72 @@ class TestChronicleCore(unittest.TestCase):
         self.assertEqual(ch["clock"]["day"], 2)
         self.assertEqual(ch["obligations"][0]["status"], "missed")
 
+    def test_daily_time_range_routine_rollover_and_update(self) -> None:
+        st = self._make_story()
+        chronicle.apply_manual_override(
+            st,
+            {
+                "clock": {"day": 1, "minutes": 480},  # D1 08:00
+                "obligation_add": {
+                    "title": "Work",
+                    "kind": "routine",
+                    "due_day": 1,
+                    "due_minutes": 540,   # 09:00
+                    "end_minutes": 1020,  # 17:00
+                    "repeat": "everyday",
+                },
+            },
+        )
+        ui = chronicle.build_chronicle_summary(st)
+        ob = ui["obligations"][0]
+        self.assertEqual(ob["repeat"], "daily")
+        self.assertEqual(ob["status"], "upcoming")
+        self.assertEqual(ob["time_range"], "09:00–17:00")
+        self.assertIn("daily 09:00–17:00", chronicle.build_prompt_blocks(st)["volatile_tail"])
+
+        # Mid-shift (D1 11:00) -> active (due_now) with ends-in label
+        chronicle.apply_manual_override(st, {"clock": {"day": 1, "minutes": 660}})
+        ui = chronicle.build_chronicle_summary(st)
+        self.assertEqual(ui["obligations"][0]["status"], "due_now")
+        self.assertEqual(ui["obligations"][0]["relative"], "ends in 6h")
+
+        # Past end (D1 18:00) -> late
+        chronicle.apply_manual_override(st, {"clock": {"day": 1, "minutes": 1080}})
+        self.assertEqual(chronicle.build_chronicle_summary(st)["obligations"][0]["status"], "late")
+
+        # Next morning without marking done (D2 07:00) -> rolls over to D2 upcoming
+        chronicle.apply_manual_override(st, {"clock": {"day": 2, "minutes": 420}})
+        ui = chronicle.build_chronicle_summary(st)
+        self.assertEqual(ui["obligations"][0]["due_day"], 2)
+        self.assertEqual(ui["obligations"][0]["status"], "upcoming")
+        self.assertEqual(ui["obligations"][0]["relative"], "in 2h")
+
+        # Mark done on D2 -> stays done on D2 with next_label, resets on D3
+        oid = ui["obligations"][0]["id"]
+        chronicle.apply_manual_override(st, {"obligation_status": {"id": oid, "status": "done"}})
+        ui = chronicle.build_chronicle_summary(st)
+        self.assertEqual(ui["obligations"][0]["status"], "done")
+        self.assertEqual(ui["obligations"][0]["next_label"], "next D3 09:00")
+        chronicle.apply_manual_override(st, {"clock": {"day": 3, "minutes": 510}})  # D3 08:30
+        ui = chronicle.build_chronicle_summary(st)
+        self.assertEqual(ui["obligations"][0]["due_day"], 3)
+        self.assertEqual(ui["obligations"][0]["status"], "upcoming")
+
+        # Edit to overnight shift 22:00–06:00 and verify active across midnight
+        chronicle.apply_manual_override(
+            st,
+            {"obligation_update": {"id": oid, "due_day": 3, "due_minutes": 1320, "end_minutes": 360, "repeat": "daily"}},
+        )
+        chronicle.apply_manual_override(st, {"clock": {"day": 4, "minutes": 120}})  # D4 02:00
+        ui = chronicle.build_chronicle_summary(st)
+        self.assertEqual(ui["obligations"][0]["due_day"], 3)
+        self.assertEqual(ui["obligations"][0]["status"], "due_now")
+        self.assertEqual(ui["obligations"][0]["relative"], "ends in 4h")
+        chronicle.apply_manual_override(st, {"clock": {"day": 4, "minutes": 600}})  # D4 10:00 (> 06:00+3h)
+        ui = chronicle.build_chronicle_summary(st)
+        self.assertEqual(ui["obligations"][0]["due_day"], 4)
+        self.assertEqual(ui["obligations"][0]["status"], "upcoming")
+
     def test_inner_self_characters_ops_and_anti_omniscience(self) -> None:
         st = self._make_story(name="Maya")
         chronicle.apply_updater_delta(

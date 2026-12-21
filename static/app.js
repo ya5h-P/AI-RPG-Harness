@@ -1681,7 +1681,7 @@
         continue;
       }
 
-      const el = document.createElement("span");
+      const el = document.createElement(isEditing ? "div" : "span");
       el.className =
         `segment segment-inline kind-${seg.kind}` +
         (isEditing ? " segment-editing" : "") +
@@ -1783,6 +1783,23 @@
     updateControlsState();
     if (editingEl) {
       editingEl.focus({ preventScroll: true });
+      const sel = window.getSelection();
+      if (sel && (sel.rangeCount === 0 || !editingEl.contains(sel.getRangeAt(0).startContainer))) {
+        const range = document.createRange();
+        const startNode = editingEl.firstChild && editingEl.firstChild.nodeType === Node.TEXT_NODE
+          ? editingEl.firstChild
+          : editingEl;
+        range.setStart(startNode, 0);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      if (sel && sel.rangeCount > 0) {
+        const activeRange = sel.getRangeAt(0);
+        if (editingEl.contains(activeRange.startContainer)) {
+          state.inlineEditRange = activeRange.cloneRange();
+        }
+      }
     }
   }
 
@@ -6825,12 +6842,17 @@
   }
 
   function _parseHHMMToMinutes(val) {
-    const m = String(val || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+    const m = String(val || "").trim().match(/^(\d{1,2})(?::(\d{2}))?$/);
     if (!m) return null;
     const h = Number(m[1]);
-    const min = Number(m[2]);
+    const min = m[2] !== undefined ? Number(m[2]) : 0;
     if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) return null;
     return h * 60 + min;
+  }
+
+  function _formatMinutesToHHMM(mins) {
+    if (typeof mins !== "number" || !Number.isInteger(mins) || mins < 0 || mins > 1439) return "";
+    return `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
   }
 
   function renderChronicleDrawer() {
@@ -6932,6 +6954,10 @@
       const obCard = makeEl("div", "chronicle-card");
       obCard.appendChild(makeEl("div", "chronicle-card-title", "Obligations & Routines"));
       const obs = Array.isArray(ch.obligations) ? ch.obligations : [];
+      const editingOb = state.chronicleEditingObId
+        ? obs.find((o) => o.id === state.chronicleEditingObId) || null
+        : null;
+      if (state.chronicleEditingObId && !editingOb) state.chronicleEditingObId = null;
       if (!obs.length) {
         obCard.appendChild(makeEl("div", "chronicle-muted", "No active obligations yet."));
       } else {
@@ -6942,7 +6968,13 @@
           h.appendChild(makeEl("span", "", ob.title));
           h.appendChild(makeEl("span", `chronicle-badge ${ob.status || ""}`, (ob.status || "upcoming").replace("_", " ")));
           item.appendChild(h);
-          const sub = [ob.kind, ob.relative, ob.note].filter(Boolean).join(" · ");
+          const sub = [
+            ob.kind,
+            ob.repeat === "daily" ? "daily" : "",
+            ob.time_range || "",
+            ob.status === "done" && ob.next_label ? ob.next_label : ob.relative,
+            ob.note,
+          ].filter(Boolean).join(" · ");
           if (sub) item.appendChild(makeEl("div", "chronicle-muted", sub));
           const acts = makeEl("div", "chronicle-row");
           if (ob.status !== "done" && ob.status !== "cancelled") {
@@ -6950,10 +6982,25 @@
             doneBtn.type = "button";
             doneBtn.addEventListener("click", () => patchChronicle({ obligation_status: { id: ob.id, status: "done" } }));
             acts.appendChild(doneBtn);
+          } else if (ob.status === "done" && ob.repeat === "daily") {
+            const reopenBtn = makeEl("button", "ghost-btn small-btn", "Reopen");
+            reopenBtn.type = "button";
+            reopenBtn.addEventListener("click", () => patchChronicle({ obligation_status: { id: ob.id, status: "upcoming" } }));
+            acts.appendChild(reopenBtn);
           }
+          const editBtn = makeEl("button", "ghost-btn small-btn", "Edit");
+          editBtn.type = "button";
+          editBtn.addEventListener("click", () => {
+            state.chronicleEditingObId = ob.id;
+            renderChronicleDrawer();
+          });
+          acts.appendChild(editBtn);
           const delBtn = makeEl("button", "ghost-btn small-btn", "Delete");
           delBtn.type = "button";
-          delBtn.addEventListener("click", () => patchChronicle({ obligation_delete: ob.id }));
+          delBtn.addEventListener("click", () => {
+            if (state.chronicleEditingObId === ob.id) state.chronicleEditingObId = null;
+            patchChronicle({ obligation_delete: ob.id });
+          });
           acts.appendChild(delBtn);
           item.appendChild(acts);
           list.appendChild(item);
@@ -6961,25 +7008,78 @@
         obCard.appendChild(list);
       }
       const addTitle = document.createElement("input");
-      addTitle.type = "text"; addTitle.placeholder = "Add obligation (e.g. Morning lecture)";
-      const addGrid = makeEl("div", "chronicle-grid-2");
+      addTitle.type = "text";
+      addTitle.placeholder = "Add obligation (e.g. Work)";
+      addTitle.value = editingOb ? (editingOb.title || "") : "";
+      const metaGrid = makeEl("div", "chronicle-grid-2");
       const addDay = document.createElement("input");
-      addDay.type = "number"; addDay.min = "1"; addDay.value = String(clk.day || 1);
+      addDay.type = "number";
+      addDay.min = "1";
+      addDay.value = String(editingOb?.due_day || clk.day || 1);
+      const addRepeat = document.createElement("select");
+      for (const [val, label] of [["", "Once"], ["daily", "Every day"]]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        addRepeat.appendChild(opt);
+      }
+      addRepeat.value = editingOb?.repeat === "daily" ? "daily" : "";
+      metaGrid.append(mkField("Due Day", addDay), mkField("Repeat", addRepeat));
+      const timeGrid = makeEl("div", "chronicle-grid-2");
       const addTime = document.createElement("input");
-      addTime.type = "text"; addTime.placeholder = "09:00"; addTime.value = "09:00";
-      addGrid.append(mkField("Due Day", addDay), mkField("Due HH:MM", addTime));
-      obCard.append(mkField("New Obligation", addTitle), addGrid);
-      const addObBtn = makeEl("button", "secondary-btn small-btn", "Add Obligation");
+      addTime.type = "text";
+      addTime.placeholder = "09:00 or 9-17";
+      addTime.value = editingOb ? _formatMinutesToHHMM(editingOb.due_minutes) : "09:00";
+      const addEndTime = document.createElement("input");
+      addEndTime.type = "text";
+      addEndTime.placeholder = "17:00 (optional)";
+      addEndTime.value = editingOb ? _formatMinutesToHHMM(editingOb.end_minutes) : "";
+      timeGrid.append(mkField("Start", addTime), mkField("End", addEndTime));
+      obCard.append(mkField(editingOb ? "Edit Obligation" : "New Obligation", addTitle), metaGrid, timeGrid);
+      const obBtnRow = makeEl("div", "chronicle-row");
+      const addObBtn = makeEl("button", "secondary-btn small-btn", editingOb ? "Save Obligation" : "Add Obligation");
       addObBtn.type = "button";
       addObBtn.addEventListener("click", () => {
         const title = addTitle.value.trim();
         if (!title) return;
-        const mins = _parseHHMMToMinutes(addTime.value);
-        const ob = { title, kind: "routine", due_day: Math.max(1, parseInt(addDay.value, 10) || 1) };
-        if (mins !== null) ob.due_minutes = mins;
-        patchChronicle({ obligation_add: ob });
+        let rawStart = addTime.value.trim();
+        let rawEnd = addEndTime.value.trim();
+        if (!rawEnd && /[-–]/.test(rawStart)) {
+          const parts = rawStart.split(/\s*[-–]\s*/);
+          if (parts.length === 2) {
+            rawStart = parts[0];
+            rawEnd = parts[1];
+          }
+        }
+        const mins = rawStart ? _parseHHMMToMinutes(rawStart) : null;
+        const endMins = rawEnd ? _parseHHMMToMinutes(rawEnd) : null;
+        const ob = {
+          title,
+          kind: editingOb?.kind || "routine",
+          due_day: Math.max(1, parseInt(addDay.value, 10) || 1),
+          repeat: addRepeat.value,
+          due_minutes: mins,
+          end_minutes: endMins,
+        };
+        if (editingOb) {
+          ob.id = editingOb.id;
+          state.chronicleEditingObId = null;
+          patchChronicle({ obligation_update: ob });
+        } else {
+          patchChronicle({ obligation_add: ob });
+        }
       });
-      obCard.appendChild(addObBtn);
+      obBtnRow.appendChild(addObBtn);
+      if (editingOb) {
+        const cancelObBtn = makeEl("button", "ghost-btn small-btn", "Cancel");
+        cancelObBtn.type = "button";
+        cancelObBtn.addEventListener("click", () => {
+          state.chronicleEditingObId = null;
+          renderChronicleDrawer();
+        });
+        obBtnRow.appendChild(cancelObBtn);
+      }
+      obCard.appendChild(obBtnRow);
       pane.appendChild(obCard);
 
       // Protagonist snapshot (only if populated)
