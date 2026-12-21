@@ -67,6 +67,7 @@ def build_scenario_summary(data: dict[str, Any]) -> dict[str, Any]:
         "id": str(data.get("id") or ""),
         "name": str(data.get("name") or ""),
         "scenario_type": str(data.get("scenario_type") or "story"),
+        "play_style": "screenplay" if str(data.get("play_style") or "").strip().lower() == "screenplay" else "prose",
         "description": raw_desc[:_SUMMARY_DESC_LIMIT],
         "opening": raw_opening[:_SUMMARY_OPENING_LIMIT],
         "tags": [str(t) for t in raw_tags if t],

@@ -25,6 +25,8 @@ from typing import Any
 
 from harness import (
     DEFAULT_AI_INSTRUCTIONS,
+    DEFAULT_SCREENPLAY_AI_INSTRUCTIONS,
+    SCREENPLAY_TOOLS,
     MemoryItem,
     Scenario,
     Script,
@@ -47,6 +49,7 @@ from harness import (
     delete_segment_by_id,
     delete_story,
     detect_attached_scripts,
+    detect_screenplay_tool_loop,
     ensure_community_script,
     ensure_scenarios_dir,
     erase_last_segment,
@@ -56,6 +59,7 @@ from harness import (
     export_story_cards_aidungeon,
     fetch_aidungeon_url_payload,
     format_player_text,
+    format_screenplay_tool_calls,
     get_scenario_lock,
     get_script_lock,
     import_aidungeon_json,
@@ -70,6 +74,7 @@ from harness import (
     load_scenario,
     load_script,
     load_story,
+    normalize_play_style,
     load_tag_library,
     merge_story_settings,
     normalize_scenario_tags,
@@ -394,6 +399,8 @@ def _build_chat_payload(
     available_context_tokens: int | None = None,
     exact_max_tokens: bool = False,
     reasoning_budget_tokens: int | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     effort = (reasoning_effort or ("medium" if enable_thinking else "off")).strip().lower()
     if effort not in _VALID_EFFORT_LEVELS:
@@ -455,6 +462,10 @@ def _build_chat_payload(
                 payload["enable_thinking"] = True
             else:
                 payload["reasoning_effort"] = effort
+    if tools:
+        payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
     return payload
 
 
@@ -1242,6 +1253,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 {
                     "scenarios": list_scenario_summaries(),
                     "default_ai_instructions": DEFAULT_AI_INSTRUCTIONS,
+                    "default_screenplay_ai_instructions": DEFAULT_SCREENPLAY_AI_INSTRUCTIONS,
                 },
             )
             return
@@ -1600,6 +1612,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 authors_note=str(body.get("authors_note") or ""),
                 third_person=bool(body.get("third_person", False)),
                 character_name=str(body.get("character_name") or ""),
+                play_style=normalize_play_style(body.get("play_style")),
                 tags=body.get("tags") if isinstance(body.get("tags"), (list, str)) else None,
                 story_cards=body.get("story_cards") if isinstance(body.get("story_cards"), list) else None,
                 builtin_script=body.get("builtin_script") if isinstance(body.get("builtin_script"), dict) else None,
@@ -1639,6 +1652,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     enable_inner_self=bool(body.get("enable_inner_self", False)),
                     enable_auto_cards=bool(body.get("enable_auto_cards", False)),
                     attached_scripts=body.get("attached_scripts") if isinstance(body.get("attached_scripts"), list) else None,
+                    play_style=str(body["play_style"]) if "play_style" in body and body.get("play_style") is not None else None,
                 )
             except ValueError as e:
                 self._send_error_json(400, str(e))
@@ -1842,6 +1856,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     sc.third_person = bool(body["third_person"])
                 if "character_name" in body:
                     sc.character_name = str(body["character_name"]).strip()
+                if "play_style" in body:
+                    sc.play_style = normalize_play_style(body["play_style"])
                 if "tags" in body:
                     sc.tags = normalize_scenario_tags(body["tags"])
                 if "story_cards" in body and isinstance(body["story_cards"], list):
@@ -1887,6 +1903,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     story.third_person = bool(body["third_person"])
                 if "character_name" in body:
                     story.character_name = str(body["character_name"]).strip()
+                if "play_style" in body:
+                    story.play_style = normalize_play_style(body["play_style"])
                 if "story_cards" in body and isinstance(body["story_cards"], list):
                     story.story_cards = [StoryCard.from_dict(c) for c in body["story_cards"]]
                 if "builtin_script" in body and isinstance(body["builtin_script"], dict):
@@ -2156,8 +2174,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return
         mode = str(body.get("mode") or "")
         raw_text = str(body.get("text") or "")
-        if mode not in ("say", "do", "story"):
-            self._send_error_json(400, "Mode must be one of: say, do, story")
+        dialogue_character = str(body.get("character") or "")
+        dialogue_parenthetical = str(body.get("parenthetical") or "")
+        if mode not in ("say", "do", "story", "action", "dialogue", "dialogue_character", "dialogue_parenthetical"):
+            self._send_error_json(
+                400,
+                "Mode must be one of: say, do, story, action, dialogue, dialogue_character, dialogue_parenthetical",
+            )
             return
         if not raw_text.strip():
             self._send_error_json(400, "Text cannot be empty")
@@ -2171,11 +2194,23 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(404, "Story not found")
                 return
             self._dismiss_prior_script_message(story)
+            last_kind = story.segments[-1].kind if story.segments else ""
+            if story.play_style == "screenplay":
+                if last_kind == "dialogue_parenthetical" and mode != "dialogue":
+                    self._send_error_json(400, "Add a Dialogue line next (or Erase the pending parenthetical)")
+                    return
+                if last_kind == "dialogue_character" and mode not in ("dialogue_parenthetical", "dialogue"):
+                    self._send_error_json(400, "Add a Parenthetical or Dialogue line next (or Erase the pending character cue)")
+                    return
+            has_preceding_cue = last_kind in ("dialogue_character", "dialogue_parenthetical")
             formatted = format_player_text(
                 mode,
                 raw_text,
                 third_person=story.third_person,
                 character_name=story.character_name,
+                dialogue_character=dialogue_character,
+                dialogue_parenthetical=dialogue_parenthetical,
+                has_preceding_cue=has_preceding_cue,
             )
             hook_res = run_story_scripts(story, "input", formatted)
             mod_text = hook_res.get("text")
@@ -2345,6 +2380,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         try:
             mode = body.get("mode")
             raw_text = str(body.get("text") or "")
+            dialogue_character = str(body.get("character") or "")
+            dialogue_parenthetical = str(body.get("parenthetical") or "")
             retry = bool(body.get("retry", False))
             retry_instructions = str(body.get("retry_instructions") or "").strip()
 
@@ -2359,11 +2396,20 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 popped_retry_seg: Segment | None = None
                 input_stopped = False
                 guide_text = ""
+                action_directive = ""
                 previous_draft = ""
                 prior_variants: list[str] = []
-                if mode is not None and mode not in ("say", "do", "story", "guide"):
-                    self._send_error_json(400, "Mode must be one of: say, do, story, guide")
+                if mode is not None and mode not in ("say", "do", "story", "guide", "action", "dialogue"):
+                    self._send_error_json(400, "Mode must be one of: say, do, story, guide, action, dialogue")
                     return
+                if story.play_style == "screenplay" and mode == "guide":
+                    self._send_error_json(400, "Guide mode is not available in screenplay play style")
+                    return
+                if story.play_style == "screenplay" and mode is None and not retry:
+                    last_kind = story.segments[-1].kind if story.segments else ""
+                    if last_kind in ("dialogue_character", "dialogue_parenthetical"):
+                        self._send_error_json(400, "Finish or erase the pending dialogue cue before continuing")
+                        return
                 if mode is not None and raw_text.strip():
                     if mode == "guide":
                         hook_res = run_story_scripts(story, "input", raw_text.strip())
@@ -2374,16 +2420,31 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                             mod_guide = hook_res.get("text")
                             guide_text = (raw_text if mod_guide is None else str(mod_guide)).strip()
                     else:
+                        last_kind = story.segments[-1].kind if story.segments else ""
+                        if story.play_style == "screenplay":
+                            if last_kind == "dialogue_parenthetical" and mode != "dialogue":
+                                self._send_error_json(400, "Add a Dialogue line next (or Erase the pending parenthetical)")
+                                return
+                            if last_kind == "dialogue_character" and mode not in ("dialogue_parenthetical", "dialogue"):
+                                self._send_error_json(400, "Add a Parenthetical or Dialogue line next (or Erase the pending character cue)")
+                                return
+                        has_preceding_cue = last_kind in ("dialogue_character", "dialogue_parenthetical")
                         formatted = format_player_text(
                             str(mode),
                             raw_text,
                             third_person=story.third_person,
                             character_name=story.character_name,
+                            dialogue_character=dialogue_character,
+                            dialogue_parenthetical=dialogue_parenthetical,
+                            has_preceding_cue=has_preceding_cue,
                         )
                         hook_res = run_story_scripts(story, "input", formatted)
                         mod_text = hook_res.get("text")
                         if hook_res.get("stop") or mod_text is None or not str(mod_text).strip():
                             input_stopped = True
+                            save_story(story)
+                        elif story.play_style == "screenplay" and mode == "action":
+                            action_directive = str(mod_text).strip()
                             save_story(story)
                         else:
                             push_undo_snapshot(story)
@@ -2400,6 +2461,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     _bump_chronicle_epoch(story_id)
                     popped_retry_seg = story.segments.pop()
                     chronicle.rewind_for_removed_segments(story, [popped_retry_seg.id])
+                    if story.play_style == "screenplay" and popped_retry_seg.raw_input.strip():
+                        action_directive = popped_retry_seg.raw_input.strip()
                     previous_draft = popped_retry_seg.text
                     prior_variants = (
                         list(popped_retry_seg.variants)
@@ -2434,6 +2497,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         apply_context_scripts=True,
                         bump_memory_uses=False,
                         guide_text=guide_text,
+                        action_directive=action_directive,
                         retry_instructions=retry_instructions,
                         previous_draft=previous_draft,
                         max_context_limit=max_ctx,
@@ -2457,6 +2521,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         "reserved_response_tokens": plan.get("reserved_response_tokens", settings.max_tokens),
                         "messages": messages,
                         "guide_text": guide_text,
+                        "action_directive": action_directive,
                         "retry_instructions": retry_instructions,
                         "removed_context": [],
                         "captured_at": time.time(),
@@ -2490,6 +2555,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     "user_seg": user_seg,
                     "retry": retry,
                     "guide_text": guide_text,
+                    "action_directive": action_directive,
                     "prior_variants": prior_variants,
                     "used_memory_ids": used_memory_ids,
                     "replaced_wholesale": replaced_wholesale,
@@ -2521,6 +2587,7 @@ def _run_generation_job(
     replaced_wholesale: bool = False,
     has_inline_script_prefix: bool = False,
     popped_retry_seg: Segment | None = None,
+    action_directive: str = "",
 ) -> None:
     """Execute one LLM generation in the background, decoupled from client socket lifetime."""
     story_id = job.story_id
@@ -2558,6 +2625,7 @@ def _run_generation_job(
             user_seg is None
             and not retry
             and not guide_text.strip()
+            and not action_directive.strip()
         )
         is_continue_ai = (
             is_continue
@@ -2578,8 +2646,14 @@ def _run_generation_job(
         streamed_parts: list[str] = []
         collected_chars = 0
         collected_reasoning: list[str] = []
+        collected_tool_calls: dict[int, dict[str, Any]] = {}
+        last_tool_preview = ""
+        use_screenplay_tools = story.play_style == "screenplay" and not replaced_wholesale
         finish_reason: str | None = None
         cancelled = False
+
+        def _ordered_tool_calls() -> list[dict[str, Any]]:
+            return [collected_tool_calls[k] for k in sorted(collected_tool_calls)]
 
         def _flush_continue_prefix() -> None:
             nonlocal prefix_flushed, collected_tokens, pre_removed_sentences
@@ -2604,6 +2678,7 @@ def _run_generation_job(
             turn_payload: dict[str, Any],
             *,
             max_content_tokens: int | None = None,
+            max_output_words: int | None = None,
             defer_count_until_prefix_closed: bool = False,
         ) -> tuple[bool, str | None, bool]:
             """Stream one /chat/completions turn, returning (ok, finish_reason, cancelled)."""
@@ -2698,8 +2773,46 @@ def _run_generation_job(
                                 elif not collected_reasoning:
                                     usage_content_tokens = int(comp_tok)
 
+                        tc_deltas = delta.get("tool_calls")
+                        if isinstance(tc_deltas, list) and tc_deltas:
+                            for tc in tc_deltas:
+                                if not isinstance(tc, dict):
+                                    continue
+                                idx = tc.get("index")
+                                if not isinstance(idx, int):
+                                    idx = 0
+                                entry = collected_tool_calls.setdefault(
+                                    idx,
+                                    {
+                                        "id": str(tc.get("id") or f"call_{idx}"),
+                                        "type": "function",
+                                        "function": {"name": "", "arguments": ""},
+                                    },
+                                )
+                                if tc.get("id"):
+                                    entry["id"] = str(tc["id"])
+                                fn = tc.get("function")
+                                if isinstance(fn, dict):
+                                    if fn.get("name"):
+                                        entry["function"]["name"] += str(fn["name"])
+                                    if fn.get("arguments"):
+                                        entry["function"]["arguments"] += str(fn["arguments"])
+                            if use_screenplay_tools:
+                                nonlocal last_tool_preview
+                                ordered = _ordered_tool_calls()
+                                preview = format_screenplay_tool_calls(ordered)
+                                if preview and preview != last_tool_preview:
+                                    last_tool_preview = preview
+                                    job.emit("text_replace", {"text": preview})
+                                    if max_output_words is not None and max_output_words > 0:
+                                        if len(preview.split()) >= max_output_words:
+                                            return True, "length", False
+                                if detect_screenplay_tool_loop(ordered):
+                                    return True, "stop", False
+                            continue
+
                         tok = delta.get("content")
-                        if tok:
+                        if tok and not use_screenplay_tools and not collected_tool_calls:
                             collected_tokens.append(tok)
                             collected_chars += len(tok)
                             if not prefix_mode_decided:
@@ -2744,7 +2857,12 @@ def _run_generation_job(
                             else:
                                 streamed_parts.append(tok)
                                 job.emit("token", {"token": tok})
-                            if max_content_tokens is not None and max_content_tokens > 0 and not in_script_prefix:
+                            if (
+                                not use_screenplay_tools
+                                and max_content_tokens is not None
+                                and max_content_tokens > 0
+                                and not in_script_prefix
+                            ):
                                 est_tokens = max(1, (content_chars_seen + 3) // 4) if content_chars_seen > 0 else 0
                                 eff_usage = 0 if defer_count_until_prefix_closed else usage_content_tokens
                                 if max(est_tokens, eff_usage) >= max_content_tokens:
@@ -2802,7 +2920,17 @@ def _run_generation_job(
             ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
             prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
             available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
-            if settings.thinking_max_tokens is not None:
+            if use_screenplay_tools:
+                sp_headroom = min(max(512, int(settings.max_tokens * 2.5) + 128), available_ctx)
+                if settings.thinking_max_tokens is not None:
+                    upstream_max_tokens = min(settings.thinking_max_tokens + sp_headroom, available_ctx)
+                else:
+                    upstream_max_tokens = _effective_upstream_max_tokens(
+                        sp_headroom,
+                        effort,
+                        available_context_tokens=available_ctx,
+                    )
+            elif settings.thinking_max_tokens is not None:
                 upstream_max_tokens = min(
                     settings.thinking_max_tokens + settings.max_tokens,
                     available_ctx,
@@ -2828,19 +2956,25 @@ def _run_generation_job(
                 reasoning_effort=effort,
                 reasoning_budget_tokens=settings.thinking_max_tokens,
                 exact_max_tokens=True,
+                tools=SCREENPLAY_TOOLS if use_screenplay_tools else None,
+                tool_choice="required" if use_screenplay_tools else None,
             )
             ok, finish_reason, cancelled = _stream_llm_turn(
                 payload,
-                max_content_tokens=settings.max_tokens,
+                max_content_tokens=None if use_screenplay_tools else settings.max_tokens,
+                max_output_words=settings.max_tokens if use_screenplay_tools else None,
                 defer_count_until_prefix_closed=has_inline_script_prefix,
             )
         elif has_inline_script_prefix:
             # Inline script prefix turns (e.g., Inner Self thought prefix) keep prose budget uncapped by prefix overhead (#11)
+            ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
+            prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
+            available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
             upstream_prefix_max = settings.script_max_tokens
-            if upstream_prefix_max is None and not _is_llama_cpp(cfg):
-                ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
-                prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
-                available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
+            if use_screenplay_tools:
+                sp_headroom = min(max(512, int(settings.max_tokens * 2.5) + 128), available_ctx)
+                upstream_prefix_max = sp_headroom if upstream_prefix_max is None else max(upstream_prefix_max, sp_headroom)
+            elif upstream_prefix_max is None and not _is_llama_cpp(cfg):
                 upstream_prefix_max = _effective_upstream_max_tokens(
                     settings.max_tokens,
                     "medium",
@@ -2860,19 +2994,28 @@ def _run_generation_job(
                 enable_thinking=False,
                 reasoning_effort="off",
                 exact_max_tokens=True,
+                tools=SCREENPLAY_TOOLS if use_screenplay_tools else None,
+                tool_choice="required" if use_screenplay_tools else None,
             )
             ok, finish_reason, cancelled = _stream_llm_turn(
                 payload,
-                max_content_tokens=settings.max_tokens,
+                max_content_tokens=None if use_screenplay_tools else settings.max_tokens,
+                max_output_words=settings.max_tokens if use_screenplay_tools else None,
                 defer_count_until_prefix_closed=True,
             )
         else:
+            sp_upstream_max = settings.max_tokens
+            if use_screenplay_tools:
+                ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
+                prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
+                available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
+                sp_upstream_max = min(max(512, int(settings.max_tokens * 2.5) + 128), available_ctx)
             payload = _build_chat_payload(
                 cfg,
                 messages,
                 stream=True,
                 temperature=settings.temperature,
-                max_tokens=settings.max_tokens,
+                max_tokens=sp_upstream_max,
                 top_p=settings.top_p,
                 top_k=settings.top_k,
                 repeat_penalty=settings.repeat_penalty,
@@ -2880,13 +3023,30 @@ def _run_generation_job(
                 frequency_penalty=settings.frequency_penalty,
                 enable_thinking=False,
                 reasoning_effort="off",
+                exact_max_tokens=use_screenplay_tools,
+                tools=SCREENPLAY_TOOLS if use_screenplay_tools else None,
+                tool_choice="required" if use_screenplay_tools else None,
             )
-            ok, finish_reason, cancelled = _stream_llm_turn(payload)
+            ok, finish_reason, cancelled = _stream_llm_turn(
+                payload,
+                max_output_words=settings.max_tokens if use_screenplay_tools else None,
+            )
+
+        used_tool_output = False
+        tool_formatted_text = ""
+        if use_screenplay_tools and collected_tool_calls:
+            tool_formatted_text = format_screenplay_tool_calls(_ordered_tool_calls()).strip()
+            if tool_formatted_text:
+                used_tool_output = True
 
         if not ok and not cancelled:
-            if not prefix_flushed and collected_tokens:
+            if not use_screenplay_tools and not prefix_flushed and collected_tokens:
                 _flush_continue_prefix()
-            partial_text = "".join(collected_tokens).strip()
+            partial_text = (
+                tool_formatted_text
+                if use_screenplay_tools
+                else "".join(collected_tokens).strip()
+            )
             if partial_text:
                 ai_seg = None
                 with get_story_lock(story_id):
@@ -2896,10 +3056,13 @@ def _run_generation_job(
                             push_undo_snapshot(latest)
                         variants = (prior_variants + [partial_text]) if prior_variants else [partial_text]
                         reasoning_text = "".join(collected_reasoning).strip()[:24000]
+                        if action_directive.strip() and not retry:
+                            push_undo_snapshot(latest)
                         ai_seg = Segment(
                             id=uuid.uuid4().hex[:10],
                             kind="ai",
                             text=partial_text,
+                            raw_input=action_directive.strip(),
                             variants=variants,
                             variant_idx=len(variants) - 1,
                             reasoning=reasoning_text,
@@ -2924,11 +3087,27 @@ def _run_generation_job(
                 _restore_popped_retry()
             return
 
-        if not prefix_flushed and collected_tokens:
+        if not use_screenplay_tools and not prefix_flushed and collected_tokens:
             _flush_continue_prefix()
 
-        full_text = "".join(collected_tokens).strip()
-        if full_text and finish_reason == "length" and not settings.raw_model_output and not replaced_wholesale:
+        if use_screenplay_tools and not used_tool_output and not cancelled:
+            _restore_popped_retry()
+            err_msg = (
+                "Screenplay tool call was cut off before completing (try raising Max Tokens)."
+                if finish_reason == "length"
+                else "Model did not return valid screenplay tool calls (scene, action, dialogue)."
+            )
+            job.emit("error", {"message": err_msg})
+            return
+
+        full_text = tool_formatted_text if use_screenplay_tools else "".join(collected_tokens).strip()
+        if (
+            full_text
+            and not used_tool_output
+            and finish_reason == "length"
+            and not settings.raw_model_output
+            and not replaced_wholesale
+        ):
             full_text = trim_incomplete_sentence(full_text)
         removed_sentences: list[str] = list(pre_removed_sentences)
         ai_seg: Segment | None = None
@@ -2958,10 +3137,13 @@ def _run_generation_job(
                         push_undo_snapshot(latest)
                     variants = (prior_variants + [final_text]) if prior_variants else [final_text]
                     reasoning_text = "".join(collected_reasoning).strip()[:24000]
+                    if action_directive.strip() and not retry:
+                        push_undo_snapshot(latest)
                     ai_seg = Segment(
                         id=uuid.uuid4().hex[:10],
                         kind="ai",
                         text=final_text,
+                        raw_input=action_directive.strip(),
                         variants=variants,
                         variant_idx=len(variants) - 1,
                         reasoning=reasoning_text,
@@ -2996,10 +3178,13 @@ def _run_generation_job(
                     push_undo_snapshot(latest)
                 variants = (prior_variants + [full_text]) if prior_variants else [full_text]
                 reasoning_text = "".join(collected_reasoning).strip()[:24000]
+                if action_directive.strip() and not retry:
+                    push_undo_snapshot(latest)
                 ai_seg = Segment(
                     id=uuid.uuid4().hex[:10],
                     kind="ai",
                     text=full_text,
+                    raw_input=action_directive.strip(),
                     variants=variants,
                     variant_idx=len(variants) - 1,
                     reasoning=reasoning_text,

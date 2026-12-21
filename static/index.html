@@ -219,6 +219,42 @@
                 >
                   <span class="mode-icon" aria-hidden="true">🧭</span> Guide
                 </button>
+                <button
+                  type="button"
+                  class="mode-btn hidden"
+                  data-mode="action"
+                  aria-pressed="false"
+                  title="Screenplay action (Alt+1)"
+                >
+                  <span class="mode-icon" aria-hidden="true">🎬</span> Action
+                </button>
+                <button
+                  type="button"
+                  class="mode-btn hidden"
+                  data-mode="dialogue_character"
+                  aria-pressed="false"
+                  title="Dialogue character cue (Alt+2)"
+                >
+                  <span class="mode-icon" aria-hidden="true">👤</span> Char
+                </button>
+                <button
+                  type="button"
+                  class="mode-btn hidden"
+                  data-mode="dialogue_parenthetical"
+                  aria-pressed="false"
+                  title="Dialogue parenthetical (Alt+3)"
+                >
+                  <span class="mode-icon" aria-hidden="true">🎭</span> ()
+                </button>
+                <button
+                  type="button"
+                  class="mode-btn hidden"
+                  data-mode="dialogue"
+                  aria-pressed="false"
+                  title="Screenplay dialogue (Alt+4)"
+                >
+                  <span class="mode-icon" aria-hidden="true">💬</span> Dialogue
+                </button>
               </div>
 
               <div class="quick-actions">
@@ -383,6 +419,19 @@
             <div class="plot-card">
               <div class="plot-card-head">
                 <div>
+                  <span class="plot-card-title">Play Style</span>
+                  <span class="plot-card-sub">Prose chat or Fountain screenplay</span>
+                </div>
+                <select id="story-play-style" class="inline-type-select" title="Play Style">
+                  <option value="prose">Prose</option>
+                  <option value="screenplay">Screenplay</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="plot-card">
+              <div class="plot-card-head">
+                <div>
                   <span class="plot-card-title">Third Person</span>
                   <span class="plot-card-sub">"Say/do" in third person</span>
                 </div>
@@ -542,7 +591,7 @@
                   </div>
                 </div>
                 <div>
-                  <label class="field-label" for="setting-max-tokens">Response Length</label>
+                  <label id="setting-max-tokens-label" class="field-label" for="setting-max-tokens">Response Length</label>
                   <input id="setting-max-tokens" type="number" step="32" min="32" max="4096" />
                 </div>
                 <div>
@@ -739,6 +788,10 @@
                     <option value="story">Story</option>
                     <option value="multiple_choice">Multiple Choice</option>
                     <option value="character_creator">Character Creator</option>
+                  </select>
+                  <select id="scenario-play-style" class="inline-type-select" title="Play Style">
+                    <option value="prose">Prose</option>
+                    <option value="screenplay">Screenplay</option>
                   </select>
                 </div>
                 <span id="scenario-opening-count" class="char-counter">0 / 4000</span>

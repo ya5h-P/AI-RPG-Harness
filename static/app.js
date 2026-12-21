@@ -4,6 +4,7 @@
     scenarios: [],
     scripts: [],
     defaultAiInstructions: "",
+    defaultScreenplayAiInstructions: "",
     llmReady: false,
     llmMaxContext: null,
     llmMaxContextSource: null,
@@ -105,6 +106,7 @@
     scenarioTagsInput: document.getElementById("scenario-tags-input"),
     btnAutoTagScenario: document.getElementById("btn-auto-tag-scenario"),
     scenarioTypeSelect: document.getElementById("scenario-type-select"),
+    scenarioPlayStyle: document.getElementById("scenario-play-style"),
     scenarioOpeningWrap: document.getElementById("scenario-opening-wrap"),
     scenarioOpeningInput: document.getElementById("scenario-opening-input"),
     scenarioOpeningCount: document.getElementById("scenario-opening-count"),
@@ -176,11 +178,13 @@
     plotEssentialsInput: document.getElementById("plot-essentials-input"),
     authorsNoteInput: document.getElementById("authors-note-input"),
     storyThirdPerson: document.getElementById("story-third-person"),
+    storyPlayStyle: document.getElementById("story-play-style"),
     storyThirdPersonFields: document.getElementById("story-third-person-fields"),
     storyCharacterName: document.getElementById("story-character-name"),
     storyThirdPersonStatus: document.getElementById("story-third-person-status"),
     settingTemp: document.getElementById("setting-temp"),
     settingMaxTokens: document.getElementById("setting-max-tokens"),
+    settingMaxTokensLabel: document.getElementById("setting-max-tokens-label"),
     settingTopP: document.getElementById("setting-top-p"),
     settingTopK: document.getElementById("setting-top-k"),
     settingRepeatPenalty: document.getElementById("setting-repeat-penalty"),
@@ -303,7 +307,104 @@
     say: { placeholder: "What do you say? (e.g., Anyone here?)" },
     story: { placeholder: "Write narrative text to add directly inline..." },
     guide: { placeholder: "Give the AI an out-of-character direction for this turn (not added to story text)..." },
+    action: { placeholder: "Describe your action for the AI to weave into the next beat (e.g., i take a bucket)" },
+    dialogue_character: { placeholder: "Character name (blank = player, e.g., Freya)" },
+    dialogue_parenthetical: { placeholder: "Parenthetical (e.g., smiling)" },
+    dialogue: { placeholder: "Dialogue line (no quotes needed)..." },
   };
+
+  const PROSE_MODES = ["do", "say", "story", "guide"];
+  const SCREENPLAY_MODES = ["action", "dialogue_character", "dialogue_parenthetical", "dialogue"];
+
+  function isScreenplayStory() {
+    return state.currentStory?.play_style === "screenplay";
+  }
+
+  function isDialoguePartMode(mode = state.mode) {
+    return mode === "dialogue_character" || mode === "dialogue_parenthetical";
+  }
+
+  function isSceneHeadingLine(line) {
+    return /^(?:INT\.\/EXT\.|INT\/EXT\.|I\/E\.|INT\.|EXT\.|EST\.)\s+\S/i.test(line.trim());
+  }
+
+  function isCharacterCueLine(line) {
+    const t = line.trim();
+    if (!t || t.length > 48) return false;
+    if (isSceneHeadingLine(t)) return false;
+    if (!/[A-Z]/.test(t) || /[a-z]/.test(t)) return false;
+    if (/[!?,;:]$/.test(t)) return false;
+    if (t.endsWith(".") && !/\b(?:V\.O\.|O\.S\.|O\.C\.|CONT'D\.|SR\.|JR\.|DR\.|MR\.|MRS\.|MS\.)$/i.test(t)) {
+      return false;
+    }
+    return /^[A-Z0-9][A-Z0-9 '.\-/#()]*$/.test(t);
+  }
+
+  function isParentheticalLine(line) {
+    const t = line.trim();
+    return t.startsWith("(") && t.endsWith(")") && t.length >= 2;
+  }
+
+  function parseScreenplayBlocks(text) {
+    const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+    const blocks = [];
+    let i = 0;
+    while (i < lines.length) {
+      while (i < lines.length && !lines[i].trim()) i += 1;
+      if (i >= lines.length) break;
+      const line = lines[i].trim();
+      if (isSceneHeadingLine(line)) {
+        blocks.push({ type: "scene", text: line.toUpperCase() });
+        i += 1;
+        continue;
+      }
+      const hasNextLine = i + 1 < lines.length && lines[i + 1].trim().length > 0;
+      if (hasNextLine && isCharacterCueLine(line)) {
+        blocks.push({ type: "character", text: line.toUpperCase() });
+        i += 1;
+        while (i < lines.length && lines[i].trim()) {
+          const dline = lines[i].trim();
+          if (isParentheticalLine(dline)) {
+            blocks.push({ type: "parenthetical", text: dline });
+          } else {
+            blocks.push({ type: "dialogue", text: dline });
+          }
+          i += 1;
+        }
+        continue;
+      }
+      const actionLines = [];
+      while (i < lines.length && lines[i].trim()) {
+        const cur = lines[i].trim();
+        if (actionLines.length > 0 && isSceneHeadingLine(cur)) break;
+        if (
+          actionLines.length > 0 &&
+          i + 1 < lines.length &&
+          lines[i + 1].trim().length > 0 &&
+          isCharacterCueLine(cur)
+        ) {
+          break;
+        }
+        actionLines.push(cur);
+        i += 1;
+      }
+      if (actionLines.length > 0) {
+        blocks.push({ type: "action", text: actionLines.join("\n") });
+      }
+    }
+    return blocks;
+  }
+
+  function renderScreenplayBlocksInto(container, text) {
+    container.textContent = "";
+    const blocks = parseScreenplayBlocks(text);
+    for (const blk of blocks) {
+      const div = document.createElement("div");
+      div.className = `sp-${blk.type}`;
+      div.textContent = blk.text;
+      container.appendChild(div);
+    }
+  }
 
   function showError(msg) {
     if (!msg) {
@@ -327,12 +428,41 @@
     return data;
   }
 
+  function getAllowedScreenplayModes(story = state.currentStory) {
+    const segs = story?.segments || [];
+    const lastKind = segs.length > 0 ? segs[segs.length - 1].kind : "";
+    if (lastKind === "dialogue_parenthetical") {
+      return ["dialogue"];
+    }
+    if (lastKind === "dialogue_character") {
+      return ["dialogue_parenthetical", "dialogue"];
+    }
+    return SCREENPLAY_MODES;
+  }
+
   function updateModeUI() {
+    const sp = isScreenplayStory();
+    const visibleModes = sp ? SCREENPLAY_MODES : PROSE_MODES;
+    const enabledModes = sp ? getAllowedScreenplayModes() : PROSE_MODES;
+    if (!enabledModes.includes(state.mode)) {
+      state.mode = enabledModes[0];
+    }
     els.modeBtns.forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mode === state.mode);
+      const visible = visibleModes.includes(btn.dataset.mode);
+      const enabled = enabledModes.includes(btn.dataset.mode);
+      btn.classList.toggle("hidden", !visible);
+      btn.disabled = visible && !enabled;
+      const active = visible && btn.dataset.mode === state.mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
     if (!state.chatSetup) {
       els.playerInput.placeholder = MODE_META[state.mode].placeholder;
+    }
+    if (els.settingMaxTokensLabel) {
+      els.settingMaxTokensLabel.textContent = sp
+        ? "Response Length (words)"
+        : "Response Length";
     }
     updateControlsState();
   }
@@ -345,6 +475,7 @@
 
   function setMode(mode) {
     if (!MODE_META[mode]) return;
+    if (isScreenplayStory() && !getAllowedScreenplayModes().includes(mode)) return;
     state.mode = mode;
     updateModeUI();
     setModeExpanded(false);
@@ -381,15 +512,25 @@
       return;
     }
 
-    els.btnSend.textContent = genBusy ? "Stop" : "Send";
+    const lastKind = segs.length > 0 ? segs[segs.length - 1].kind : "";
+    const hasPendingDialogueCue =
+      isScreenplayStory() &&
+      (lastKind === "dialogue_character" || lastKind === "dialogue_parenthetical");
+    const isPartMode = !genBusy && isDialoguePartMode(state.mode);
+    els.btnSend.textContent = genBusy ? "Stop" : (isPartMode ? "Add" : "Send");
     els.btnSend.classList.toggle("danger", genBusy);
-    els.btnSend.disabled = state.isMutating || (!genBusy && (!hasStory || !hasInput));
-    els.btnAddOnly.disabled = busy || !hasStory || state.mode === "guide";
+    els.btnSend.disabled =
+      state.isMutating ||
+      (!genBusy &&
+        (!hasStory ||
+          (state.mode === "dialogue_character" ? false : !hasInput)));
+    els.btnAddOnly.classList.toggle("hidden", isPartMode);
+    els.btnAddOnly.disabled = busy || !hasStory || state.mode === "guide" || isPartMode;
     els.btnUndo.disabled = busy || !hasStory || (!hasUndoStack && (segs.length === 0 || onlyFixedOpening));
     els.btnRedo.disabled = busy || !hasStory || !hasRedoStack;
     els.btnRetry.disabled = busy || !hasStory || !lastIsAi;
     els.btnRetryChanges.disabled = busy || !hasStory || !lastIsAi;
-    els.btnContinue.disabled = busy || !hasStory;
+    els.btnContinue.disabled = busy || !hasStory || hasPendingDialogueCue;
     els.btnErase.disabled = busy || !hasStory || segs.length === 0 || onlyFixedOpening;
   }
 
@@ -1082,8 +1223,12 @@
     els.plotEssentialsInput.value = s.plot_essentials || "";
     els.authorsNoteInput.value = s.authors_note || "";
     els.storyThirdPerson.checked = Boolean(s.third_person);
+    if (els.storyPlayStyle) {
+      els.storyPlayStyle.value = s.play_style === "screenplay" ? "screenplay" : "prose";
+    }
     els.storyCharacterName.value = s.character_name || "";
     updateStoryThirdPersonUI();
+    updateModeUI();
     renderStoryCardsList();
     renderStoryScriptsPanel();
     renderScriptMessageBanner();
@@ -1367,6 +1512,8 @@
     renderCommunityStatusPill();
     const feed = els.storyFeed;
     feed.innerHTML = "";
+    const screenplayMode = isScreenplayStory();
+    feed.classList.toggle("play-style-screenplay", screenplayMode);
 
     const worldDesc = (state.currentStory?.world_description || "").trim();
     if (worldDesc) {
@@ -1384,7 +1531,9 @@
         ? (state.llmReady || state.isGenerating
             ? "Generating your opening scene, or type below to start..."
             : "Connect an LLM or type below to start your adventure...")
-        : "Your story is a blank page. Use Story mode to set the scene, or Do / Say to jump right in.";
+        : (screenplayMode
+            ? "Blank script. Use Action or Dialogue below to begin."
+            : "Your story is a blank page. Use Story mode to set the scene, or Do / Say to jump right in.");
       feed.appendChild(empty);
       renderSegmentActionBar();
       updateControlsState();
@@ -1476,6 +1625,117 @@
           renderSegmentActionBar();
         });
       };
+
+      if (screenplayMode) {
+        activeProseRun = null;
+        prevInlineSeg = null;
+        const idx = segs.indexOf(seg);
+        const prevKind = idx > 0 ? segs[idx - 1].kind : "";
+        const nextKind = idx < segs.length - 1 ? segs[idx + 1].kind : "";
+        const joinedTop =
+          (seg.kind === "dialogue_parenthetical" || seg.kind === "dialogue") &&
+          (prevKind === "dialogue_character" || prevKind === "dialogue_parenthetical");
+        const joinedBottom =
+          (seg.kind === "dialogue_character" || seg.kind === "dialogue_parenthetical") &&
+          (nextKind === "dialogue_parenthetical" || nextKind === "dialogue");
+
+        const el = document.createElement("div");
+        el.className =
+          `segment sp-segment kind-${seg.kind}` +
+          (joinedTop ? " sp-dialogue-joined-top" : "") +
+          (joinedBottom ? " sp-dialogue-joined-bottom" : "") +
+          (seg.id === latestAiSegId ? " latest-ai-turn" : "") +
+          (state.activeToolbarSegmentId === seg.id ? " toolbar-open" : "") +
+          (canSwipeRetry ? " swipable-retry" : "");
+        el.dataset.segId = seg.id;
+
+        const contentDiv = document.createElement("div");
+        contentDiv.className = "sp-segment-content";
+        if (seg.kind === "dialogue_character") {
+          const cue = document.createElement("div");
+          cue.className = "sp-character";
+          cue.textContent = seg.text.trim().toUpperCase();
+          contentDiv.appendChild(cue);
+        } else if (seg.kind === "dialogue_parenthetical" && !seg.text.includes("\n")) {
+          const par = document.createElement("div");
+          par.className = "sp-parenthetical";
+          par.textContent = seg.text.trim();
+          contentDiv.appendChild(par);
+        } else if (seg.kind === "dialogue" && joinedTop) {
+          const dlg = document.createElement("div");
+          dlg.className = "sp-dialogue";
+          dlg.textContent = seg.text.trim();
+          contentDiv.appendChild(dlg);
+        } else {
+          renderScreenplayBlocksInto(contentDiv, seg.text);
+        }
+        el.appendChild(contentDiv);
+
+        let justSwiped = false;
+        if (canSwipeRetry) {
+          let startX = 0;
+          let startY = 0;
+          let startTime = 0;
+          let dragDx = 0;
+          let axisLock = null;
+          el.addEventListener(
+            "touchstart",
+            (e) => {
+              if (e.touches.length !== 1) return;
+              startX = e.touches[0].clientX;
+              startY = e.touches[0].clientY;
+              startTime = Date.now();
+              dragDx = 0;
+              axisLock = null;
+            },
+            { passive: true }
+          );
+          el.addEventListener(
+            "touchmove",
+            (e) => {
+              if (e.touches.length !== 1 || axisLock === "y") return;
+              const dx = e.touches[0].clientX - startX;
+              const dy = e.touches[0].clientY - startY;
+              if (axisLock === null) {
+                if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                  axisLock = "x";
+                  justSwiped = true;
+                } else if (Math.abs(dy) > 12) {
+                  axisLock = "y";
+                  return;
+                } else {
+                  return;
+                }
+              }
+              dragDx = dx;
+            },
+            { passive: true }
+          );
+          const finishDrag = (commit) => {
+            if (axisLock === "x") {
+              const elapsed = Math.max(1, Date.now() - startTime);
+              const vx = dragDx / elapsed;
+              if (commit && !window.getSelection()?.toString()) {
+                if (dragDx < -80 || (dragDx < -48 && vx < -0.5)) {
+                  cycleRetryVariant(1).catch((err) => showError(err.message));
+                } else if (dragDx > 80 || (dragDx > 48 && vx > 0.5)) {
+                  cycleRetryVariant(-1).catch((err) => showError(err.message));
+                }
+              }
+              setTimeout(() => {
+                justSwiped = false;
+              }, 140);
+            }
+            axisLock = null;
+          };
+          el.addEventListener("touchend", () => finishDrag(true), { passive: true });
+          el.addEventListener("touchcancel", () => finishDrag(false), { passive: true });
+        }
+
+        bindSegmentToolbarClick(el, () => justSwiped);
+        feed.appendChild(el);
+        continue;
+      }
 
       if (seg.kind === "do" || seg.kind === "say") {
         activeProseRun = null;
@@ -1967,6 +2227,7 @@
     if (els.scenarioTagsInput) els.scenarioTagsInput.value = "";
     if (els.btnAutoTagScenario) els.btnAutoTagScenario.classList.add("hidden");
     els.scenarioTypeSelect.value = "story";
+    if (els.scenarioPlayStyle) els.scenarioPlayStyle.value = "prose";
     els.scenarioOpeningInput.value = "";
     els.scenarioAiInstructions.value = "";
     els.scenarioStorySummary.value = "";
@@ -2006,6 +2267,9 @@
     if (els.scenarioTagsInput) els.scenarioTagsInput.value = (sc.tags || []).join(", ");
     if (els.btnAutoTagScenario) els.btnAutoTagScenario.classList.remove("hidden");
     els.scenarioTypeSelect.value = sc.scenario_type || "story";
+    if (els.scenarioPlayStyle) {
+      els.scenarioPlayStyle.value = sc.play_style === "screenplay" ? "screenplay" : "prose";
+    }
     els.scenarioOpeningInput.value = sc.opening || "";
     els.scenarioAiInstructions.value = sc.ai_instructions || "";
     els.scenarioStorySummary.value = sc.story_summary || "";
@@ -2382,6 +2646,9 @@
     if (data.default_ai_instructions) {
       state.defaultAiInstructions = data.default_ai_instructions;
     }
+    if (data.default_screenplay_ai_instructions) {
+      state.defaultScreenplayAiInstructions = data.default_screenplay_ai_instructions;
+    }
     renderScenariosGrid();
   }
 
@@ -2409,6 +2676,7 @@
     const payload = {
       name,
       scenario_type: scenarioType,
+      play_style: els.scenarioPlayStyle?.value === "screenplay" ? "screenplay" : "prose",
       opening,
       choices: state.editingScenarioChoices,
       ai_instructions: els.scenarioAiInstructions.value.trim(),
@@ -3812,8 +4080,16 @@
   }
 
   async function appendOnly() {
-    const text = els.playerInput.value.trim();
-    if (!text || !state.currentStory || state.isGenerating || state.isMutating) return;
+    if (!state.currentStory || state.isGenerating || state.isMutating) return;
+    let text = els.playerInput.value.trim();
+    const submittedMode = state.mode;
+    if (submittedMode === "dialogue_character" && !text) {
+      text =
+        state.currentStory.third_person && state.currentStory.character_name?.trim()
+          ? state.currentStory.character_name.trim()
+          : "YOU";
+    }
+    if (!text) return;
     const targetId = state.currentStory.id;
     showError("");
     state.isMutating = true;
@@ -3823,18 +4099,26 @@
         `/api/stories/${encodeURIComponent(targetId)}/append`,
         {
           method: "POST",
-          body: JSON.stringify({ mode: state.mode, text }),
+          body: JSON.stringify({ mode: submittedMode, text }),
         }
       );
       if (state.currentStory?.id !== targetId) return;
       state.currentStory = data.story;
       els.playerInput.value = "";
       els.playerInput.style.height = "";
+      if (submittedMode === "dialogue_character") {
+        state.mode = "dialogue_parenthetical";
+      } else if (submittedMode === "dialogue_parenthetical") {
+        state.mode = "dialogue";
+      }
       updateModeUI();
       populateSettingsPanel();
       renderStoryFeed();
       scrollFeedToBottom();
       refreshStoriesList();
+      if (isDialoguePartMode(submittedMode)) {
+        els.playerInput.focus({ preventScroll: true });
+      }
     } catch (err) {
       showError(err.message);
     } finally {
@@ -3919,6 +4203,8 @@
   async function streamGenerate({
     mode = null,
     text = "",
+    character = "",
+    parenthetical = "",
     retry = false,
     retryInstructions = "",
     attachOnly = false,
@@ -3947,10 +4233,16 @@
     let sepApplied = false;
     let isContinuingInline = false;
 
-    const streamEl = document.createElement("span");
-    streamEl.className = "segment segment-inline kind-ai latest-ai-turn";
-    const contentSpan = document.createElement("span");
-    contentSpan.className = "segment-text streaming-cursor stream-continuation";
+    const screenplayStream = isScreenplayStory();
+    let rawStreamText = "";
+    const streamEl = document.createElement(screenplayStream ? "div" : "span");
+    streamEl.className = screenplayStream
+      ? "segment sp-segment kind-ai latest-ai-turn"
+      : "segment segment-inline kind-ai latest-ai-turn";
+    const contentSpan = document.createElement(screenplayStream ? "div" : "span");
+    contentSpan.className = screenplayStream
+      ? "sp-segment-content streaming-cursor"
+      : "segment-text streaming-cursor stream-continuation";
     streamEl.appendChild(contentSpan);
 
     let streamAttached = false;
@@ -3964,6 +4256,7 @@
       }
       if (streamEl.parentNode) streamEl.remove();
       if (sepNode && sepNode.parentNode) sepNode.parentNode.removeChild(sepNode);
+      rawStreamText = "";
       contentSpan.textContent = "";
       streamAttached = false;
       streamProseRun = null;
@@ -3981,6 +4274,13 @@
         });
         const empty = els.storyFeed.querySelector(".empty-state");
         if (empty) empty.remove();
+        if (screenplayStream) {
+          streamProseRun = null;
+          isContinuingInline = false;
+          els.storyFeed.appendChild(streamEl);
+          streamAttached = true;
+          return;
+        }
         const segsNow = state.currentStory?.segments || [];
         const prevSegNow = segsNow[segsNow.length - 1];
         const lastProseRun = els.storyFeed.lastElementChild;
@@ -4071,6 +4371,8 @@
             reasoningDetails.append(summary, reasoningPre);
             if (streamProseRun && streamProseRun.parentNode) {
               streamProseRun.parentNode.insertBefore(reasoningDetails, streamProseRun);
+            } else if (screenplayStream && streamEl.parentNode) {
+              streamEl.parentNode.insertBefore(reasoningDetails, streamEl);
             } else {
               streamEl.insertBefore(reasoningDetails, contentSpan);
             }
@@ -4080,7 +4382,10 @@
         } else if (eventName === "token" && data.token) {
           receivedTokens = true;
           ensureStreamAttached();
-          if (isContinuingInline && !sepApplied && data.token.trim()) {
+          if (screenplayStream) {
+            rawStreamText += data.token;
+            renderScreenplayBlocksInto(contentSpan, rawStreamText);
+          } else if (isContinuingInline && !sepApplied && data.token.trim()) {
             sepNode.textContent = segmentJoinSeparator(streamPrevSeg, {
               kind: "ai",
               text: data.token,
@@ -4095,7 +4400,12 @@
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "text_replace" && typeof data.text === "string") {
           ensureStreamAttached();
-          contentSpan.textContent = data.text;
+          rawStreamText = data.text;
+          if (screenplayStream) {
+            renderScreenplayBlocksInto(contentSpan, rawStreamText);
+          } else {
+            contentSpan.textContent = data.text;
+          }
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "error") {
           sseHadError = true;
@@ -4129,7 +4439,14 @@
             : {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode, text, retry, retry_instructions: retryInstructions }),
+                body: JSON.stringify({
+                  mode,
+                  text,
+                  character,
+                  parenthetical,
+                  retry,
+                  retry_instructions: retryInstructions,
+                }),
                 signal: myController.signal,
               };
           const resp = await fetch(url, fetchOpts);
@@ -4273,7 +4590,7 @@
         }
         try {
           let fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
-          const partialText = contentSpan.textContent.trim();
+          const partialText = (rawStreamText || contentSpan.textContent).trim();
           if (err.name === "AbortError" && state.userStoppedGeneration && receivedTokens && partialText) {
             const lastText = fresh.story?.segments?.slice(-1)[0]?.text || "";
             if (!lastText.includes(partialText)) {
@@ -4328,6 +4645,10 @@
     }
     if (state.isGenerating) {
       requestStopGeneration(state.currentStory?.id);
+      return;
+    }
+    if (isDialoguePartMode(state.mode)) {
+      await appendOnly();
       return;
     }
     const text = els.playerInput.value.trim();
@@ -4747,6 +5068,7 @@
           plot_essentials: els.plotEssentialsInput.value,
           authors_note: els.authorsNoteInput.value,
           third_person: els.storyThirdPerson.checked,
+          play_style: els.storyPlayStyle?.value === "screenplay" ? "screenplay" : "prose",
           character_name: els.storyCharacterName.value.trim(),
           story_cards: state.currentStory.story_cards || [],
           builtin_script: state.currentStory.builtin_script || { enabled: true, library: "", input: "", context: "", output: "" },
@@ -5202,6 +5524,22 @@
         els.endpointModal,
       ].some((m) => m && !m.classList.contains("hidden"));
       if (state.activeView !== "play" || hasOpenModal) return;
+      if (isScreenplayStory()) {
+        if (e.altKey && e.key === "1") {
+          e.preventDefault();
+          setMode("action");
+        } else if (e.altKey && e.key === "2") {
+          e.preventDefault();
+          setMode("dialogue_character");
+        } else if (e.altKey && e.key === "3") {
+          e.preventDefault();
+          setMode("dialogue_parenthetical");
+        } else if (e.altKey && e.key === "4") {
+          e.preventDefault();
+          setMode("dialogue");
+        }
+        return;
+      }
       if (e.altKey && e.key === "1") {
         e.preventDefault();
         setMode("do");
@@ -6133,10 +6471,16 @@
     });
 
     els.btnInsertDefaultScenarioInstructions.addEventListener("click", () => {
-      els.scenarioAiInstructions.value = state.defaultAiInstructions;
+      els.scenarioAiInstructions.value =
+        els.scenarioPlayStyle?.value === "screenplay"
+          ? (state.defaultScreenplayAiInstructions || state.defaultAiInstructions)
+          : state.defaultAiInstructions;
     });
     els.btnInsertDefaultStoryInstructions.addEventListener("click", () => {
-      els.storyAiInstructions.value = state.defaultAiInstructions;
+      els.storyAiInstructions.value =
+        els.storyPlayStyle?.value === "screenplay"
+          ? (state.defaultScreenplayAiInstructions || state.defaultAiInstructions)
+          : state.defaultAiInstructions;
       persistAdventureSettings().catch((err) => showError(err.message));
     });
 
@@ -6237,6 +6581,15 @@
     });
 
     els.storyThirdPerson.addEventListener("change", () => {
+      persistAdventureSettings().catch((err) => showError(err.message));
+    });
+    els.storyPlayStyle?.addEventListener("change", () => {
+      if (state.currentStory) {
+        state.currentStory.play_style =
+          els.storyPlayStyle.value === "screenplay" ? "screenplay" : "prose";
+        updateModeUI();
+        renderStoryFeed();
+      }
       persistAdventureSettings().catch((err) => showError(err.message));
     });
 
@@ -6480,6 +6833,7 @@
     state.scripts = scriptsData.scripts || [];
     state.scenarios = scenData.scenarios || [];
     state.defaultAiInstructions = scenData.default_ai_instructions || "";
+    state.defaultScreenplayAiInstructions = scenData.default_screenplay_ai_instructions || "";
     state.stories = storiesData.stories || [];
     setActiveView("home");
     setHomeTab(state.stories.length > 0 ? "adventures" : "scenarios");

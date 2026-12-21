@@ -48,6 +48,231 @@ DEFAULT_AI_INSTRUCTIONS = (
 )
 DEFAULT_SYSTEM_PROMPT = DEFAULT_AI_INSTRUCTIONS
 
+DEFAULT_SCREENPLAY_AI_INSTRUCTIONS = (
+    "You are an AI screenwriter continuing an interactive roleplay strictly via the screenplay tool calls: "
+    "`scene`, `action`, and `dialogue`.\n"
+    "Follow these instructions:\n"
+    "- Respond ONLY by calling the provided tools (`scene`, `action`, `dialogue`) in order—do NOT output raw prose or out-of-character text.\n"
+    "- Emit 3 to 6 tool calls per turn, mixing `action` and `dialogue` beats to advance the scene—do NOT stop after a single action line.\n"
+    "- Call `scene(ext_int, scene_name, scene_time, scene_dscr)` only when moving to a new location or time.\n"
+    "- Call `action(action)` for concise, filmable, present-tense visual beats that move the scene forward (do NOT repeat the same props, gestures, weather, or ambient sounds from recent turns—no endless mug-sipping, smiling, steam, or rain filler).\n"
+    "- Call `dialogue(char_name, parenthetical?, dialogue)` for every spoken line (pass `parenthetical` as its own field, never inside `dialogue`; no quotes around dialogue; include at least one `dialogue` call when responding to speech).\n"
+    "- Continue seamlessly from the latest beat without repeating or summarizing what just happened.\n"
+    "- Never control or write the player character's future dialogue or choices; let the player act next.\n"
+    "- Keep NPCs distinct, grounded, and reactive. Maintain physical continuity and scene details."
+)
+
+SCREENPLAY_FORMAT_DIRECTIVE = (
+    "## Screenplay Tool Calls\n"
+    "Respond ONLY by invoking the screenplay tools in order:\n"
+    "- `scene(ext_int, scene_name, scene_time, scene_dscr)` — only when location/time changes.\n"
+    "- `action(action)` — concise, filmable, present-tense action that advances the scene (never repeat recent props/gestures/ambient filler).\n"
+    "- `dialogue(char_name, parenthetical?, dialogue)` — every spoken line (unquoted; `dialogue` is required; pass `parenthetical` in its own field, never prefixed inside `dialogue`).\n"
+    "Emit 3 to 6 tool calls in a single turn (mixing `action` and `dialogue` beats—include dialogue when a character responds to speech) to play out a full moment. "
+    "Do NOT write plain prose outside tool calls."
+)
+
+SCREENPLAY_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "dialogue",
+            "description": "Emit one character's spoken dialogue line in screenplay format.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "char_name": {
+                        "type": "string",
+                        "description": "Speaker character name (e.g., Freya).",
+                    },
+                    "parenthetical": {
+                        "type": "string",
+                        "description": "Optional brief delivery/tone cue without parentheses (e.g., smiling, softly).",
+                    },
+                    "dialogue": {
+                        "type": "string",
+                        "description": "The spoken dialogue line with no surrounding quotation marks.",
+                    },
+                },
+                "required": ["char_name", "dialogue"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scene",
+            "description": "Emit a screenplay scene heading and establishing description when location or time changes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ext_int": {
+                        "type": "string",
+                        "enum": ["INT.", "EXT.", "INT./EXT."],
+                        "description": "Interior or exterior indicator.",
+                    },
+                    "scene_name": {
+                        "type": "string",
+                        "description": "Location name (e.g., MOSS & PAGE BOOKSHOP).",
+                    },
+                    "scene_time": {
+                        "type": "string",
+                        "description": "Time of day (e.g., LATE AFTERNOON, NIGHT, DAY).",
+                    },
+                    "scene_dscr": {
+                        "type": "string",
+                        "description": "Concise, filmable present-tense establishing description.",
+                    },
+                },
+                "required": ["ext_int", "scene_name", "scene_time", "scene_dscr"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "action",
+            "description": "Emit a concise, filmable present-tense screenplay action beat.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "Visual present-tense action description only (no dialogue tags or novel prose).",
+                    },
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
+def _strip_outer_quotes(text: str) -> str:
+    t = text.strip()
+    if len(t) >= 2 and t[0] in ('"', "'", "“", "”") and (
+        t[-1] == t[0] or (t[0] == "“" and t[-1] == "”")
+    ):
+        inner = t[1:-1]
+        if t[0] not in inner and t[-1] not in inner:
+            return inner.strip()
+    return t
+
+
+_DEGENERATE_DIALOGUE_SENTINELS = frozenset({"-1", "null", "none", "n/a", "undefined"})
+
+
+def _parse_complete_tool_call(tc: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(tc, dict):
+        return None
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+    name = str(fn.get("name") or "").strip().lower()
+    raw_args = fn.get("arguments")
+    if isinstance(raw_args, dict):
+        args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        args = parsed
+    else:
+        return None
+    return name, args
+
+
+def detect_screenplay_tool_loop(
+    tool_calls: list[dict[str, Any]],
+    max_calls: int = 12,
+) -> bool:
+    """Return True when screenplay tool calls repeat, emit repeated sentinels, or exceed max_calls."""
+    complete_count = 0
+    sentinel_count = 0
+    prev_sig: tuple[str, str] | None = None
+    for tc in tool_calls:
+        parsed = _parse_complete_tool_call(tc)
+        if parsed is None:
+            continue
+        name, args = parsed
+        complete_count += 1
+        if complete_count >= max_calls:
+            return True
+        sig = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+        if prev_sig is not None and sig == prev_sig:
+            return True
+        prev_sig = sig
+        if name == "dialogue":
+            line = _strip_outer_quotes(str(args.get("dialogue") or "")).strip().lower()
+            if line in _DEGENERATE_DIALOGUE_SENTINELS:
+                sentinel_count += 1
+                if sentinel_count >= 2:
+                    return True
+    return False
+
+
+def format_screenplay_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
+    """Convert structured screenplay tool calls into canonical Fountain screenplay text."""
+    blocks: list[str] = []
+    for tc in tool_calls:
+        parsed = _parse_complete_tool_call(tc)
+        if parsed is None:
+            continue
+        name, args = parsed
+        block = ""
+        if name == "dialogue":
+            char_name = str(args.get("char_name") or args.get("character") or "").strip().upper()
+            raw_line = str(args.get("dialogue") or "").strip()
+            paren = str(args.get("parenthetical") or "").strip()
+            if paren.startswith("(") and paren.endswith(")") and len(paren) >= 2:
+                paren = paren[1:-1].strip()
+            if not paren:
+                m_paren = re.match(r"^\(([^()\n]{1,60})\)\s*(.+)$", raw_line, flags=re.DOTALL)
+                if m_paren:
+                    paren = m_paren.group(1).strip()
+                    raw_line = m_paren.group(2).strip()
+            line = _strip_outer_quotes(raw_line)
+            if line.strip().lower() in _DEGENERATE_DIALOGUE_SENTINELS:
+                continue
+            if line.startswith("(") and line.endswith(")") and len(line) >= 2 and "\n" not in line:
+                continue
+            if not char_name or not line:
+                continue
+            block = f"{char_name}\n({paren})\n{line}" if paren else f"{char_name}\n{line}"
+        elif name == "scene":
+            ext_int = str(args.get("ext_int") or args.get("ext/int") or "").strip().upper()
+            ext_int = ext_int.replace("INT/EXT", "INT./EXT.")
+            if ext_int in ("INT", "EXT", "INT./EXT"):
+                ext_int = f"{ext_int}."
+            scene_name = str(args.get("scene_name") or "").strip().upper()
+            scene_time = str(args.get("scene_time") or "").strip().upper()
+            scene_dscr = str(args.get("scene_dscr") or "").strip()
+            heading_parts = [p for p in (ext_int, scene_name) if p]
+            heading = " ".join(heading_parts)
+            if scene_time:
+                heading = f"{heading} - {scene_time}" if heading else scene_time
+            if heading and scene_dscr:
+                block = f"{heading}\n\n{scene_dscr}"
+            elif heading:
+                block = heading
+            elif scene_dscr:
+                block = scene_dscr
+        elif name == "action":
+            block = str(args.get("action") or "").strip()
+        if block and (not blocks or block != blocks[-1]):
+            blocks.append(block)
+    return "\n\n".join(blocks)
+
+VALID_PLAY_STYLES = ("prose", "screenplay")
+
+
+def normalize_play_style(val: Any) -> str:
+    return "screenplay" if str(val or "").strip().lower() == "screenplay" else "prose"
+
 STARTER_SCENARIOS: list[dict[str, str]] = [
     {
         "id": "tavern",
@@ -70,7 +295,15 @@ STARTER_SCENARIOS: list[dict[str, str]] = [
     },
 ]
 
-VALID_PLAYER_MODES = ("say", "do", "story")
+VALID_PLAYER_MODES = (
+    "say",
+    "do",
+    "story",
+    "action",
+    "dialogue",
+    "dialogue_character",
+    "dialogue_parenthetical",
+)
 
 
 def _convert_first_person_to_second(text: str) -> str:
@@ -98,16 +331,61 @@ def _convert_first_person_to_second(text: str) -> str:
     return "".join(parts)
 
 
+def _default_screenplay_player_cue(third_person: bool, character_name: str) -> str:
+    if third_person and character_name.strip():
+        return character_name.strip().upper()
+    return "YOU"
+
+
 def format_player_text(
     mode: str,
     raw_text: str,
     third_person: bool = False,
     character_name: str = "",
+    dialogue_character: str = "",
+    dialogue_parenthetical: str = "",
+    has_preceding_cue: bool = False,
 ) -> str:
-    """Format player input according to one of the 3 RPG chat modes."""
+    """Format player input according to prose or screenplay modes."""
     text = raw_text.strip()
     if not text:
         return ""
+
+    if mode == "dialogue_character":
+        return text.upper()
+
+    if mode == "dialogue_parenthetical":
+        if text.startswith("(") and text.endswith(")") and len(text) >= 2:
+            paren_inner = text[1:-1].strip()
+        else:
+            paren_inner = text
+        if not paren_inner:
+            return ""
+        paren = f"({paren_inner})"
+        if has_preceding_cue:
+            return paren
+        return f"{_default_screenplay_player_cue(third_person, character_name)}\n{paren}"
+
+    if mode == "dialogue":
+        if len(text) >= 2 and text[0] in ('"', "'") and text[-1] == text[0]:
+            inner = text[1:-1]
+            if text[0] not in inner:
+                text = inner.strip()
+        if has_preceding_cue and not dialogue_character.strip() and not dialogue_parenthetical.strip():
+            return text
+        char = dialogue_character.strip().upper() or _default_screenplay_player_cue(
+            third_person, character_name
+        )
+        paren = dialogue_parenthetical.strip()
+        if paren:
+            if paren.startswith("(") and paren.endswith(")") and len(paren) >= 2:
+                paren_inner = paren[1:-1].strip()
+            else:
+                paren_inner = paren
+            paren = f"({paren_inner})" if paren_inner else ""
+        if paren:
+            return f"{char}\n{paren}\n{text}"
+        return f"{char}\n{text}"
 
     if mode == "say":
         if len(text) >= 2 and text[0] in ('"', "'") and text[-1] == text[0]:
@@ -121,7 +399,7 @@ def format_player_text(
             return f'They say, "{text}"'
         return f'You say, "{text}"'
 
-    if mode == "do":
+    if mode in ("do", "action"):
         if third_person:
             subject = character_name.strip() or "They"
             stripped = re.sub(r"^(?:i|you)\b(?!['’])\s*", "", text, flags=re.IGNORECASE).strip()
@@ -187,7 +465,7 @@ def _safe_float(val: Any, default: float) -> float:
 @dataclass
 class Segment:
     id: str
-    kind: str  # "opening" | "say" | "do" | "story" | "ai"
+    kind: str  # "opening" | "say" | "do" | "story" | "action" | "dialogue" | "ai"
     text: str
     raw_input: str = ""
     created_at: float = field(default_factory=time.time)
@@ -905,6 +1183,7 @@ class Scenario:
     authors_note: str = ""
     third_person: bool = False
     character_name: str = ""
+    play_style: str = "prose"
     tags: list[str] = field(default_factory=list)
     story_cards: list[StoryCard] = field(default_factory=list)
     builtin_script: dict[str, Any] = field(default_factory=_default_builtin_script)
@@ -942,6 +1221,7 @@ class Scenario:
             authors_note=str(data.get("authors_note") or ""),
             third_person=bool(data.get("third_person")),
             character_name=str(data.get("character_name") or ""),
+            play_style=normalize_play_style(data.get("play_style")),
             tags=normalize_scenario_tags(data.get("tags") or []),
             story_cards=[StoryCard.from_dict(c) for c in cards_list if isinstance(c, dict)],
             builtin_script=_normalize_builtin_script(data.get("builtin_script")),
@@ -966,6 +1246,7 @@ class Story:
     authors_note: str = ""
     third_person: bool = False
     character_name: str = ""
+    play_style: str = "prose"
     tags: list[str] = field(default_factory=list)
     story_cards: list[StoryCard] = field(default_factory=list)
     memories: list[MemoryItem] = field(default_factory=list)
@@ -999,6 +1280,7 @@ class Story:
             "authors_note": self.authors_note,
             "third_person": self.third_person,
             "character_name": self.character_name,
+            "play_style": self.play_style,
             "story_cards": [asdict(c) for c in self.story_cards],
             "memories": [asdict(m) for m in self.memories],
             "last_summarized_count": self.last_summarized_count,
@@ -1057,6 +1339,7 @@ class Story:
             authors_note=str(data.get("authors_note") or ""),
             third_person=bool(data.get("third_person")),
             character_name=str(data.get("character_name") or ""),
+            play_style=normalize_play_style(data.get("play_style")),
             story_cards=[StoryCard.from_dict(c) for c in raw_cards if isinstance(c, dict)],
             memories=[MemoryItem.from_dict(m) for m in raw_mems if isinstance(m, dict)],
             last_summarized_count=_safe_int(data.get("last_summarized_count"), 0),
@@ -1783,6 +2066,7 @@ def build_context_plan(
     apply_context_scripts: bool = False,
     bump_memory_uses: bool = False,
     guide_text: str = "",
+    action_directive: str = "",
     retry_instructions: str = "",
     previous_draft: str = "",
     max_context_limit: int | None = None,
@@ -1815,7 +2099,12 @@ def build_context_plan(
     prompt_budget = max(64, ctx_limit - reserved_response - thinking_reserve - overhead)
     req_cap = int(prompt_budget * 0.70)
 
-    raw_instructions = story.ai_instructions.strip() or DEFAULT_AI_INSTRUCTIONS
+    default_instr = (
+        DEFAULT_SCREENPLAY_AI_INSTRUCTIONS
+        if story.play_style == "screenplay"
+        else DEFAULT_AI_INSTRUCTIONS
+    )
+    raw_instructions = story.ai_instructions.strip() or default_instr
     raw_summary = story.story_summary.strip()
     raw_world_desc = story.world_description.strip()
     raw_plot = _effective_plot_essentials(story)
@@ -1825,6 +2114,13 @@ def build_context_plan(
     guide_block = (
         f"[Player Guidance (steer this response accordingly without quoting this instruction): {guide_text.strip()}]"
         if guide_text.strip()
+        else ""
+    )
+    action_block = (
+        "[Player Action to Incorporate (weave this action directly into your next screenplay "
+        "action block and show the immediate reaction/consequence; do NOT repeat or quote this instruction): "
+        f"{action_directive.strip()}]"
+        if action_directive.strip()
         else ""
     )
     if retry_instructions.strip():
@@ -1860,15 +2156,18 @@ def build_context_plan(
     used_last_seg = alloc_reserved(last_seg_text)
     used_front = alloc_reserved(raw_front)
     used_guide = alloc_reserved(guide_block)
+    used_action = alloc_reserved(action_block)
     used_retry = alloc_reserved(retry_block)
     raw_front = used_front
     guide_block = used_guide
+    action_block = used_action
     retry_block = used_retry
 
     reserved_req = (
         estimate_tokens(used_front)
         + estimate_tokens(used_last_seg)
         + estimate_tokens(used_guide)
+        + estimate_tokens(used_action)
         + estimate_tokens(used_retry)
     )
     rem_req = max(0, req_cap - reserved_req)
@@ -1980,18 +2279,27 @@ def build_context_plan(
     system_parts = []
     if used_instructions:
         system_parts.append(used_instructions)
+    if story.play_style == "screenplay":
+        system_parts.append(SCREENPLAY_FORMAT_DIRECTIVE)
     if not story.settings.raw_model_output:
         out_toks = max(1, int(story.settings.max_tokens))
-        out_words = max(1, round(out_toks * 0.75))
+        is_screenplay_out = story.play_style == "screenplay"
+        out_words = out_toks if is_screenplay_out else max(1, round(out_toks * 0.75))
         eff = (
             story.settings.reasoning_effort
             or ("medium" if story.settings.enable_thinking else "off")
         ).strip().lower()
         is_thinking = thinking_active if thinking_active is not None else (eff != "off")
+        if is_screenplay_out:
+            limit_line = (
+                f"Target length: ~{out_words} words in the final rendered screenplay text across 3–6 tool calls "
+                "(mixing action and dialogue beats; do not count tool-call JSON syntax). "
+                "Do not stop after a single short block."
+            )
+        else:
+            limit_line = f"Output limit: ~{out_toks} tokens (~{out_words} words). Aim to land cleanly around this length in a single pass—do not count words."
         if is_thinking:
-            budget_lines = [
-                f"Output limit: ~{out_toks} tokens (~{out_words} words). Aim to land cleanly around this length in a single pass—do not count words."
-            ]
+            budget_lines = [limit_line]
             t_max = story.settings.thinking_max_tokens
             if t_max is not None and int(t_max) > 0:
                 budget_lines.append(
@@ -2004,7 +2312,9 @@ def build_context_plan(
                 )
         else:
             budget_lines = [
-                f"Output limit: ~{out_toks} tokens (~{out_words} words). Pace your response to finish cleanly before the limit."
+                limit_line
+                if is_screenplay_out
+                else f"Output limit: ~{out_toks} tokens (~{out_words} words). Pace your response to finish cleanly before the limit."
             ]
         system_parts.append("## Response Budget\n" + "\n".join(budget_lines))
     if used_summary:
@@ -2047,6 +2357,13 @@ def build_context_plan(
                 )
             return f"{joined}\n\nContinue the narrative seamlessly from this point."
         if is_final_turn:
+            if story.play_style == "screenplay":
+                sp_words = max(1, int(story.settings.max_tokens))
+                return (
+                    f"{joined}\n\n"
+                    "[Continue immediately after the beat above using ONLY the `scene`, `action`, and `dialogue` tool calls. "
+                    f"Emit 3–6 alternating action/dialogue beats (~{sp_words} words total) with new forward momentum and dialogue—do NOT repeat recent gestures/props/rain/smiling or stop after one block.]"
+                )
             return (
                 f"{joined}\n\n"
                 "[Continue immediately after the player's action/dialogue above. "
@@ -2057,6 +2374,7 @@ def build_context_plan(
 
     pending_has_opening = False
     pending_only_story = True
+    prev_pending_kind = ""
 
     for seg in kept_segments:
         text = seg.text.strip()
@@ -2074,6 +2392,7 @@ def build_context_plan(
                 pending_user_blocks = []
                 pending_has_opening = False
                 pending_only_story = True
+                prev_pending_kind = ""
             elif messages[-1]["role"] == "assistant":
                 messages.append({
                     "role": "user",
@@ -2086,10 +2405,21 @@ def build_context_plan(
                 pending_user_blocks.append(text)
             elif seg.kind == "story":
                 pending_user_blocks.append(text)
+            elif seg.kind in ("dialogue_character", "dialogue_parenthetical", "dialogue"):
+                pending_only_story = False
+                if (
+                    pending_user_blocks
+                    and prev_pending_kind in ("dialogue_character", "dialogue_parenthetical")
+                    and seg.kind in ("dialogue_parenthetical", "dialogue")
+                ):
+                    pending_user_blocks[-1] = f"{pending_user_blocks[-1]}\n{text}"
+                else:
+                    pending_user_blocks.append(text)
             else:
                 pending_only_story = False
                 ai_line = text if text.startswith(">") else f"> {text}"
                 pending_user_blocks.append(ai_line)
+            prev_pending_kind = seg.kind
 
     if pending_user_blocks:
         messages.append({
@@ -2153,6 +2483,8 @@ def build_context_plan(
         # the model sees the exact latest dialogue/action immediately prior to generating.
         context_block = "\n\n".join(tail_additions)
         messages[-1]["content"] = f"{context_block}\n\n{messages[-1]['content']}"
+    if action_block:
+        messages[-1]["content"] = f"{messages[-1]['content']}\n\n{action_block}"
 
     script_stop = False
     replaced_wholesale = False
@@ -2415,6 +2747,11 @@ def build_context_plan(
                 else []
             ),
             *(
+                [{"key": "action_directive", "label": "Action Input", "text": action_directive.strip()}]
+                if action_directive.strip()
+                else []
+            ),
+            *(
                 [{"key": "retry_instructions", "label": "Retry Instructions", "text": retry_instructions.strip()}]
                 if retry_instructions.strip()
                 else []
@@ -2436,6 +2773,7 @@ def build_chat_messages(
     story: Story,
     apply_context_scripts: bool = False,
     guide_text: str = "",
+    action_directive: str = "",
     retry_instructions: str = "",
     previous_draft: str = "",
     max_context_limit: int | None = None,
@@ -2445,6 +2783,7 @@ def build_chat_messages(
         apply_context_scripts=apply_context_scripts,
         bump_memory_uses=False,
         guide_text=guide_text,
+        action_directive=action_directive,
         retry_instructions=retry_instructions,
         previous_draft=previous_draft,
         max_context_limit=max_context_limit,
@@ -3133,6 +3472,7 @@ def create_scenario(
     authors_note: str = "",
     third_person: bool = False,
     character_name: str = "",
+    play_style: str = "prose",
     tags: list[str] | None = None,
     story_cards: list[dict[str, Any]] | None = None,
     builtin_script: dict[str, Any] | None = None,
@@ -3155,6 +3495,7 @@ def create_scenario(
         authors_note=authors_note.strip(),
         third_person=bool(third_person),
         character_name=character_name.strip(),
+        play_style=normalize_play_style(play_style),
         tags=normalize_scenario_tags(tags or []),
         story_cards=[StoryCard.from_dict(c) for c in (story_cards or [])],
         builtin_script=_normalize_builtin_script(builtin_script),
@@ -3452,6 +3793,7 @@ def create_story_from_scenario(
     enable_inner_self: bool = False,
     enable_auto_cards: bool = False,
     attached_scripts: list[dict[str, Any]] | None = None,
+    play_style: str | None = None,
 ) -> Story:
     scenario = load_scenario(scenario_id) if scenario_id else None
     if scenario is None:
@@ -3467,6 +3809,11 @@ def create_story_from_scenario(
     eff_authors_note = scenario.authors_note if scenario else ""
     eff_third_person = scenario.third_person if scenario else False
     eff_char_name = scenario.character_name if scenario else ""
+    eff_play_style = (
+        normalize_play_style(play_style)
+        if play_style is not None and str(play_style).strip()
+        else normalize_play_style(scenario.play_style if scenario else "prose")
+    )
     eff_cards_raw = (
         [StoryCard.from_dict(asdict(c)) for c in scenario.story_cards]
         if scenario
@@ -3667,7 +4014,11 @@ def create_story_from_scenario(
         ai_instructions=apply_placeholders(
             eff_ai_instructions.strip()
             if eff_ai_instructions.strip()
-            else DEFAULT_AI_INSTRUCTIONS,
+            else (
+                DEFAULT_SCREENPLAY_AI_INSTRUCTIONS
+                if eff_play_style == "screenplay"
+                else DEFAULT_AI_INSTRUCTIONS
+            ),
             answers,
         ),
         story_summary=apply_placeholders(eff_story_summary, answers),
@@ -3675,6 +4026,7 @@ def create_story_from_scenario(
         authors_note=apply_placeholders(eff_authors_note, answers),
         third_person=eff_third_person,
         character_name=char_name,
+        play_style=eff_play_style,
         story_cards=raw_cards,
         builtin_script=story_builtin_script,
         attached_scripts=story_attached_scripts,
