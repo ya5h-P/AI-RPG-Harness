@@ -1238,6 +1238,52 @@ class TestServerAPI(_IsolatedStateMixin):
         self.assertTrue(patch_eth.get("erased_to_here"))
         self.assertEqual([s["id"] for s in patch_eth["story"]["segments"]], [s0_id])
 
+    def test_rewind_to_cursor(self):
+        st, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+        self.assertEqual(st, 201)
+        story_id = created["story"]["id"]
+        s0_id = created["story"]["segments"][0]["id"]
+
+        _, a1 = self._req("POST", f"/api/stories/{story_id}/append", {"mode": "story", "text": "First half. Second half."})
+        _, a2 = self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": "later action"})
+        s1_id = a1["segment"]["id"]
+
+        # Mid-segment rewind truncates s1 and drops s2 in one atomic step
+        st, rw_res = self._req(
+            "POST",
+            f"/api/stories/{story_id}/rewind-to-cursor",
+            {"seg_id": s1_id, "text_before": "First half. "},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(rw_res["rewound"], 2)
+        self.assertEqual([s["id"] for s in rw_res["story"]["segments"]], [s0_id, s1_id])
+        self.assertEqual(rw_res["story"]["segments"][-1]["text"], "First half.")
+
+        # No-op at end of last segment with unchanged text
+        st, noop_res = self._req(
+            "POST",
+            f"/api/stories/{story_id}/rewind-to-cursor",
+            {"seg_id": s1_id, "text_before": "First half."},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(noop_res["rewound"], 0)
+
+        # Single undo restores full s1 text and s2
+        st, undo_res = self._req("POST", f"/api/stories/{story_id}/undo", {})
+        self.assertEqual(st, 200)
+        self.assertEqual([s["id"] for s in undo_res["story"]["segments"]], [s0_id, s1_id, a2["segment"]["id"]])
+        self.assertEqual(undo_res["story"]["segments"][1]["text"], "First half. Second half.")
+
+        # Blank text_before erases s1 and following segments
+        st, blank_res = self._req(
+            "POST",
+            f"/api/stories/{story_id}/rewind-to-cursor",
+            {"seg_id": s1_id, "text_before": "   "},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(blank_res["rewound"], 2)
+        self.assertEqual([s["id"] for s in blank_res["story"]["segments"]], [s0_id])
+
     def test_cards_import_export_and_adventure_zip(self):
         import io
         import zipfile

@@ -709,8 +709,36 @@ button:disabled {
   color: #ffffff;
 }
 
-.segment-editing {
-  padding: 4px 10px;
+.segment.segment-editing {
+  outline: none;
+  cursor: text;
+  caret-color: var(--accent-strong);
+}
+
+.segment.segment-inline.segment-editing {
+  background: rgba(217, 155, 82, 0.14);
+  box-shadow: -3px 0 0 rgba(217, 155, 82, 0.14), 3px 0 0 rgba(217, 155, 82, 0.14);
+  border-radius: 3px;
+  color: #ffffff;
+  text-decoration: none;
+  min-width: 1ch;
+}
+
+.segment.segment-inline.segment-editing:empty {
+  display: inline-block;
+  min-width: 1ch;
+  min-height: 1.2em;
+  vertical-align: bottom;
+}
+
+.segment.segment-action.segment-editing {
+  flex-shrink: 0;
+  box-shadow: 0 0 0 1px rgba(217, 155, 82, 0.55);
+  color: #ffffff;
+}
+
+.segment.segment-action.segment-editing:empty {
+  min-height: calc(1.7em + 12px);
 }
 
 .segment-action-bar {
@@ -725,6 +753,18 @@ button:disabled {
   background: var(--bg-elev);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
+}
+
+.segment-action-bar.is-editing {
+  border-top-color: var(--accent);
+  padding: 8px 12px max(10px, env(safe-area-inset-bottom));
+}
+
+.seg-edit-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .seg-bar-close {
@@ -759,30 +799,21 @@ button:disabled {
   color: var(--danger);
 }
 
-.segment-edit-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  font-family: var(--font-sans);
+.seg-action-btn.save {
+  background: var(--accent);
+  color: #111318;
+  font-weight: 600;
+  padding: 3px 10px;
 }
 
-.segment-edit-box textarea {
-  width: 100%;
-  background: var(--bg-panel);
-  border: 1px solid var(--accent);
-  color: var(--text);
-  border-radius: 6px;
-  padding: 8px 10px;
-  font-family: inherit;
-  font-size: 0.96rem;
-  line-height: 1.5;
-  resize: vertical;
+.seg-action-btn.save:hover {
+  background: var(--accent-strong);
+  color: #111318;
 }
 
-.segment-edit-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
+.seg-action-btn.save:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .streaming-cursor::after {

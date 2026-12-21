@@ -16,6 +16,7 @@
     userStoppedGeneration: false,
     abortController: null,
     editingSegmentId: null,
+    inlineEditRange: null,
     activeToolbarSegmentId: null,
     editingScenarioId: null,
     editingScenarioChoices: [],
@@ -1123,12 +1124,230 @@
     });
   }
 
+  function readInlineEditorText(el) {
+    if (!el) return "";
+    const raw = el.querySelector("br, div, p") ? el.innerText : el.textContent;
+    return String(raw || "").replace(/\r\n?/g, "\n");
+  }
+
+  function getActiveInlineEditor() {
+    if (!state.editingSegmentId || !els.storyFeed) return null;
+    return els.storyFeed.querySelector(".segment.segment-editing");
+  }
+
+  function extractFragmentText(node) {
+    let out = "";
+    for (const child of node.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        out += child.nodeValue || "";
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const tag = child.tagName;
+        if (tag === "BR") {
+          out += "\n";
+        } else if (tag === "DIV" || tag === "P") {
+          if (out && !out.endsWith("\n")) out += "\n";
+          out += extractFragmentText(child);
+        } else {
+          out += extractFragmentText(child);
+        }
+      }
+    }
+    return out;
+  }
+
+  function getActiveInlineRange(editorEl) {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      if (editorEl.contains(range.startContainer)) {
+        return range.cloneRange();
+      }
+    }
+    if (state.inlineEditRange && editorEl.contains(state.inlineEditRange.startContainer)) {
+      return state.inlineEditRange.cloneRange();
+    }
+    return null;
+  }
+
+  function getTextBeforeCursor(editorEl) {
+    const range = getActiveInlineRange(editorEl);
+    if (!range) return null;
+    const preRange = document.createRange();
+    preRange.selectNodeContents(editorEl);
+    preRange.setEnd(range.startContainer, range.startOffset);
+    if (!editorEl.querySelector("br, div, p")) {
+      return preRange.toString().replace(/\r\n?/g, "\n");
+    }
+    return extractFragmentText(preRange.cloneContents()).replace(/\r\n?/g, "\n");
+  }
+
+  function cancelInlineEdit() {
+    if (!state.editingSegmentId) return;
+    const prevScrollTop = els.storyFeed.scrollTop;
+    state.editingSegmentId = null;
+    state.inlineEditRange = null;
+    renderStoryFeed();
+    els.storyFeed.scrollTop = prevScrollTop;
+  }
+
+  async function commitInlineEdit(segId, saveBtn = null, cancelBtn = null, rewindBtn = null) {
+    const editorEl = getActiveInlineEditor();
+    if (!editorEl || state.isMutating || state.isGenerating) return;
+    const nextText = readInlineEditorText(editorEl);
+    if (saveBtn) saveBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (rewindBtn) rewindBtn.disabled = true;
+    try {
+      await saveEditedSegment(segId, nextText);
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+      if (rewindBtn) rewindBtn.disabled = false;
+    }
+  }
+
+  async function rewindInlineEdit(segId, rewindBtn = null, saveBtn = null, cancelBtn = null) {
+    const editorEl = getActiveInlineEditor();
+    if (!editorEl || state.isMutating || state.isGenerating) return;
+    const textBefore = getTextBeforeCursor(editorEl);
+    if (textBefore === null) {
+      showError("Place your cursor where you want to rewind to.");
+      return;
+    }
+    if (rewindBtn) rewindBtn.disabled = true;
+    if (saveBtn) saveBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    try {
+      await runStoryMutation(async (targetId) => {
+        const res = await api(
+          `/api/stories/${encodeURIComponent(targetId)}/rewind-to-cursor`,
+          {
+            method: "POST",
+            body: JSON.stringify({ seg_id: segId, text_before: textBefore }),
+          }
+        );
+        if (state.currentStory?.id !== targetId) return;
+        const prevScrollTop = els.storyFeed.scrollTop;
+        state.currentStory = res.story;
+        state.editingSegmentId = null;
+        state.inlineEditRange = null;
+        renderStoryFeed();
+        els.storyFeed.scrollTop = prevScrollTop;
+        refreshStoriesList();
+        if (isChronicleAttachedToStory(state.currentStory)) {
+          refreshChronicle({ storyId: targetId }).catch(() => {});
+        }
+      });
+    } finally {
+      if (rewindBtn) rewindBtn.disabled = false;
+      if (saveBtn) saveBtn.disabled = false;
+      if (cancelBtn) cancelBtn.disabled = false;
+    }
+  }
+
+  function setupInlineEditor(el, seg) {
+    el.contentEditable = "plaintext-only";
+    const hasPlaintextOnly = el.contentEditable === "plaintext-only";
+    if (!hasPlaintextOnly) {
+      el.contentEditable = "true";
+    }
+    el.spellcheck = true;
+    el.setAttribute("role", "textbox");
+    el.setAttribute("aria-multiline", "true");
+    el.setAttribute("aria-label", `Edit ${seg.kind} segment`);
+    el.textContent = seg.text;
+
+    const rememberSelection = () => {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (el.contains(range.startContainer)) {
+          state.inlineEditRange = range.cloneRange();
+        }
+      }
+    };
+    el.addEventListener("keyup", rememberSelection);
+    el.addEventListener("mouseup", rememberSelection);
+    el.addEventListener("touchend", rememberSelection, { passive: true });
+    el.addEventListener("input", rememberSelection);
+
+    el.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        const saveBtn = els.segmentActionBar?.querySelector(".seg-action-btn.save");
+        const cancelBtn = els.segmentActionBar?.querySelector(".seg-action-btn.cancel");
+        const rewindBtn = els.segmentActionBar?.querySelector(".seg-action-btn.rewind");
+        commitInlineEdit(seg.id, saveBtn, cancelBtn, rewindBtn);
+      } else if (!hasPlaintextOnly && e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        document.execCommand("insertText", false, "\n");
+      }
+    });
+
+    if (!hasPlaintextOnly) {
+      el.addEventListener("paste", (e) => {
+        e.preventDefault();
+        const text = e.clipboardData?.getData("text/plain") || "";
+        document.execCommand("insertText", false, text);
+      });
+    }
+  }
+
   function renderSegmentActionBar() {
     const bar = els.segmentActionBar;
     if (!bar) return;
     const segs = state.currentStory?.segments || [];
+    if (state.editingSegmentId && !state.isGenerating) {
+      const editSeg = segs.find((s) => s.id === state.editingSegmentId);
+      if (editSeg) {
+        bar.innerHTML = "";
+        bar.classList.add("is-editing");
+        const badge = document.createElement("span");
+        badge.className = "seg-badge";
+        badge.textContent = `editing ${editSeg.kind}`;
+
+        const rewindBtn = document.createElement("button");
+        rewindBtn.type = "button";
+        rewindBtn.className = "seg-action-btn del rewind";
+        rewindBtn.title = "Keep text before cursor and erase everything after";
+        rewindBtn.textContent = "↶ Rewind";
+        rewindBtn.addEventListener("mousedown", (e) => e.preventDefault());
+
+        const actions = document.createElement("div");
+        actions.className = "seg-edit-actions";
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "seg-action-btn cancel";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.onclick = () => cancelInlineEdit();
+
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "seg-action-btn save";
+        saveBtn.textContent = "Save";
+        saveBtn.onclick = () => commitInlineEdit(editSeg.id, saveBtn, cancelBtn, rewindBtn);
+        rewindBtn.onclick = () => rewindInlineEdit(editSeg.id, rewindBtn, saveBtn, cancelBtn);
+
+        actions.append(cancelBtn, saveBtn);
+        bar.append(badge, rewindBtn, actions);
+        bar.classList.remove("hidden");
+        if (els.composer) {
+          els.composer.classList.add("hidden");
+        }
+        return;
+      }
+      state.editingSegmentId = null;
+      state.inlineEditRange = null;
+    }
+
+    bar.classList.remove("is-editing");
+    const isChatSetup = state.activeView === "play" && !state.currentStory && Boolean(state.chatSetup);
+    if (els.composer) {
+      els.composer.classList.toggle("hidden", isChatSetup);
+    }
     const seg = segs.find((s) => s.id === state.activeToolbarSegmentId);
-    if (!seg || state.isGenerating || state.editingSegmentId) {
+    if (!seg || state.isGenerating) {
       bar.innerHTML = "";
       bar.classList.add("hidden");
       return;
@@ -1146,9 +1365,11 @@
       editBtn.className = "seg-action-btn";
       editBtn.textContent = "Edit";
       editBtn.onclick = () => {
+        const prevScrollTop = els.storyFeed.scrollTop;
         state.activeToolbarSegmentId = null;
         state.editingSegmentId = seg.id;
         renderStoryFeed();
+        els.storyFeed.scrollTop = prevScrollTop;
       };
 
       const delBtn = document.createElement("button");
@@ -1393,6 +1614,7 @@
 
     let activeProseRun = null;
     let prevInlineSeg = null;
+    let editingEl = null;
     let latestAiSegId = null;
     for (let i = segs.length - 1; i >= 0; i--) {
       if (segs[i].kind === "ai") {
@@ -1411,56 +1633,13 @@
         seg.variants.length > 1;
       const isEditing = state.editingSegmentId === seg.id;
 
-      if (isEditing) {
-        activeProseRun = null;
-        prevInlineSeg = null;
-        const el = document.createElement("div");
-        el.className = `segment kind-${seg.kind} segment-editing`;
-        el.dataset.segId = seg.id;
-
-        const box = document.createElement("div");
-        box.className = "segment-edit-box";
-        const ta = document.createElement("textarea");
-        ta.rows = Math.max(2, Math.min(10, seg.text.split("\n").length + 1));
-        ta.value = seg.text;
-        const actions = document.createElement("div");
-        actions.className = "segment-edit-actions";
-
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "secondary-btn";
-        cancelBtn.textContent = "Cancel";
-        cancelBtn.onclick = () => {
-          state.editingSegmentId = null;
-          renderStoryFeed();
-        };
-
-        const saveBtn = document.createElement("button");
-        saveBtn.type = "button";
-        saveBtn.className = "primary-btn";
-        saveBtn.textContent = "Save";
-        saveBtn.onclick = async () => {
-          saveBtn.disabled = true;
-          try {
-            await saveEditedSegment(seg.id, ta.value);
-          } finally {
-            saveBtn.disabled = false;
-          }
-        };
-
-        actions.append(cancelBtn, saveBtn);
-        box.append(ta, actions);
-        el.appendChild(box);
-        feed.appendChild(el);
-        continue;
-      }
-
       const bindSegmentToolbarClick = (el, shouldIgnore = null) => {
         el.addEventListener("click", (e) => {
           if (
             (shouldIgnore && shouldIgnore()) ||
             state.isGenerating ||
-            e.target.closest(".segment-edit-box") ||
+            state.editingSegmentId ||
+            e.target.closest(".segment-editing") ||
             window.getSelection()?.toString()
           ) {
             return;
@@ -1483,15 +1662,21 @@
         const el = document.createElement("div");
         el.className =
           `segment segment-action kind-${seg.kind}` +
-          (state.activeToolbarSegmentId === seg.id ? " toolbar-open" : "");
+          (isEditing ? " segment-editing" : "") +
+          (!isEditing && state.activeToolbarSegmentId === seg.id ? " toolbar-open" : "");
         el.dataset.segId = seg.id;
 
-        const textSpan = document.createElement("span");
-        textSpan.className = "segment-text";
-        textSpan.textContent = seg.text;
+        if (isEditing) {
+          setupInlineEditor(el, seg);
+          editingEl = el;
+        } else {
+          const textSpan = document.createElement("span");
+          textSpan.className = "segment-text";
+          textSpan.textContent = seg.text;
 
-        el.appendChild(textSpan);
-        bindSegmentToolbarClick(el);
+          el.appendChild(textSpan);
+          bindSegmentToolbarClick(el);
+        }
         feed.appendChild(el);
         continue;
       }
@@ -1499,79 +1684,85 @@
       const el = document.createElement("span");
       el.className =
         `segment segment-inline kind-${seg.kind}` +
+        (isEditing ? " segment-editing" : "") +
         (seg.id === latestAiSegId ? " latest-ai-turn" : "") +
-        (state.activeToolbarSegmentId === seg.id ? " toolbar-open" : "") +
+        (!isEditing && state.activeToolbarSegmentId === seg.id ? " toolbar-open" : "") +
         (canSwipeRetry ? " swipable-retry" : "");
       el.dataset.segId = seg.id;
 
-      let justSwiped = false;
-      const textSpan = document.createElement("span");
-      textSpan.className = "segment-text";
-      textSpan.textContent = seg.text;
-      el.appendChild(textSpan);
+      if (isEditing) {
+        setupInlineEditor(el, seg);
+        editingEl = el;
+      } else {
+        let justSwiped = false;
+        const textSpan = document.createElement("span");
+        textSpan.className = "segment-text";
+        textSpan.textContent = seg.text;
+        el.appendChild(textSpan);
 
-      if (canSwipeRetry) {
-        let startX = 0;
-        let startY = 0;
-        let startTime = 0;
-        let dragDx = 0;
-        let axisLock = null;
+        if (canSwipeRetry) {
+          let startX = 0;
+          let startY = 0;
+          let startTime = 0;
+          let dragDx = 0;
+          let axisLock = null;
 
-        el.addEventListener(
-          "touchstart",
-          (e) => {
-            if (e.touches.length !== 1) return;
-            startX = e.touches[0].clientX;
-            startY = e.touches[0].clientY;
-            startTime = Date.now();
-            dragDx = 0;
+          el.addEventListener(
+            "touchstart",
+            (e) => {
+              if (e.touches.length !== 1) return;
+              startX = e.touches[0].clientX;
+              startY = e.touches[0].clientY;
+              startTime = Date.now();
+              dragDx = 0;
+              axisLock = null;
+            },
+            { passive: true }
+          );
+          el.addEventListener(
+            "touchmove",
+            (e) => {
+              if (e.touches.length !== 1 || axisLock === "y") return;
+              const dx = e.touches[0].clientX - startX;
+              const dy = e.touches[0].clientY - startY;
+              if (axisLock === null) {
+                if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                  axisLock = "x";
+                  justSwiped = true;
+                } else if (Math.abs(dy) > 12) {
+                  axisLock = "y";
+                  return;
+                } else {
+                  return;
+                }
+              }
+              dragDx = dx;
+            },
+            { passive: true }
+          );
+          const finishDrag = (commit) => {
+            if (axisLock === "x") {
+              const elapsed = Math.max(1, Date.now() - startTime);
+              const vx = dragDx / elapsed;
+              if (commit && !window.getSelection()?.toString()) {
+                if (dragDx < -80 || (dragDx < -48 && vx < -0.5)) {
+                  cycleRetryVariant(1).catch((err) => showError(err.message));
+                } else if (dragDx > 80 || (dragDx > 48 && vx > 0.5)) {
+                  cycleRetryVariant(-1).catch((err) => showError(err.message));
+                }
+              }
+              setTimeout(() => {
+                justSwiped = false;
+              }, 140);
+            }
             axisLock = null;
-          },
-          { passive: true }
-        );
-        el.addEventListener(
-          "touchmove",
-          (e) => {
-            if (e.touches.length !== 1 || axisLock === "y") return;
-            const dx = e.touches[0].clientX - startX;
-            const dy = e.touches[0].clientY - startY;
-            if (axisLock === null) {
-              if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.4) {
-                axisLock = "x";
-                justSwiped = true;
-              } else if (Math.abs(dy) > 12) {
-                axisLock = "y";
-                return;
-              } else {
-                return;
-              }
-            }
-            dragDx = dx;
-          },
-          { passive: true }
-        );
-        const finishDrag = (commit) => {
-          if (axisLock === "x") {
-            const elapsed = Math.max(1, Date.now() - startTime);
-            const vx = dragDx / elapsed;
-            if (commit && !window.getSelection()?.toString()) {
-              if (dragDx < -80 || (dragDx < -48 && vx < -0.5)) {
-                cycleRetryVariant(1).catch((err) => showError(err.message));
-              } else if (dragDx > 80 || (dragDx > 48 && vx > 0.5)) {
-                cycleRetryVariant(-1).catch((err) => showError(err.message));
-              }
-            }
-            setTimeout(() => {
-              justSwiped = false;
-            }, 140);
-          }
-          axisLock = null;
-        };
-        el.addEventListener("touchend", () => finishDrag(true), { passive: true });
-        el.addEventListener("touchcancel", () => finishDrag(false), { passive: true });
-      }
+          };
+          el.addEventListener("touchend", () => finishDrag(true), { passive: true });
+          el.addEventListener("touchcancel", () => finishDrag(false), { passive: true });
+        }
 
-      bindSegmentToolbarClick(el, () => justSwiped);
+        bindSegmentToolbarClick(el, () => justSwiped);
+      }
 
       if (!activeProseRun) {
         activeProseRun = document.createElement("div");
@@ -1590,6 +1781,9 @@
 
     renderSegmentActionBar();
     updateControlsState();
+    if (editingEl) {
+      editingEl.focus({ preventScroll: true });
+    }
   }
 
   function setHomeTab(tab) {
@@ -1652,7 +1846,7 @@
     }
     syncChroniclePill();
     if (els.composer) {
-      els.composer.classList.toggle("hidden", isChatSetup);
+      els.composer.classList.toggle("hidden", isChatSetup || Boolean(state.editingSegmentId));
     }
     if (els.composerTop) {
       els.composerTop.classList.toggle("hidden", isChatSetup);
@@ -3798,9 +3992,12 @@
         }
       );
       if (state.currentStory?.id !== targetId) return;
+      const prevScrollTop = els.storyFeed.scrollTop;
       state.currentStory = data.story;
       state.editingSegmentId = null;
+      state.inlineEditRange = null;
       renderStoryFeed();
+      els.storyFeed.scrollTop = prevScrollTop;
       refreshStoriesList();
     });
   }
@@ -5104,6 +5301,18 @@
       });
     });
 
+    document.addEventListener("selectionchange", () => {
+      const editorEl = getActiveInlineEditor();
+      if (!editorEl) return;
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (editorEl.contains(range.startContainer)) {
+          state.inlineEditRange = range.cloneRange();
+        }
+      }
+    });
+
     document.addEventListener("click", (e) => {
       if (els.modeSwitcher.classList.contains("expanded") && !els.modeSwitcher.contains(e.target)) {
         setModeExpanded(false);
@@ -5171,8 +5380,7 @@
         return true;
       }
       if (state.editingSegmentId) {
-        state.editingSegmentId = null;
-        renderStoryFeed();
+        cancelInlineEdit();
         return true;
       }
       if (state.activeToolbarSegmentId) {

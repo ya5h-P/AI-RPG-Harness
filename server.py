@@ -51,6 +51,7 @@ from harness import (
     ensure_scenarios_dir,
     erase_last_segment,
     erase_to_here,
+    rewind_to_cursor,
     estimate_tokens,
     export_adventure_zip,
     export_story_cards_aidungeon,
@@ -1700,6 +1701,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if action == "erase-to-here":
                 self._handle_erase_to_here(story_id, str(body.get("seg_id") or ""))
                 return
+            if action == "rewind-to-cursor":
+                self._handle_rewind_to_cursor(
+                    story_id,
+                    str(body.get("seg_id") or ""),
+                    str(body.get("text_before") or ""),
+                )
+                return
             if action == "generate":
                 self._handle_generate_stream(story_id, body)
                 return
@@ -2331,6 +2339,22 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
         self._send_json(200, {"erased": erased, "story": story.to_client_dict()})
+
+    def _handle_rewind_to_cursor(self, story_id: str, seg_id: str, text_before: str) -> None:
+        if self._reject_if_generating(story_id):
+            return
+        with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
+            story = load_story(story_id)
+            if story is None:
+                self._send_error_json(404, "Story not found")
+                return
+            rewound = rewind_to_cursor(story, seg_id, text_before)
+            if rewound > 0:
+                _bump_chronicle_epoch(story_id)
+                save_story(story)
+        self._send_json(200, {"rewound": rewound, "story": story.to_client_dict()})
 
     def _handle_generate_stream(self, story_id: str, body: dict[str, Any]) -> None:
         if _is_chronicle_updating(story_id):

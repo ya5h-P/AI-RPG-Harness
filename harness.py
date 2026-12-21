@@ -1544,6 +1544,32 @@ def erase_to_here(story: Story, seg_id: str) -> int:
     return erased
 
 
+def rewind_to_cursor(story: Story, seg_id: str, text_before: str) -> int:
+    """Truncate story at seg_id keeping text_before and erasing following segments atomically."""
+    idx = next((i for i, s in enumerate(story.segments) if s.id == seg_id), -1)
+    if idx < 0:
+        return 0
+    trimmed = str(text_before or "").strip()
+    if not trimmed:
+        return erase_to_here(story, seg_id)
+    target = story.segments[idx]
+    text_changed = trimmed != target.text
+    following = story.segments[idx + 1 :]
+    if not text_changed and not following:
+        return 0
+    push_undo_snapshot(story)
+    removed_ids = [s.id for s in following]
+    if text_changed:
+        target.text = trimmed
+        if target.variants and 0 <= target.variant_idx < len(target.variants):
+            target.variants[target.variant_idx] = trimmed
+        removed_ids.insert(0, seg_id)
+    story.segments = story.segments[: idx + 1]
+    chronicle.rewind_for_removed_segments(story, removed_ids)
+    _sync_memory_bounds(story)
+    return len(following) + (1 if text_changed else 0)
+
+
 def export_story_cards_aidungeon(story: Story) -> list[dict[str, Any]]:
     return [
         {
