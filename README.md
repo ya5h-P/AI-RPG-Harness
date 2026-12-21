@@ -80,7 +80,7 @@ AI RPG Harness gives you a clean, distraction-free dark-mode home for interactiv
 - **Local or Cloud AI:** Works with **llama.cpp**, **Ollama**, **LM Studio**, **vLLM**, **OpenRouter**, **OpenAI**, and other OpenAI-compatible servers. Switch endpoints or models right inside the app—no restart needed.
 - **Smart Model Adaptation & KV Caching:** Automatically detects your model's maximum context window, enforces model-supported **Thinking / Reasoning** effort levels (with an adjustable **Thinking Limit** slider), and preserves single-turn thinking for **KV prompt cache** hits.
 - **Server-Side Generation & Auto-Resume:** Responses continue generating on the server even if you switch tabs or lose connection on mobile, and resume streaming automatically when you reconnect.
-- **One-Click Community Scripts:** Toggle **🎭 Inner Self** (NPC memory, goals, and secrets) and **✨ Auto-Cards** (automatic Story Card creation) right when starting an adventure, or write and test your own JavaScript hooks.
+- **Native Chronicle Engine & Community Scripts:** Toggle **Chronicle (⏳🎭🎴)** for built-in time/obligation tracking, Inner Self++ NPC brains, and Auto-Cards++ lore memory—or use auto-detected community scripts (**Inner Self**, **Auto-Cards**, **LoLa**, **Living Characters**, **Story Card Extension**, **Toolbox**, **MMSv5**) with manual override controls and automatic mutual exclusions, or write your own JavaScript hooks.
 - **Play on Your Phone:** Responsive mobile layout (including a single-row mobile Home toolbar) with swipe gestures and one-command [Tailscale](https://tailscale.com/) support so you can keep playing from anywhere.
 - **Instant Auto-Save & `.zip` Backups:** Every setting change saves automatically, and you can download any adventure as a `.zip` backup anytime.
 
@@ -171,7 +171,7 @@ To connect to Ollama, LM Studio, or a cloud provider:
 ### 2. Start an Adventure
 - Switch between **Adventures** (saved stories) and **Scenarios** (starter worlds, custom scenarios, or imported scenarios).
 - Use the search bar, **Sort** icon, and **Tags** filter to find worlds quickly—or use **`+ Create`** and the **Import** icon button in the top-right.
-- Click any scenario card to open **Scenario Preview**, then click **Play** to launch the conversational in-chat setup (where you can also toggle **🎭 Inner Self** and **✨ Auto-Cards** with one click).
+- Click any scenario card to open **Scenario Preview**, then click **Play** to launch the conversational in-chat setup (where you can also toggle **Chronicle (⏳🎭🎴)** or community scripts like **🎭 Inner Self** and **✨ Auto-Cards** with one click).
 
 ### 3. Take Turns & Steer the Story
 Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how your turn is sent:
@@ -202,9 +202,10 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 
 | Component | Files | Implementation Details |
 | :--- | :--- | :--- |
-| **HTTP & SSE Server** | `server.py` | Python 3.10+ stdlib `ThreadingHTTPServer`, per-story `threading.Lock` synchronization, SSRF-hardened IP-pinned proxy with redirect validation, Server-Sent Events (SSE) streaming, `30s` idle socket timeout, and graceful client-disconnect handling. |
-| **Core Engine** | `harness.py` | Dataclass models (`Story`, `Scenario`, `StoryCard`, `MemoryItem`, `Script`, `Segment`), recursive Multiple Choice inheritance (up to depth 12), `${placeholder}` substitution, context planner, TF-IDF Memory Bank, and atomic JSON writes (`.tmp` + `os.replace`) for script files. |
-| **SQLite Storage** | `db.py` | Stdlib `sqlite3` layer in WAL mode (`data/ai_dungeon.db`) storing `scenarios`, `stories`, and `kv` entries (`settings`, `tag_library`, `scenarios_seeded`). |
+| **HTTP & SSE Server** | `server.py` | Python 3.10+ stdlib `ThreadingHTTPServer`, per-story `threading.Lock` synchronization, SSRF-hardened IP-pinned proxy with redirect validation, Server-Sent Events (SSE) streaming, optional `gzip` compression (`>= 1 KB` JSON/text responses), Chronicle endpoints (`GET`/`PATCH /api/stories/<id>/chronicle`, `POST /api/stories/<id>/chronicle/update`) with async background updates, `30s` idle socket timeout, and graceful client-disconnect handling. |
+| **Core Engine** | `harness.py` | Dataclass models (`Story`, `Scenario`, `StoryCard`, `MemoryItem`, `Script`, `Segment`), `to_client_dict()` (strips undo/redo stacks from API payloads), `list_scenario_summaries()`, recursive Multiple Choice inheritance (up to depth 12), `${placeholder}` substitution, context planner, TF-IDF Memory Bank, community script auto-detection with `scripts_overridden` and `SCRIPT_MUTUAL_EXCLUSIONS`, and atomic JSON writes (`.tmp` + `os.replace`) for script files. |
+| **Native Chronicle Engine** | `chronicle.py` | Pure-Python engine (`native-chronicle`) combining living clock & obligation tracking, Inner Self++ NPC dossiers & presence detection, echo detection, and Auto-Cards++ candidate scanning, card generation, and memory compression; mutually exclusive with overlapping community JS scripts (`Inner Self`, `Auto-Cards`, `LoLa`, `MMSv5`). |
+| **SQLite Storage** | `db.py` | Stdlib `sqlite3` layer in WAL mode (`data/ai_dungeon.db`) storing `scenarios` (with precomputed `summary` JSON), `stories`, `story_history` (split `undo_stack`/`redo_stack`), and `kv` entries (`settings`, `tag_library`, `scenarios_seeded`), with schema migration and Python fallback validation for story JSON rows. |
 | **JS Script Sandbox** | `script_runner.py` | Isolated Node.js `vm` execution per hook (`library`, `input`, `context`, `output`) with timeouts (`2.5s` library, `3.0s` hook, `8.0s` subprocess). Exposes AI Dungeon-compatible `state`, `info`, `history`, `storyCards` / `worldInfo`, `quests`, and card CRUD helpers. |
 | **URL Importer** | `aidungeon_importer.mjs` | Optional Playwright (headless Firefox) GraphQL response interceptor for `play.aidungeon.com`, with recursive option-tree hydration (up to depth 4, max 30 fetches, default `65s` import budget). |
 | **Web Frontend** | `static/index.html`, `static/style.css`, `static/app.js` | Zero-build vanilla HTML/CSS/JS SPA with SSE streaming, touch swipe carousel for retry variants, and debounced auto-save settings. |
@@ -256,13 +257,15 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 
 ```text
 .
-├── server.py                # Stdlib HTTP/SSE server, REST API & OpenAI-compatible LLM proxy
-├── harness.py               # Data models, choice inheritance, context planner, memory & dedup
-├── db.py                    # Stdlib SQLite (WAL) storage layer for stories, scenarios & kv state
+├── server.py                # Stdlib HTTP/SSE server, gzip, REST API & OpenAI-compatible LLM proxy
+├── harness.py               # Data models, choice inheritance, script detection, context planner & memory
+├── chronicle.py             # Native Chronicle engine (clock/obligations, NPC brains & Auto-Cards++)
+├── db.py                    # Stdlib SQLite (WAL) storage layer for stories, history, scenarios & kv
 ├── script_runner.py         # Node.js vm runner for AI Dungeon-compatible JS hooks
 ├── aidungeon_importer.mjs   # Optional Playwright scraper for play.aidungeon.com scenarios
 ├── start.sh                 # Launcher, Tailscale binding, background control, status & test runner
 ├── test_harness.py          # Automated unit & API test suite
+├── test_chronicle.py        # Native Chronicle engine & server integration tests
 ├── package.json             # Optional Playwright dependency & test/check scripts
 ├── .github/workflows/ci.yml # CI running unittest discovery & JS syntax checks
 ├── docs/screenshots/        # README UI screenshots
@@ -273,7 +276,7 @@ Click the mode pill at the bottom-left (or use keyboard shortcuts) to choose how
 ```
 
 **Runtime files created locally under `data/` (gitignored):**
-- `data/ai_dungeon.db` — SQLite database (WAL mode) storing saved adventures (`stories`), seeded & user scenarios (`scenarios`), and key-value state (`settings`, `tag_library`, `scenarios_seeded`)
+- `data/ai_dungeon.db` — SQLite database (WAL mode) storing saved adventures (`stories`), split undo/redo stacks (`story_history`), seeded & user scenarios (`scenarios` with cached `summary`), and key-value state (`settings`, `tag_library`, `scenarios_seeded`)
 - `data/scripts/` — Reusable scripts and cached community scripts (`Inner Self`, `Auto-Cards`, `LoLa`, `Living Characters`, `Story Card Extension`, `Toolbox`, `MMSv5`)
 - `data/logs/` — Background server logs (`server.log`, `llama-server.log`)
 
@@ -285,8 +288,8 @@ No live LLM server is required—the suite uses local mock HTTP servers in isola
 
 ```bash
 ./start.sh test
-# or directly:
-python3 -m unittest -v test_harness.py
+# or run all test suites (test_harness.py + test_chronicle.py):
+python3 -m unittest discover -v -p "test_*.py"
 # or run the CI checks (tests + JS syntax check):
 npm test
 ```
