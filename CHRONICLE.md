@@ -1,290 +1,276 @@
 # Chronicle Engine (`chronicle.py`)
 
-**Chronicle (`⏳🎭🎴`)** is the built-in, pure-Python storytelling engine for AI RPG Harness. It replaces overlapping JavaScript community scripts with a single native backend that runs asynchronously after each AI turn and injects cache-friendly world state back into the prompt.
-
-| Property | Value |
-| :--- | :--- |
-| Script ID | `native-chronicle` |
-| Display Name | `Chronicle (⏳🎭🎴)` |
-| Version | `1.0` |
-| Module | [chronicle.py](chronicle.py) |
-| Server integration | [server.py](server.py) |
-| Core / prompt integration | [harness.py](harness.py) |
-| Tests | [test_chronicle.py](test_chronicle.py) |
-| Storage | `story.script_state["chronicle"]` and `story.script_state["chronicle_checkpoints"]` inside `data/ai_dungeon.db` |
-| External dependencies | None (Python stdlib only) |
+**Chronicle (`⏳🎭🎴`)** is the built-in, pure-Python storytelling engine for AI RPG Harness. It tracks world time, obligations, NPC knowledge/state, hard facts, timeline events, prose echoes, and Auto-Cards++ lore memory—running asynchronously after each AI turn and feeding compact, KV-cache-friendly blocks back into the prompt.
 
 ---
 
-## Core Capabilities
-
-1. **Living Clock & Obligations:** Tracks in-world day, clock time (`HH:MM`), time-of-day period, weather, location, elapsed deltas, and deadlines/routines (`upcoming` → `due_now` → `late` → `missed`).
-2. **Inner Self++ NPC Brains:** Tracks named NPCs with voice, goal, mood, private thought (spoiler-gated in UI), relationship, `knows` vs `does_not_know` anti-omniscience lists, present/offscreen status, aliases, and timestamped memories.
-3. **Auto-Cards++ Lore Memory:** Scans recent turns for recurring entities, enforces cooldowns and banned/opening-title filters, generates grounded Story Card entries on demand, stores timestamped card memories outside `card.entry`, and compresses old memories past a configurable character limit.
-4. **Hard Facts Ledger & Timeline:** Keeps settled truths and notable milestone events in a prefix-stable block to maximize LLM KV-cache hits.
-5. **Living-World Director & Echo Guard:** Tracks scene tempo and optional one-sentence nudges, plus a pure-Python repetition detector that whispers soft style notes when recent AI turns overuse crutch phrases.
-6. **Checkpoints & Rewind:** Saves pre-update snapshots per AI segment so `erase`, `erase_to_here`, retry replacement, and manual re-runs rewind Chronicle state and drop auto-created Story Cards from removed turns.
-
----
-
-## Mutual Exclusions & Activation
-
-Chronicle is registered as the first item in `list_scripts()` via `native_script_descriptor()` (`native: true`).
-
-- **Attached:** `story.attached_scripts` contains `{"script_id": "native-chronicle", "enabled": true}`.
-- **Active:** Attached **and** `config.paused` is `false`.
-- **Mutual exclusions (`SCRIPT_MUTUAL_EXCLUSIONS`):** When `native-chronicle` is enabled, conflicting JS scripts are automatically disabled:
-  - `community-inner-self`
-  - `community-inner-self-ac`
-  - `community-auto-cards`
-  - `community-lola-ac`
-  - `community-mms-v5`
-- Non-overlapping scripts (such as `community-living-characters`, `community-sce`, and `community-toolbox`) remain allowed alongside Chronicle.
-
----
-
-## Architecture & Turn Lifecycle
+## How a Turn Flows
 
 ```mermaid
 sequenceDiagram
-    participant Client as Web UI
-    participant Server as server.py
-    participant Engine as chronicle.py
-    participant LLM as Active LLM
+    participant U as User / UI
+    participant S as server.py
+    participant H as harness.py
+    participant C as chronicle.py
+    participant L as LLM Endpoint
 
-    Client->>Server: Send turn / Continue / Retry
-    Server->>Engine: build_prompt_blocks(story, triggered_card_ids)
-    Engine-->>Server: static_prefix + volatile_tail
-    Server->>LLM: Stream story response (SSE)
-    LLM-->>Server: Completed AI segment
-    Server-->>Client: done (chronicle_updating: true)
-    Server->>Engine: Spawn daemon thread (epoch = N)
-    Engine->>LLM: One-shot JSON updater call
-    LLM-->>Engine: Structured JSON delta
-    Note over Server,Engine: If epoch changed (undo/redo/erase/edit/delete), discard delta
-    Server->>Engine: save_checkpoint(story, target_seg_id)
-    Server->>Engine: apply_updater_delta(story, delta)
-    opt Auto-Cards cooldown ready & entity requested
-        Engine->>LLM: One-shot card entry generation
-        Server->>Engine: Append StoryCard + record_checkpoint_created_card()
+    U->>S: POST /api/stories/<id>/generate
+    S-->>U: 409 if Chronicle update already in flight
+    S->>H: build_context_plan()
+    H->>C: build_prompt_blocks(triggered_card_ids)
+    C-->>H: static_prefix + volatile_tail
+    S->>L: Stream main narrative reply
+    L-->>U: SSE chunks + done (chronicle_updating: bool)
+    Note over S,C: Background daemon thread (unless cancelled or replaced_wholesale)
+    S->>C: build_updater_messages()
+    S->>L: One-shot JSON updater (thinking off)
+    L-->>S: JSON delta
+    S->>C: save_checkpoint(seg_id) + apply_updater_delta()
+    opt Auto-Cards cooldown ready & request emitted
+        S->>L: One-shot card generation
+        S->>C: record_checkpoint_created_card()
     end
     opt Card memory > card_memory_limit
-        Engine->>LLM: One-shot memory compression
-        Server->>Engine: Replace unlocked card memory with summary
+        S->>L: One-shot card compression
     end
-    Server-->>Client: GET /api/stories/<id>/chronicle (poll / wait=1)
 ```
 
-### One-Shot Background LLM Calls
+---
 
-| Step | Function | `max_tokens` | `temperature` | `timeout` |
-| :--- | :--- | :---: | :---: | :---: |
-| State updater | `build_updater_messages()` | `1100` | `0.2` | `90s` |
-| Card entry generator | `build_card_generation_messages()` | `220` | `0.45` | `60s` |
-| Card memory compressor | `build_card_compression_messages()` | `300` | `0.2` | `60s` |
+## Activation & Mutual Exclusions
 
-All calls route through `_call_llm_messages_oneshot()` using the active LLM endpoint. `parse_json_object()` strips Markdown code fences and falls back to locating the outermost `{...}` object if needed. Invalid JSON records `"Chronicle updater returned invalid JSON"` in `_chronicle_last_error[story_id]`.
+| Field / Function | Value / Behavior |
+| :--- | :--- |
+| Descriptor ID | `native-chronicle` (`NATIVE_CHRONICLE_ID`) |
+| Display name | `Chronicle (⏳🎭🎴)` (`NATIVE_CHRONICLE_NAME`) |
+| Version | `1.0` (`native: true`, empty JS hooks) |
+| Registry injection | Always prepended at index `0` in `harness.list_scripts()` and returned synthetically by `harness.load_script("native-chronicle")` |
+| `is_chronicle_attached(story)` | `True` when `story.attached_scripts` contains `{"script_id": "native-chronicle", "enabled": True}` (default `True` if `enabled` omitted) |
+| `is_chronicle_active(story)` | `True` when attached **and** `config.paused` is falsy |
+
+When `native-chronicle` is enabled in `harness.reconcile_community_scripts()`, it takes priority and disables all overlapping community JS scripts listed in `SCRIPT_MUTUAL_EXCLUSIONS`:
+
+- `community-inner-self`
+- `community-inner-self-ac`
+- `community-auto-cards`
+- `community-lola-ac`
+- `community-mms-v5`
+
+Non-overlapping scripts (`community-living-characters`, `community-sce`, `community-toolbox`) remain compatible alongside Chronicle.
 
 ---
 
-## Prompt Injection & KV-Cache Strategy
+## Prompt Injection & KV-Cache Layout
 
-`build_prompt_blocks(story, triggered_card_ids=...)` splits injected context into two parts for `build_context_plan()` in [harness.py](harness.py):
+`build_prompt_blocks(story, triggered_card_ids=...)` splits Chronicle output into two strings so slowly changing lore stays in the prompt prefix while volatile turn data sits near the end:
 
-1. **`static_prefix`** (slow-changing; appended to system prompt; Context Viewer key `chronicle_static`, label `Chronicle (Facts & Timeline)`):
-   - `## Established Facts` — last `40` hard facts
-   - `## Timeline` — last `16` timeline entries formatted as `[D{day} HH:MM @ {location}] {summary}`
-2. **`volatile_tail`** (per-turn; appended to tail context; Context Viewer key `chronicle_state`, label `Chronicle (Clock, NPCs & Cues)`):
-   - `## Chronicle Scene` — timestamp, elapsed delta (when `> 0`), location, weather, optional `World state:` note (emitted once `initialized` or `turn_count > 0`)
-   - `## Active Obligations & Routines` — up to `10` active obligations (`due_now`, `late`, `missed`, or `upcoming` within `36h`), annotated with relative delta (`in 2h 30m`, `now`, `45m late`)
-   - `## Protagonist Snapshot` — `Wearing`, `State`, `Carrying` (up to `8`), `Focus`; **omitted completely when all fields are empty**
-   - `## Active Characters` — full dossiers for up to `6` present NPCs (role, voice, goal, mood, private thought, relationship, `knows`, `does_not_know`, recent memories)
-   - `## Elsewhere / Offscreen` — compact dossiers for up to `8` offscreen NPCs
-   - `## Card Memories` — last `6` timestamped entries for each triggered Story Card (plus any Story Card whose title matches `clock.location`)
-   - `[Living-World Cue: ...]` — emitted only when `director.nudge` is non-empty
-   - `[Style note: vary phrasing if natural; recent turns repeated: ...]` — emitted only when `echo_guard` is enabled and `last_echoes` is non-empty
+| Block | Where `harness.py` Inserts It | Contents |
+| :--- | :--- | :--- |
+| `static_prefix` | Appended to `system_parts` (after `World Description` and `Plot Essentials`) | `## Established Facts` (last `40`) and `## Timeline` (last `16`, formatted `[stamp @ location] summary`) |
+| `volatile_tail` | Appended to `tail_additions` (after `World Lore`, `## Memories`, and `[Author's Note]`; before `Guide`, `Retry`, and `Front Memory`) | `## Chronicle Scene`, `## Active Obligations & Routines`, `## Protagonist Snapshot`, `## Active Characters`, `## Elsewhere / Offscreen`, `## Card Memories`, `[Living-World Cue: ...]`, and `[Style note: ...]` |
+
+- Context Viewer exposes them as `chronicle_static` (*"Chronicle (Facts & Timeline)"*) and `chronicle_state` (*"Chronicle (Clock, NPCs & Cues)"*).
+- When `is_chronicle_active(story)` is `False`, both strings are `""`.
+- `## Chronicle Scene` is emitted only once `initialized` is `True` or `turn_count > 0`.
 
 ---
 
-## Subsystems in Detail
+## Subsystems
 
 ### 1. Living Clock & Time Periods
 
-- Default unset clock: `Day 1`, `540` minutes (`09:00`, `Morning`).
-- On Turn 1 (`initialized=false`), the updater must infer `set_day` and `set_minutes` from scene cues (evening/night scenes map to `1200–1380`, morning to `420–570`, afternoon to `780–960`). Once initialized, `set_day`/`set_minutes` are ignored and time progresses via `delta_minutes`.
-- `advance_clock()` clamps deltas to `[-1440, 525600]` minutes and floors total elapsed time at `0` (`Day 1 00:00`).
-- **Period boundaries (`infer_period`):**
+`advance_clock(clock, delta_minutes)` clamps `delta_minutes` to `[-1440, 525600]` (`-1 day` to `+365 days`), clamps total elapsed time at `>= 0` (minimum `Day 1`, `00:00`), recomputes `day`, `minutes` (`0–1439`), and `period`, and returns the actually applied delta.
 
-| Minutes since midnight | Clock range | Period |
+| Minute Range | Clock Time | `infer_period()` |
 | :--- | :--- | :--- |
-| `0–299` | `00:00–04:59` | `Late Night` |
-| `300–419` | `05:00–06:59` | `Dawn` |
-| `420–689` | `07:00–11:29` | `Morning` |
-| `690–809` | `11:30–13:29` | `Midday` |
-| `810–1019` | `13:30–16:59` | `Afternoon` |
-| `1020–1139` | `17:00–18:59` | `Dusk` |
-| `1140–1289` | `19:00–21:29` | `Evening` |
-| `1290–1439` | `21:30–23:59` | `Night` |
+| `0 – 299` | `00:00 – 04:59` | `Late Night` |
+| `300 – 419` | `05:00 – 06:59` | `Dawn` |
+| `420 – 689` | `07:00 – 11:29` | `Morning` |
+| `690 – 809` | `11:30 – 13:29` | `Midday` |
+| `810 – 1019` | `13:30 – 16:59` | `Afternoon` |
+| `1020 – 1139` | `17:00 – 18:59` | `Dusk` |
+| `1140 – 1289` | `19:00 – 21:29` | `Evening` |
+| `1290 – 1439` | `21:30 – 23:59` | `Night` |
 
-- `time_style`:
-  - `auto` / `clock` → `Day 2 · 07:30 (Morning)` (or `{date_label} · 07:30 (Morning)`)
-  - `period` → `Day 2 · Morning`
-- `format_relative_delta(due - now)`: `abs(diff) <= 5` → `"now"`, positive → `"in <duration>"`, negative → `"<duration> late"`.
-- `format_duration(minutes)`: positive spans formatted as `Xm`, `Xh Ym`, or `Xd Yh` (never collapses small deltas to `"now"`).
+- `format_timestamp()` returns `<date_label or "Day N"> · <HH:MM> (<period>)` for `time_style` `"auto"` or `"clock"`, and `<date_label or "Day N"> · <period>` for `"period"`.
+- `format_short_stamp()` returns `D<day> <HH:MM>`.
+- `format_relative_delta(diff_minutes)` (`due - now`) returns `"now"` when `abs(diff_minutes) <= 5`, `"in <span>"` when positive, or `"<span> late"` when negative.
+- On Turn 1 (`initialized=False`), `apply_updater_delta()` honors `time.set_day` (`int >= 1`) and `time.set_minutes` (`0 <= int < 1440`) before applying `delta_minutes`. Once initialized, `set_day` and `set_minutes` are ignored by the updater (manual edits use `PATCH`).
 
 ### 2. Obligations & Routines
 
-- Valid `kind`: `routine`, `appointment`, `duty`, `deadline`, `promise`.
-- Valid `status`: `upcoming`, `due_now`, `late`, `missed`, `done`, `cancelled`.
-- `refresh_obligation_statuses()` automatically recomputes non-terminal statuses whenever `due_day` and `due_minutes` are integers:
-  - `due - now > 10m` → `upcoming`
-  - `-10m <= due - now <= 10m` → `due_now`
-  - `-180m <= due - now < -10m` → `late`
-  - `due - now < -180m` → `missed`
-- Terminal statuses (`done`, `cancelled`) are preserved across automatic updates.
-- Storage cap: `30` obligations (when trimming, retains the latest `8` done/cancelled entries first, then active ones).
+- Valid `kind`: `routine`, `appointment`, `duty`, `deadline`, `promise` (unknown values default to `routine`).
+- Valid `status`: `upcoming`, `due_now`, `late`, `missed`, `done`, `cancelled` (unknown values default to `upcoming`).
+- `refresh_obligation_statuses()` leaves `done` and `cancelled` untouched; otherwise computes `diff = due_total - now_total`:
 
-### 3. Inner Self++ NPC Brains
+| `diff` (minutes) | Resulting `status` |
+| :--- | :--- |
+| `> 10` | `upcoming` |
+| `-10` to `10` | `due_now` |
+| `-180` to `-11` | `late` |
+| `< -180` | `missed` |
 
-- Supports `op`: `upsert`, `rename` (moves old name into `aliases` and re-keys by `_slug(new_name)`), and `delete`.
-- Protagonist name (`story.character_name`) is skipped from NPC tracking.
-- Existing entries are resolved by exact slug, exact display name, or alias (`_find_char_key()`).
-- **Anti-omniscience pruning:** When new items are added to `knows`, matching items in `does_not_know` are automatically removed (`_is_near_duplicate(..., threshold=0.65)`).
-- **Presence detection (`detect_present_characters`):** Scans the last `4` segments using word-boundary regex matching (`_match_word`) against NPC name and aliases. Matches are placed in `Active Characters`; others appear in `Elsewhere / Offscreen`.
-- **Spoiler hiding:** `build_chronicle_summary()` clears `thought` and sets `thought_hidden: true` unless `config.show_thoughts_in_ui` is `true` or `?spoilers=1` is passed.
-- Per-character caps: `6` aliases, `12` `knows`, `10` `does_not_know`, `14` timestamped `memories`.
+- **Matching & cap:** Updater upserts match by `id` or case-insensitive `title` (max `10` items per delta). Total stored obligations cap at `30`; when overflowing, oldest `done`/`cancelled` entries are dropped first (keeping up to `8` recent completed/cancelled plus active entries, sliced to last `30`).
+- **Prompt inclusion:** Excludes `done`/`cancelled`, skips `upcoming` obligations more than **36 hours** (`60 * 36` minutes) away, and injects up to `10` entries.
 
-### 4. Auto-Cards++ (Detection, Generation, Memories & Locks)
+### 3. Protagonist Snapshot
+
+Light-touch optional state (`location`, `condition`, `attire`, `carrying`, `focus`). `player.carrying` stores up to `10` items (`60` chars each) and prints up to `8` in `## Protagonist Snapshot`. The block is omitted completely when `attire`, `condition`, `carrying`, and `focus` are all empty (`location` mirrors `clock.location` during updates).
+
+### 4. Inner Self++ NPC Brains
+
+- Supports `op`: `"upsert"` (default), `"rename"` (uses `old_name`, preserves previous display name in `aliases`, re-keys under `_slug(name)`), and `"delete"`.
+- Ignores entries matching `story.character_name` (case-insensitive).
+- Tracks `aliases` (max `6`), `role`, `voice`, `goal`, `mood`, private `thought`, `relationship`, `knows` (last `12`), `does_not_know` (last `10`), `location`, `offscreen_status`, `last_seen` / `last_seen_day` / `last_seen_minutes`, `memories` (last `14`, timestamped `[D<d> <HH:MM>]`), and `present`.
+- **Anti-omniscience pruning:** When `knows_add` adds facts, matching entries are removed from `does_not_know` (near-duplicate threshold `0.65`).
+- **Presence & prompt routing:** `detect_present_characters()` scans the last `4` story segments using word-boundary regex (`_match_word`) against `name` and `aliases`. Characters with `present=True` **or** mentioned recently go into `## Active Characters` (full dossier, max `6`, sorted by most recently seen; shows up to `6` `knows`, `6` `does_not_know`, and last `4` `memories`). Others go into `## Elsewhere / Offscreen` (compact one-liner, max `8`).
+- **Spoiler hiding:** `build_chronicle_summary()` blanks `thought` and sets `thought_hidden: true` when `show_thoughts_in_ui` is `False` (unless overridden via `?spoilers=1`).
+
+### 5. Auto-Cards++ (Scanning, Generation, Memories & Locks)
 
 - **Candidate scanner (`scan_card_candidates`):**
-  - Runs only once `len(segments) > min_lookback` and `turns_since_card + 1 >= card_cooldown`.
-  - Scans the last `6` segments (skipping `do`/`say`/`story` unless `detect_from_inputs=true`) for capitalized title-case phrases (`_TITLE_WORD_RE`).
-  - Optionally ignores ALL-CAPS words (`ignore_all_caps=true`).
-  - Captures capitalized phrases from `segments[0]` (`opening`) into `opening_banned` (up to `80`) when `ban_opening_titles=true`.
-  - Filters out `DEFAULT_BANNED_TITLES`, custom `banned_titles`, `opening_banned`, protagonist name parts, and existing Story Card titles/keys.
-  - Always promotes tracked NPCs that still lack a Story Card (even if they debuted in the opening).
-  - Returns up to `max_candidates + 2` (`7`) candidates.
-- **Card creation:** At most `1` card request per updater pass, only when `turns_since_card >= card_cooldown`. Valid `type` values: `Character`, `Location`, `Faction`, `Item`, `Lore`, `Concept`, `Custom`, `class`. Creating a card resets `turns_since_card` to `0` and logs `card:+{title}`.
-- **Card memories:** Stored in `chronicle["card_memories"][card_id] = {"memory": "...", "updated_at_stamp": "D1 09:00"}`—never mutating `StoryCard.entry`. Appends only non-duplicate timestamped notes (`[D1 09:00] ...`).
-- **Compression:** When `len(slot["memory"]) > card_memory_limit`, schedules a compression call targeting `max(120, int(len(memory) * card_compression_ratio / 100))` characters.
-- **Card locks (`locked_card_ids`):** Locked cards reject both automatic memory appends and compression overwrites.
+  - Runs only when `turns_since_card + 1 >= config.card_cooldown`.
+  - Returns `[]` if `len(story.segments) <= config.min_lookback`.
+  - Extracts capitalized phrases (`_TITLE_WORD_RE`, length `2–48`) across the last `6` segments (default `lookback_segments=6`), skipping single capitalized sentence-opening words, optional ALL-CAPS (`ignore_all_caps`), `banned_titles`, protagonist name & word parts, and existing Story Card titles/comma-separated keys.
+  - When `ban_opening_titles` is `True` and `opening_banned` is empty, records up to `80` title candidates from `segments[0]` if `segments[0].kind == "opening"`.
+  - Skips player input kinds (`do`, `say`, `story`) unless `detect_from_inputs` is `True`.
+  - Always prepends tracked NPCs that still lack a Story Card (even if they appeared in the opening), capped at `max_candidates + 2` (`7` total with default `max_candidates=5`).
+- **Card creation:** At most `1` entry from `delta.new_card_requests` is processed per turn (`req[:1]`), and only when `turns_since_card >= config.card_cooldown`. Valid `card_type` values: `Character`, `Location`, `Faction`, `Item`, `Lore`, `Concept`, `Custom`, `class` (fallback `Lore`). Created cards receive `keys = title`, generate grounded third-person prose, reset `turns_since_card = 0`, and register their ID on the turn's checkpoint.
+- **Card memories:** Stored separately from `card.entry` under `chronicle.card_memories[card_id] = {"memory": "...", "updated_at_stamp": "..."}`. Up to `6` notes processed per delta; locked cards (`config.locked_card_ids`) are skipped for both appends and compression. Notes are deduped against the last `10` timestamped entries (`threshold=0.55`).
+- **Prompt injection:** `## Card Memories` injects the last `6` timestamped entries for each card in `triggered_card_ids` **plus** any Story Card whose title matches `clock.location` (case-insensitive).
+- **Compression:** Queued when `len(slot["memory"]) > config.card_memory_limit`; target length is `max(120, int(len(memory_text) * (card_compression_ratio / 100.0)))` characters.
 
-### 5. Echo Guard
+### 6. Echo Guard
 
-- Pure-Python repetition detector (`detect_echoes`) examining the last `5` AI turns (requires at least `3`).
-- Extracts 3- and 4-word n-grams containing at least `2` non-stopword tokens of length `>= 3`, ignoring protagonist name, NPC names/aliases, Story Card titles/keys, and current clock location (`_collect_ignore_tokens`).
-- Flags phrases appearing in `>= 3` distinct turns, or `>= 2` turns with `>= 4` total occurrences.
-- Suppresses substrings of longer selected phrases and caps output at `4` echoes.
+`detect_echoes()` inspects up to the last `5` non-empty AI segments (returns `[]` if fewer than `3` exist):
 
-### 6. Deduplication & Placeholder Filtering
+- Extracts 3-word and 4-word n-grams containing at least `2` non-stopword tokens of length `>= 3`.
+- Ignores any n-gram containing tokens from the protagonist name, NPC names/aliases, Story Card titles, or `clock.location` (tokens of length `>= 2`).
+- Flags phrases appearing in **`>= 3` distinct turns**, or **`>= 2` turns with `>= 4` total occurrences**.
+- Suppresses overlapping substrings, keeping longer/more frequent phrases (max `4`).
+- Injected as a soft hint: `[Style note: vary phrasing if natural; recent turns repeated: "...".]`.
 
-- `_clean_optional_value()` strips placeholder strings: `unknown`, `n/a`, `na`, `none`, `unspecified`, `null`, `tbd`.
-- `_is_near_duplicate()` strips `[D# HH:MM]` prefixes, checks exact/substring containment (length `>= 16`), then checks stopword-filtered content token overlap:
-  - Duplicate if `smaller >= 3` and `overlap / smaller >= 0.75`, **or** Jaccard `overlap / union >= threshold`.
-  - Default threshold `0.58` (memories & timeline), `0.55` (`knows`/`does_not_know`/card memories), `0.62` (hard facts), `0.65` (pruning `does_not_know` against `knows`).
+### 7. Director Cue
+
+`director` stores `tempo` (`calm`, `rising`, `tense`, `climax`, `aftermath`, `stalling`; invalid values default to `calm`) and optional `nudge` (up to `220` chars). When non-empty, `nudge` is injected as `[Living-World Cue: <nudge>]`.
+
+### 8. Deduplication & Placeholder Filtering
+
+- `_PLACEHOLDER_VALUES`: `unknown`, `n/a`, `na`, `none`, `unspecified`, `null`, `tbd` (case-insensitive) are stripped to `""` by `_clean_optional_value()`.
+- `_is_near_duplicate(candidate, existing, threshold=0.58)` strips leading `[D<day> <HH:MM>]` stamps and flags a duplicate when:
+  - exact lowercase match, **or**
+  - `len(cand_norm) >= 16` and one string is a substring of the other, **or**
+  - smaller content-token set has `>= 3` tokens and `overlap / smaller >= 0.75`, **or**
+  - Jaccard overlap `overlap / union >= threshold`.
+- Thresholds used: `0.55` (`knows_add`, `does_not_know_add`, `card_memory_adds`), `0.58` (NPC `memory_add`, `timeline_entry`), `0.62` (`facts_add`), `0.65` (pruning `does_not_know` when learned in `knows`).
+
+---
+
+## Background One-Shot LLM Calls
+
+All three calls use `server._call_llm_messages_oneshot()`, which sends `stream=False`, `enable_thinking=False`, and `reasoning_effort="off"`:
+
+| Stage | Builder | `max_tokens` | `temperature` | `timeout` | Trigger |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Updater JSON** | `build_updater_messages()` | `1100` | `0.2` | `90s` | After AI turn completes (or manual `POST .../update`) |
+| **Card Generation** | `build_card_generation_messages()` | `220` | `0.45` | `60s` | `new_card_requests` emitted & cooldown ready |
+| **Card Compression** | `build_card_compression_messages()` | `300` | `0.2` | `60s` | `len(card_memories[id]["memory"]) > card_memory_limit` |
+
+`parse_json_object()` tries fenced ```` ```json ```` blocks first, then raw text, then the outermost `{...}` slice, retrying each candidate after removing trailing commas before `}` or `]`. Invalid JSON records `"Chronicle updater returned invalid JSON"` in `_chronicle_last_error[story_id]` (if the epoch is still current) and leaves story state unmodified.
+
+**Updater context windows:**
+- Turn 1 (`initialized=False`): `segments[0]` (`opening`, up to `2400` chars) + up to `3` subsequent prior segments (`600` chars each).
+- Later turns (`initialized=True`): up to `3` prior segments (`segs[-4:-1]`, `550` chars each).
+- Plus latest player input (`800` chars), latest AI turn (`2600` chars), last `12` facts, active obligations, all tracked NPCs (last `4` `knows`/`does_not_know`), and first `25` Story Cards.
 
 ---
 
 ## Checkpoints, Rewind & Epoch Concurrency
 
-### Per-Segment Checkpoints
-
-Stored under `story.script_state["chronicle_checkpoints"]` (outside `script_state["chronicle"]` so snapshots never nest recursively), capped at `25` entries:
+Pre-update snapshots are stored outside `story.script_state["chronicle"]` in `story.script_state["chronicle_checkpoints"]` (capped at the last `25` entries):
 
 ```json
 [
   {
-    "seg_id": "a1b2c3",
+    "seg_id": "abc123",
     "state": { "...deep copy of pre-update chronicle dict..." },
-    "created_card_ids": ["f4e5d6"]
+    "created_card_ids": ["def456"]
   }
 ]
 ```
 
-- `save_checkpoint(story, target_seg_id)` runs right before `apply_updater_delta()` (replacing in place if `seg_id` already exists).
-- `record_checkpoint_created_card(story, target_seg_id, new_card_id)` attaches auto-created Story Card IDs to that segment's checkpoint.
-- `rewind_for_removed_segments(story, removed_seg_ids)` restores `story.script_state["chronicle"]` to the snapshot before the earliest removed checkpointed segment, deletes all `created_card_ids` from that checkpoint onward from `story.story_cards`, and truncates `chronicle_checkpoints` at that index.
-- Triggered automatically by:
-  - `erase_last_segment()` ([harness.py](harness.py))
-  - `erase_to_here()` ([harness.py](harness.py))
-  - Retry segment replacement ([server.py](server.py))
-  - Manual `POST /api/stories/<id>/chronicle/update` (rewinds `last_ai_seg.id` before re-running)
+- `save_checkpoint(story, seg_id)` replaces an existing entry for the same `seg_id` (resetting `created_card_ids` to `[]`) or appends a new entry.
+- `rewind_for_removed_segments(story, removed_seg_ids)` finds the earliest checkpoint whose `seg_id` is in `removed_seg_ids`, restores its `state`, removes every card listed in `created_card_ids` from that checkpoint onward, and truncates `chronicle_checkpoints[:cut_idx]`.
+- `story.undo_stack` / `story.redo_stack` deep-copy `script_state` and `story_cards` (`harness._capture_story_snapshot()`), so Undo and Redo restore Chronicle state, checkpoints, and auto-created cards together.
 
-### Epoch Cancellation & 409 Guards
+### Mutation & Concurrency Matrix
 
-[server.py](server.py) coordinates background updates with `_chronicle_lock`, `_chronicle_cond`, `_chronicle_epochs`, `_chronicle_inflight`, and `_chronicle_last_error`:
+| Operation | Rewinds Checkpoint? | Bumps Epoch? | Notes |
+| :--- | :---: | :---: | :--- |
+| `erase_last_segment()` (`POST .../erase-last`) | Yes (`[removed.id]`) | Yes | Preserves fixed opening |
+| `erase_to_here()` (`POST .../erase-to-here`) | Yes (`removed_ids`) | Yes | Preserves fixed opening when targeting index `0` |
+| `rewind_to_cursor()` (`POST .../rewind-to-cursor`) | Yes (includes `seg_id` only if `text_changed`; delegates to `erase_to_here` if empty) | Yes (when `rewound > 0`) | Truncates atomically at cursor |
+| Retry (`POST .../generate` with `retry: true`) | Yes (`[popped_retry_seg.id]`) | Yes | Restores popped seg on exception |
+| `POST .../chronicle/update` | Yes (`[last_ai_seg.id]` before rescheduling) | Via `_schedule_chronicle_update` | Re-processes latest AI turn from pre-turn state |
+| `undo` / `redo` | Via snapshot restore | Yes | Restores deep-copied `script_state` & `story_cards` |
+| `retry-cycle` | No | Yes | Switches between existing variants |
+| `PATCH /api/stories/<id>/segments/<seg_id>` | Only if text is `/erase-to-here` or `/eth` | Yes (for normal edit; skipped on early return for `/erase-to-here`/`/eth`) | Updates segment text/kind |
+| `DELETE /api/stories/<id>` | N/A | Yes | Also clears `_chronicle_last_error[story_id]` |
+| `delete_segment_by_id()` | No | No direct hook in `harness.py` | Only pushes undo snapshot & remaps memory indices |
 
-- Every mutating edit (segment edit, undo, redo, erase, erase-to-here, retry variant cycle, story delete, retry replacement) calls `_bump_chronicle_epoch(story_id)`.
-- Before writing delta, card creation, or memory compression, the background thread checks `_chronicle_epochs.get(story_id) == epoch` and silently discards stale work if the epoch advanced.
-- `POST /api/stories/<id>/chronicle/update` returns `409 Conflict` if story generation or a Chronicle update is already in flight.
+### `409 Conflict` & Epoch Guards
+
+- `POST /api/stories/<id>/generate` returns `409` (`"Background generation is running, please wait"`) if `_is_chronicle_updating(story_id)` is `True`.
+- `POST /api/stories/<id>/chronicle/update` returns `409` if either main generation or a Chronicle update is already running for that story.
+- Only one Chronicle background job can run per story at a time (`_chronicle_inflight[story_id] = epoch`). Before every state write (main delta, card creation, card compression), `_run_chronicle_update()` verifies `_chronicle_epochs.get(story_id) == epoch` and silently drops stale results.
+- Generation skips scheduling Chronicle when `cancelled` is `True`, `ai_seg` is `None`, Chronicle is inactive, or `replaced_wholesale` is `True`.
 
 ---
 
-## State Schema (`story.script_state["chronicle"]`)
+## State & Configuration Schema (`story.script_state["chronicle"]`)
 
-```json
-{
-  "version": 1,
-  "initialized": false,
-  "turn_count": 0,
-  "turns_since_card": 0,
-  "last_echoes": [],
-  "clock": {
-    "day": 1,
-    "minutes": 540,
-    "date_label": "",
-    "period": "Morning",
-    "weather": "",
-    "location": "",
-    "last_delta_minutes": 0,
-    "last_delta_reason": "",
-    "world_note": ""
-  },
-  "obligations": [],
-  "player": {
-    "location": "",
-    "condition": "",
-    "attire": "",
-    "carrying": [],
-    "focus": ""
-  },
-  "characters": {},
-  "facts": [],
-  "timeline": [],
-  "director": {
-    "tempo": "calm",
-    "nudge": ""
-  },
-  "card_memories": {},
-  "opening_banned": [],
-  "last_update_log": [],
-  "config": { ... }
-}
-```
-
-### Configuration (`DEFAULT_CONFIG` & `_normalize_config`)
-
-| Key | Type | Default | Clamped / Allowed Values |
+| Key | Type | Default | Notes |
 | :--- | :--- | :--- | :--- |
-| `paused` | `bool` | `false` | `true` / `false` |
-| `card_cooldown` | `int` | `10` | `1–200` turns |
-| `card_memory_limit` | `int` | `3200` | `400–12000` chars |
-| `card_compression_ratio` | `int` | `25` | `10–75` percent |
-| `detect_from_inputs` | `bool` | `false` | `true` / `false` |
-| `ban_opening_titles` | `bool` | `true` | `true` / `false` |
-| `ignore_all_caps` | `bool` | `true` | `true` / `false` |
-| `min_lookback` | `int` | `2` | `0–20` segments |
-| `echo_guard` | `bool` | `true` | `true` / `false` |
-| `show_thoughts_in_ui` | `bool` | `false` | `true` / `false` |
-| `time_style` | `str` | `"auto"` | `"auto"`, `"clock"`, `"period"` |
-| `banned_titles` | `list[str]` | `DEFAULT_BANNED_TITLES` | up to `300` items, `60` chars each |
-| `locked_card_ids` | `list[str]` | `[]` | up to `500` items, `64` chars each |
+| `version` | `int` | `1` | Schema version |
+| `initialized` | `bool` | `false` | Flips `true` after first delta |
+| `turn_count` | `int` | `0` | Incremented per applied delta |
+| `turns_since_card` | `int` | `0` | Reset to `0` when Auto-Card is created |
+| `last_echoes` | `list[str]` | `[]` | Max `4` echoed phrases |
+| `clock` | `dict` | `{day: 1, minutes: 540, date_label: "", period: "Morning", weather: "", location: "", last_delta_minutes: 0, last_delta_reason: "", world_note: ""}` | Default `09:00` |
+| `obligations` | `list[dict]` | `[]` | Max `30` entries |
+| `player` | `dict` | `{location: "", condition: "", attire: "", carrying: [], focus: ""}` | `carrying` max `10` |
+| `characters` | `dict[str, dict]` | `{}` | Keyed by `_slug(name)` |
+| `facts` | `list[str]` | `[]` | Max `40` entries |
+| `timeline` | `list[dict]` | `[]` | Max `60` stored (`16` in prompt prefix, `30` in UI summary) |
+| `director` | `dict` | `{tempo: "calm", nudge: ""}` | Valid tempos enforced |
+| `card_memories` | `dict[str, dict]` | `{}` | `{card_id: {memory, updated_at_stamp}}` |
+| `opening_banned` | `list[str]` | `[]` | First `80` title candidates from `opening` |
+| `last_update_log` | `list[dict]` | `[]` | Max `30` stored (`20` in UI summary) |
+| `config` | `dict` | See below | Normalized on every load |
+
+### `DEFAULT_CONFIG` & `_normalize_config()`
+
+| Key | Default | Bounds / Values | Purpose |
+| :--- | :--- | :--- | :--- |
+| `paused` | `false` | `bool` | Keeps Chronicle attached while disabling injection & updates |
+| `card_cooldown` | `10` | `1 – 200` | Minimum turns between Auto-Card creations |
+| `card_memory_limit` | `3200` | `400 – 12000` | Character threshold triggering card memory compression |
+| `card_compression_ratio` | `25` | `10 – 75` | Target compressed percentage (`min 120 chars`) |
+| `detect_from_inputs` | `false` | `bool` | Scan `do`/`say`/`story` segments for Auto-Card candidates |
+| `ban_opening_titles` | `true` | `bool` | Ban non-NPC capitalized phrases from `opening` |
+| `ignore_all_caps` | `true` | `bool` | Skip ALL-CAPS tokens in candidate scanner |
+| `min_lookback` | `2` | `0 – 20` | Minimum total segments before scanning for cards |
+| `echo_guard` | `true` | `bool` | Enable conservative prose echo detection |
+| `show_thoughts_in_ui` | `false` | `bool` | Show private NPC `thought` in UI summary |
+| `time_style` | `"auto"` | `"auto"`, `"clock"`, `"period"` | Timestamp display mode |
+| `banned_titles` | `DEFAULT_BANNED_TITLES` | max `300` items, `60` chars each | Common words/titles excluded from card scanning |
+| `locked_card_ids` | `[]` | max `500` items, `64` chars each | Cards protected from memory appends & compression |
 
 ---
 
 ## Updater JSON Delta Schema
 
-Expected response shape from the one-shot updater LLM (`build_updater_messages()`):
+`build_updater_messages()` requests a single JSON object (all keys optional):
 
 ```json
 {
@@ -310,12 +296,7 @@ Expected response shape from the one-shot updater LLM (`build_updater_messages()
       "note": ""
     }
   ],
-  "player": {
-    "attire": "",
-    "condition": "",
-    "carrying": [],
-    "focus": ""
-  },
+  "player": { "attire": "", "condition": "", "carrying": [], "focus": "" },
   "characters": [
     {
       "op": "upsert|rename|delete",
@@ -341,101 +322,100 @@ Expected response shape from the one-shot updater LLM (`build_updater_messages()
   "card_memory_adds": [{ "card_title": "", "note": "" }],
   "new_card_requests": [{ "title": "", "type": "Character|Location|Faction|Item|Lore" }],
   "timeline_entry": "",
-  "director": { "tempo": "calm|rising|tense|climax|aftermath|stalling", "nudge": "" }
+  "director": { "tempo": "calm", "nudge": "" }
 }
 ```
+
+Per-delta batch caps enforced by `apply_updater_delta()`: `obligations_upsert[:10]`, `characters[:12]`, `facts_add[:8]`, `card_memory_adds[:6]`, `new_card_requests[:1]`.
 
 ---
 
 ## HTTP API Reference
 
 ### `GET /api/stories/<id>/chronicle`
-
-Returns the UI summary payload plus live background status.
-
-- **Query parameters:**
-  - `wait=1` (`true`/`yes`) — wait up to `30.0s` for any in-flight update to finish before responding.
-  - `spoilers=1` / `0` — override `config.show_thoughts_in_ui` for this response.
-- **Response (`200`):**
-  ```json
-  {
-    "chronicle": { "attached": true, "active": true, "clock": {}, "obligations": [], "characters": [], "...": "..." },
-    "updating": false,
-    "last_error": ""
-  }
-  ```
+- Query params:
+  - `wait=1` (or `true`/`yes`) — blocks up to `30.0s` if a Chronicle update is running.
+  - `spoilers=0|1` (or `true`/`yes`) — overrides `config.show_thoughts_in_ui` for this response.
+- Responses: `200` `{"chronicle": <summary>, "updating": bool, "last_error": str}` · `404` if story missing.
+- `GET /api/stories/<id>` also includes `"chronicle_updating": bool`.
 
 ### `POST /api/stories/<id>/chronicle/update`
-
-Rewinds the latest AI segment's checkpoint (if present) and schedules an immediate background Chronicle updater run.
-
-- **Responses:**
-  - `202` — `{ "updating": true }`
-  - `400` — Chronicle inactive or no AI narrative segment exists yet
-  - `404` — Story not found
-  - `409` — Story generation or Chronicle update already in progress
+- Rewinds any existing checkpoint for the latest non-empty AI segment, then schedules `_run_chronicle_update()` asynchronously.
+- Responses: `202` `{"updating": bool}` · `400` if Chronicle is inactive or no AI segment exists · `404` if story missing · `409` if main generation or a Chronicle update is already running.
 
 ### `PATCH /api/stories/<id>/chronicle`
+Applies `apply_manual_override(story, body)` and saves immediately. Supported patch keys (combinable in one request):
 
-Applies synchronous manual overrides via `apply_manual_override()` and persists the story.
+| Key | Type | Effect |
+| :--- | :--- | :--- |
+| `config` | `dict` | Partial merge into `config`, re-normalized |
+| `advance_minutes` | `int` | Advances clock (optional `reason` string; default `"manual time skip"`) and refreshes obligations |
+| `clock` | `dict` | Sets `day` (`>= 1`), `minutes` (`0–1439`), `date_label`, `weather`, `location`, `world_note` |
+| `toggle_card_lock` | `dict` | `{"card_id": str, "locked": bool}` updates `config.locked_card_ids` |
+| `delete_character` | `str` | Removes NPC by name, alias, or key |
+| `obligation_status` | `dict` | `{"id": str, "status": str}` updates status if valid |
+| `obligation_delete` | `str` | Deletes obligation by `id` |
+| `obligation_add` | `dict` | Adds obligation (`title` required; optional `kind`, `due_day`, `due_minutes`, `due_label`, `note`) |
+| `fact_add` / `fact_remove` | `str` | Adds (if not already present) or removes (case-insensitive) a hard fact |
 
-- **Supported body fields (any combination):**
-  - `config`: partial dict merged into `config` and normalized
-  - `advance_minutes` (`int`) + optional `reason` (`str`): manual time skip
-  - `clock`: partial dict (`day`, `minutes`, `date_label`, `weather`, `location`, `world_note`)
-  - `toggle_card_lock`: `{ "card_id": "...", "locked": true }`
-  - `delete_character`: name or character key string
-  - `obligation_status`: `{ "id": "...", "status": "..." }`
-  - `obligation_delete`: obligation ID string
-  - `obligation_add`: `{ "title": "...", "kind": "...", "due_day": 1, "due_minutes": 540, "due_label": "...", "note": "..." }`
-  - `fact_add`: string
-  - `fact_remove`: string
-- **Response (`200`):** `{ "chronicle": summary, "updating": bool, "story": story.to_client_dict() }`
-
-Story SSE `done` events and `GET /api/stories/<id>` also expose `"chronicle_updating": bool` so the frontend knows when to poll.
+- Responses: `200` `{"chronicle": <summary>, "updating": bool, "story": <client_dict>}` · `404` if story missing.
 
 ---
 
 ## Web UI
 
-- **Play utility toolbar (`#play-toolbar`):** Displays the **Chronicle** pill (`#btn-chronicle`) whenever `native-chronicle` is attached.
-- **Pill states:** Pulse animation when `.updating`; alert indicator when `.has-alert` (due/late/missed obligations or error).
-- **Right-hand Chronicle drawer (`#drawer-chronicle`):**
-  - Header **↻ Update** trigger (`POST .../update`) and close button.
-  - Status bar for in-progress updates and `last_error` messages.
-  - Four tabs:
-    - **Clock** — live timestamp, manual day/time/location/weather edits, time-skip buttons, obligations list (add/complete/cancel/delete).
-    - **NPCs** — present/offscreen badges, voice, goal, relationship, `knows` / `does_not_know`, recent memories, spoiler-gated private thoughts, delete button.
-    - **World** — established facts (add/remove), timeline entries, soft echo hints.
-    - **Cards** — turn/cooldown counter, config toggles (`paused`, `echo_guard`, `show_thoughts_in_ui`, `card_cooldown`, `time_style`), per-card Auto-Cards lock toggles, recent update log.
+- **Toolbar pill:** `#btn-chronicle` displays the compact clock stamp (plus an alert count such as `· 1!` when obligations are urgent) when Chronicle is attached.
+- **Drawer tabs:** `Clock`, `NPCs`, `World`, and `Cards` (`#chronicle-pane-clock`, `#chronicle-pane-npcs`, `#chronicle-pane-world`, `#chronicle-pane-cards`).
+- **Manual refresh:** `#btn-chronicle-refresh` (`↻ Update`) calls `POST /api/stories/<id>/chronicle/update`.
+- **Spoiler toggle:** NPC private thoughts remain hidden unless `show_thoughts_in_ui` is enabled.
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/chronicle-clock.png" alt="Chronicle Clock tab" width="100%" />
+      <sub><strong>Clock tab</strong> — day/time, tempo badge, location, weather, world note, director cue, quick time skips, and obligations.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/chronicle-npcs.png" alt="Chronicle NPCs tab" width="100%" />
+      <sub><strong>NPCs tab</strong> — Inner Self++ dossiers with voice, mood, goal, spoiler-gated thoughts, and <em>knows / doesn't know</em> tracking.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/chronicle-world.png" alt="Chronicle World tab" width="100%" />
+      <sub><strong>World tab</strong> — established hard facts, chronological timeline entries, and soft echo hints.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/screenshots/chronicle-cards.png" alt="Chronicle Cards tab" width="100%" />
+      <sub><strong>Cards tab</strong> — Auto-Cards settings, card cooldown, time style, memory locks, and recent update log.</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
-## Limits & Constants
+## Hard Limits & Constants
 
 | Constant | Value |
 | :--- | :---: |
 | `_MAX_CHARACTER_MEMORIES` | `14` |
-| `_MAX_TIMELINE_ENTRIES` | `60` (`30` returned in summary, `16` in `static_prefix`) |
+| `_MAX_TIMELINE_ENTRIES` | `60` |
+| `_MAX_TIMELINE_IN_PREFIX` | `16` |
 | `_MAX_HARD_FACTS` | `40` |
-| `_MAX_OBLIGATIONS` | `30` (`10` emitted in `volatile_tail`) |
-| `_MAX_LOG_ENTRIES` | `30` (`20` returned in summary) |
+| `_MAX_OBLIGATIONS` | `30` |
+| `_MAX_LOG_ENTRIES` | `30` |
 | `_MAX_PRESENT_CHARACTERS_IN_PROMPT` | `6` |
 | `_MAX_OFFSCREEN_CHARACTERS_IN_PROMPT` | `8` |
 | `_MAX_CHECKPOINTS` | `25` |
+| `build_chronicle_summary()` slices | `timeline[-30:]`, `last_update_log[-20:]` |
 
 ---
 
-## Test Coverage
+## Test Coverage (`test_chronicle.py`)
 
-Run only Chronicle tests:
+Run with `python3 -m unittest -v test_chronicle.py` (also included in `npm test` and `python3 -m unittest discover -v -p "test_*.py"`):
 
-```bash
-python3 -m unittest -v test_chronicle.py
-```
-
-Test cases in [test_chronicle.py](test_chronicle.py):
-- `TestChronicleCore`
+- **`TestChronicleCore`:**
   - `test_clock_and_obligations_natural_progression`
   - `test_inner_self_characters_ops_and_anti_omniscience`
   - `test_auto_cards_scanner_cooldown_and_locks`
@@ -445,6 +425,6 @@ Test cases in [test_chronicle.py](test_chronicle.py):
   - `test_mutual_exclusions_and_registry`
   - `test_playtest_regressions_fixes`
   - `test_checkpoint_rewind_on_erase_and_erase_to_here`
-- `TestChronicleServerIntegration`
+- **`TestChronicleServerIntegration`:**
   - `test_409_guard_and_chronicle_endpoints`
   - `test_stale_updater_discarded_after_epoch_bump`
