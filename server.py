@@ -1728,12 +1728,16 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not chronicle.is_chronicle_active(story):
                 self._send_error_json(400, "Chronicle is not active for this story")
                 return
-            last_ai = next((s.text for s in reversed(story.segments) if s.kind == "ai" and s.text.strip()), "")
+            last_ai_seg = next((s for s in reversed(story.segments) if s.kind == "ai" and s.text.strip()), None)
             last_user = next((s.text for s in reversed(story.segments) if s.kind in ("do", "say", "story") and s.text.strip()), "")
-            if not last_ai:
+            if last_ai_seg is None:
                 self._send_error_json(400, "No AI narrative segment to process yet")
                 return
-            started_ch = _schedule_chronicle_update(story_id, last_ai, last_user)
+            with get_story_lock(story_id):
+                latest_for_upd = load_story(story_id)
+                if latest_for_upd is not None and chronicle.rewind_for_removed_segments(latest_for_upd, [last_ai_seg.id]):
+                    save_story(latest_for_upd)
+            started_ch = _schedule_chronicle_update(story_id, last_ai_seg.text, last_user, target_seg_id=last_ai_seg.id)
             self._send_json(202, {"updating": started_ch})
             return
 
@@ -2393,7 +2397,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                             save_story(story)
                 elif retry and story.segments and story.segments[-1].kind == "ai":
                     push_undo_snapshot(story)
+                    _bump_chronicle_epoch(story_id)
                     popped_retry_seg = story.segments.pop()
+                    chronicle.rewind_for_removed_segments(story, [popped_retry_seg.id])
                     previous_draft = popped_retry_seg.text
                     prior_variants = (
                         list(popped_retry_seg.variants)
@@ -2889,14 +2895,20 @@ def _run_generation_job(
                         if user_seg is None and popped_retry_seg is None:
                             push_undo_snapshot(latest)
                         variants = (prior_variants + [partial_text]) if prior_variants else [partial_text]
+                        reasoning_text = "".join(collected_reasoning).strip()[:24000]
                         ai_seg = Segment(
                             id=uuid.uuid4().hex[:10],
                             kind="ai",
                             text=partial_text,
                             variants=variants,
                             variant_idx=len(variants) - 1,
+                            reasoning=reasoning_text,
                         )
                         latest.segments.append(ai_seg)
+                        if isinstance(latest.last_generation_context, dict):
+                            latest.last_generation_context["reasoning"] = reasoning_text
+                            latest.last_generation_context["reasoning_tokens_est"] = estimate_tokens(reasoning_text) if reasoning_text else 0
+                            latest.last_generation_context["finish_reason"] = finish_reason or "partial"
                         save_story(latest)
                         story = latest
                 job.emit(
@@ -2945,14 +2957,20 @@ def _run_generation_job(
                     if user_seg is None and popped_retry_seg is None:
                         push_undo_snapshot(latest)
                     variants = (prior_variants + [final_text]) if prior_variants else [final_text]
+                    reasoning_text = "".join(collected_reasoning).strip()[:24000]
                     ai_seg = Segment(
                         id=uuid.uuid4().hex[:10],
                         kind="ai",
                         text=final_text,
                         variants=variants,
                         variant_idx=len(variants) - 1,
+                        reasoning=reasoning_text,
                     )
                     latest.segments.append(ai_seg)
+                    if isinstance(latest.last_generation_context, dict):
+                        latest.last_generation_context["reasoning"] = reasoning_text
+                        latest.last_generation_context["reasoning_tokens_est"] = estimate_tokens(reasoning_text) if reasoning_text else 0
+                        latest.last_generation_context["finish_reason"] = finish_reason or ""
                     if used_memory_ids:
                         for mem in latest.memories:
                             if mem.id in used_memory_ids:
@@ -2977,14 +2995,20 @@ def _run_generation_job(
                 if user_seg is None and popped_retry_seg is None:
                     push_undo_snapshot(latest)
                 variants = (prior_variants + [full_text]) if prior_variants else [full_text]
+                reasoning_text = "".join(collected_reasoning).strip()[:24000]
                 ai_seg = Segment(
                     id=uuid.uuid4().hex[:10],
                     kind="ai",
                     text=full_text,
                     variants=variants,
                     variant_idx=len(variants) - 1,
+                    reasoning=reasoning_text,
                 )
                 latest.segments.append(ai_seg)
+                if isinstance(latest.last_generation_context, dict):
+                    latest.last_generation_context["reasoning"] = reasoning_text
+                    latest.last_generation_context["reasoning_tokens_est"] = estimate_tokens(reasoning_text) if reasoning_text else 0
+                    latest.last_generation_context["finish_reason"] = finish_reason or "cancelled"
                 save_story(latest)
                 story = latest
         else:
@@ -3001,6 +3025,7 @@ def _run_generation_job(
                 story_id,
                 ai_seg.text,
                 user_seg.text if user_seg is not None else "",
+                target_seg_id=ai_seg.id,
             )
 
         job.emit(
@@ -3307,6 +3332,7 @@ def _schedule_chronicle_update(
     story_id: str,
     latest_ai_text: str,
     recent_user_text: str = "",
+    target_seg_id: str = "",
 ) -> bool:
     with _chronicle_lock:
         if story_id in _chronicle_inflight:
@@ -3317,7 +3343,7 @@ def _schedule_chronicle_update(
         _chronicle_last_error.pop(story_id, None)
     threading.Thread(
         target=_run_chronicle_update,
-        args=(story_id, epoch, latest_ai_text, recent_user_text),
+        args=(story_id, epoch, latest_ai_text, recent_user_text, target_seg_id),
         daemon=True,
     ).start()
     return True
@@ -3328,6 +3354,7 @@ def _run_chronicle_update(
     epoch: int,
     latest_ai_text: str,
     recent_user_text: str = "",
+    target_seg_id: str = "",
 ) -> None:
     try:
         with get_story_lock(story_id):
@@ -3361,6 +3388,8 @@ def _run_chronicle_update(
             latest = load_story(story_id)
             if latest is None or not chronicle.is_chronicle_active(latest):
                 return
+            if target_seg_id:
+                chronicle.save_checkpoint(latest, target_seg_id)
             follow_up = chronicle.apply_updater_delta(latest, delta)
             save_story(latest)
 
@@ -3389,15 +3418,18 @@ def _run_chronicle_update(
                     return
                 existing_titles = {c.title.strip().lower() for c in latest.story_cards}
                 if req["title"].strip().lower() not in existing_titles:
+                    new_card_id = uuid.uuid4().hex[:10]
                     latest.story_cards.append(
                         StoryCard(
-                            id=uuid.uuid4().hex[:10],
+                            id=new_card_id,
                             title=req["title"],
                             card_type=req.get("type", "Lore"),
                             keys=req["title"],
                             entry=entry_text.strip(),
                         )
                     )
+                    if target_seg_id:
+                        chronicle.record_checkpoint_created_card(latest, target_seg_id, new_card_id)
                     ch = chronicle.ensure_chronicle_state(latest)
                     ch["turns_since_card"] = 0
                     chronicle._append_log(ch, f"card:+{req['title']}")

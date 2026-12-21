@@ -33,6 +33,11 @@
     homeSort: "newest",
     homeTagFilters: [],
     scenariosGridDirty: false,
+    chronicleData: null,
+    chronicleUpdating: false,
+    chronicleError: "",
+    chronicleTab: "clock",
+    chronicleWatchToken: 0,
   };
 
   const els = {
@@ -42,6 +47,18 @@
     llmPill: document.getElementById("llm-pill"),
     btnStartLlm: document.getElementById("btn-start-llm"),
     communityStatusPill: document.getElementById("community-status-pill"),
+    playToolbar: document.getElementById("play-toolbar"),
+    btnChronicle: document.getElementById("btn-chronicle"),
+    chroniclePillLabel: document.getElementById("chronicle-pill-label"),
+    drawerChronicle: document.getElementById("drawer-chronicle"),
+    btnCloseChronicle: document.getElementById("btn-close-chronicle"),
+    btnChronicleRefresh: document.getElementById("btn-chronicle-refresh"),
+    chronicleStatusBar: document.getElementById("chronicle-status-bar"),
+    chronicleTabs: Array.from(document.querySelectorAll("[data-chronicle-tab]")),
+    chroniclePaneClock: document.getElementById("chronicle-pane-clock"),
+    chroniclePaneNpcs: document.getElementById("chronicle-pane-npcs"),
+    chroniclePaneWorld: document.getElementById("chronicle-pane-world"),
+    chroniclePaneCards: document.getElementById("chronicle-pane-cards"),
     btnEndpoint: document.getElementById("btn-endpoint"),
     endpointBtnLabel: document.getElementById("endpoint-btn-label"),
 
@@ -1161,6 +1178,7 @@
           state.currentStory = res.story;
           renderStoryFeed();
           refreshStoriesList();
+          if (isChronicleAttachedToStory(state.currentStory)) refreshChronicle({ storyId: targetId }).catch(() => {});
         });
       };
 
@@ -1318,6 +1336,7 @@
   }
 
   function renderCommunityStatusPill() {
+    syncChroniclePill();
     const pill = els.communityStatusPill;
     if (!pill) return;
     const story = state.currentStory;
@@ -1623,10 +1642,15 @@
     els.btnUndo.classList.toggle("hidden", !isPlay || isChatSetup);
     els.btnRedo.classList.toggle("hidden", !isPlay || isChatSetup);
     els.btnContext.classList.toggle("hidden", !isPlay || isChatSetup);
+    if (els.playToolbar) {
+      els.playToolbar.classList.toggle("hidden", !isPlay || isChatSetup);
+    }
     els.btnSettings.classList.toggle("hidden", !isPlay || isChatSetup);
     if (!isPlay || isChatSetup) {
       els.drawerSettings.classList.add("hidden");
+      if (els.drawerChronicle) els.drawerChronicle.classList.add("hidden");
     }
+    syncChroniclePill();
     if (els.composer) {
       els.composer.classList.toggle("hidden", isChatSetup);
     }
@@ -3418,6 +3442,12 @@
     els.storyCardsSearch.value = "";
     els.storyCardsTypeFilter.value = "all";
     state.activeToolbarSegmentId = null;
+    state.chronicleData = null;
+    state.chronicleUpdating = false;
+    state.chronicleError = "";
+    state.chronicleWatchToken += 1;
+    if (els.drawerChronicle) els.drawerChronicle.classList.add("hidden");
+    syncChroniclePill();
     renderSegmentActionBar();
   }
 
@@ -3705,6 +3735,14 @@
     if (data.generating) {
       attachToGenerationStream(id);
     }
+    if (isChronicleAttachedToStory(state.currentStory)) {
+      if (data.chronicle_updating) {
+        watchChronicleUpdate(id);
+      } else {
+        refreshChronicle({ storyId: id }).catch(() => {});
+      }
+    }
+    syncChroniclePill();
   }
 
   async function deleteStoryById(id) {
@@ -4066,6 +4104,11 @@
           receivedDone = true;
           state.currentStory = data.story;
           populateSettingsPanel();
+          if (data.chronicle_updating && state.currentStory?.id === streamStoryId) {
+            watchChronicleUpdate(streamStoryId);
+          } else if (isChronicleAttachedToStory(state.currentStory)) {
+            refreshChronicle({ storyId: streamStoryId }).catch(() => {});
+          }
         }
       };
 
@@ -5187,6 +5230,7 @@
         state.currentStory = data.story;
         renderStoryFeed();
         refreshStoriesList();
+        if (isChronicleAttachedToStory(state.currentStory)) refreshChronicle({ storyId: targetId }).catch(() => {});
       })
     );
     els.btnRetry.addEventListener("click", () => streamGenerate({ retry: true }));
@@ -5230,6 +5274,7 @@
         state.currentStory = data.story;
         renderStoryFeed();
         refreshStoriesList();
+        if (isChronicleAttachedToStory(state.currentStory)) refreshChronicle({ storyId: targetId }).catch(() => {});
       })
     );
 
@@ -5243,6 +5288,7 @@
         state.currentStory = data.story;
         renderStoryFeed();
         refreshStoriesList();
+        if (isChronicleAttachedToStory(state.currentStory)) refreshChronicle({ storyId: targetId }).catch(() => {});
       })
     );
 
@@ -5530,10 +5576,54 @@
     });
 
     els.btnSettings.addEventListener("click", () => {
-      els.drawerSettings.classList.toggle("hidden");
+      const willOpen = els.drawerSettings.classList.contains("hidden");
+      els.drawerSettings.classList.toggle("hidden", !willOpen);
+      if (willOpen && els.drawerChronicle) {
+        els.drawerChronicle.classList.add("hidden");
+      }
     });
     els.btnCloseSettings.addEventListener("click", () => {
       els.drawerSettings.classList.add("hidden");
+    });
+
+    if (els.btnChronicle) {
+      els.btnChronicle.addEventListener("click", () => {
+        const willOpen = els.drawerChronicle.classList.contains("hidden");
+        els.drawerChronicle.classList.toggle("hidden", !willOpen);
+        if (willOpen) {
+          els.drawerSettings.classList.add("hidden");
+          setChronicleTab(state.chronicleTab || "clock");
+          renderChronicleDrawer();
+          if (state.currentStory) {
+            refreshChronicle({ storyId: state.currentStory.id }).catch((err) => {
+              state.chronicleError = err.message || "Could not load Chronicle";
+              renderChronicleDrawer();
+            });
+          }
+        }
+      });
+    }
+    if (els.btnCloseChronicle) {
+      els.btnCloseChronicle.addEventListener("click", () => {
+        els.drawerChronicle.classList.add("hidden");
+      });
+    }
+    if (els.btnChronicleRefresh) {
+      els.btnChronicleRefresh.addEventListener("click", async () => {
+        if (!state.currentStory) return;
+        const sid = state.currentStory.id;
+        state.chronicleError = "";
+        try {
+          await api(`/api/stories/${encodeURIComponent(sid)}/chronicle/update`, { method: "POST", body: "{}" });
+          watchChronicleUpdate(sid);
+        } catch (err) {
+          state.chronicleError = err.message || "Could not trigger update";
+          renderChronicleDrawer();
+        }
+      });
+    }
+    els.chronicleTabs.forEach((tab) => {
+      tab.addEventListener("click", () => setChronicleTab(tab.dataset.chronicleTab));
     });
 
     els.settingsMainTabs.forEach((tab) => {
@@ -6399,6 +6489,514 @@
 
     await pollLlmStatus();
     setInterval(pollLlmStatus, 4000);
+  }
+
+  function isChronicleAttachedToStory(story) {
+    if (!story || !Array.isArray(story.attached_scripts)) return false;
+    return story.attached_scripts.some((x) => x && x.script_id === "native-chronicle" && x.enabled !== false);
+  }
+
+  function makeEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
+  }
+
+  function syncChroniclePill() {
+    const btn = els.btnChronicle;
+    const lbl = els.chroniclePillLabel;
+    if (!btn || !lbl) return;
+    const story = state.currentStory;
+    const visible = state.activeView === "play" && Boolean(story) && isChronicleAttachedToStory(story);
+    btn.classList.toggle("hidden", !visible);
+    if (!visible) return;
+
+    const ch = state.chronicleData;
+    const obs = Array.isArray(ch?.obligations) ? ch.obligations : [];
+    const alertCount = obs.filter((o) => o.status === "due_now" || o.status === "late").length;
+    btn.classList.toggle("updating", Boolean(state.chronicleUpdating));
+    btn.classList.toggle("has-alert", alertCount > 0 && !state.chronicleUpdating);
+
+    if (state.chronicleUpdating) {
+      lbl.textContent = "Updating…";
+      btn.title = "Chronicle background updater is running";
+    } else if (ch && ch.initialized && ch.clock) {
+      const prefix = ch.clock.date_label ? ch.clock.date_label : `D${ch.clock.day}`;
+      const base = `⏳ ${prefix} ${ch.clock.hhmm}`;
+      lbl.textContent = alertCount > 0 ? `${base} · ${alertCount}!` : base;
+      btn.title = `${ch.clock.formatted || base}${ch.clock.location ? " @ " + ch.clock.location : ""}`;
+    } else {
+      lbl.textContent = "⏳ Chronicle";
+      btn.title = "Open Chronicle drawer";
+    }
+  }
+
+  function setChronicleTab(tabName) {
+    const next = ["clock", "npcs", "world", "cards"].includes(tabName) ? tabName : "clock";
+    state.chronicleTab = next;
+    els.chronicleTabs.forEach((t) => {
+      const active = t.dataset.chronicleTab === next;
+      t.classList.toggle("active", active);
+      t.setAttribute("aria-selected", String(active));
+    });
+    els.chroniclePaneClock?.classList.toggle("hidden", next !== "clock");
+    els.chroniclePaneNpcs?.classList.toggle("hidden", next !== "npcs");
+    els.chroniclePaneWorld?.classList.toggle("hidden", next !== "world");
+    els.chroniclePaneCards?.classList.toggle("hidden", next !== "cards");
+  }
+
+  async function refreshChronicle({ storyId, wait = false } = {}) {
+    const sid = storyId || state.currentStory?.id;
+    if (!sid) return null;
+    const qs = wait ? "?wait=1" : "";
+    const data = await api(`/api/stories/${encodeURIComponent(sid)}/chronicle${qs}`);
+    if (state.currentStory?.id !== sid) return null;
+    state.chronicleData = data.chronicle || null;
+    state.chronicleUpdating = Boolean(data.updating);
+    state.chronicleError = data.last_error || "";
+    syncChroniclePill();
+    if (els.drawerChronicle && !els.drawerChronicle.classList.contains("hidden")) {
+      renderChronicleDrawer();
+    }
+    return data;
+  }
+
+  async function watchChronicleUpdate(storyId) {
+    const token = ++state.chronicleWatchToken;
+    state.chronicleUpdating = true;
+    state.chronicleError = "";
+    syncChroniclePill();
+    if (els.drawerChronicle && !els.drawerChronicle.classList.contains("hidden")) {
+      renderChronicleDrawer();
+    }
+    try {
+      const res = await refreshChronicle({ storyId, wait: true });
+      if (token !== state.chronicleWatchToken || state.currentStory?.id !== storyId) return;
+      if (res && !res.updating) {
+        // Reload story lightly so newly generated Auto-Cards reflect in Story Cards list
+        const fresh = await api(`/api/stories/${encodeURIComponent(storyId)}`);
+        if (token === state.chronicleWatchToken && state.currentStory?.id === storyId && fresh.story) {
+          state.currentStory = fresh.story;
+          populateSettingsPanel();
+        }
+      }
+    } catch (err) {
+      if (token === state.chronicleWatchToken && state.currentStory?.id === storyId) {
+        state.chronicleUpdating = false;
+        state.chronicleError = err.message || "Chronicle update check failed";
+        syncChroniclePill();
+        if (els.drawerChronicle && !els.drawerChronicle.classList.contains("hidden")) {
+          renderChronicleDrawer();
+        }
+      }
+    }
+  }
+
+  async function patchChronicle(patch) {
+    const sid = state.currentStory?.id;
+    if (!sid) return;
+    state.chronicleError = "";
+    try {
+      const data = await api(`/api/stories/${encodeURIComponent(sid)}/chronicle`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      if (state.currentStory?.id !== sid) return;
+      state.chronicleData = data.chronicle || state.chronicleData;
+      state.chronicleUpdating = Boolean(data.updating);
+      if (data.story) {
+        state.currentStory = data.story;
+      }
+      syncChroniclePill();
+      renderChronicleDrawer();
+    } catch (err) {
+      state.chronicleError = err.message || "Could not save Chronicle change";
+      renderChronicleDrawer();
+    }
+  }
+
+  function _parseHHMMToMinutes(val) {
+    const m = String(val || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) return null;
+    return h * 60 + min;
+  }
+
+  function renderChronicleDrawer() {
+    if (!els.drawerChronicle) return;
+    const ch = state.chronicleData;
+    const statusBar = els.chronicleStatusBar;
+    if (statusBar) {
+      statusBar.className = "chronicle-status-bar";
+      if (state.chronicleUpdating) {
+        statusBar.textContent = "Background generation is running — next turn unlocks when done.";
+        statusBar.classList.add("updating");
+      } else if (state.chronicleError) {
+        statusBar.textContent = state.chronicleError;
+        statusBar.classList.add("error");
+      } else if (ch?.config?.paused) {
+        statusBar.textContent = "Chronicle is paused.";
+      } else {
+        statusBar.classList.add("hidden");
+      }
+    }
+    if (els.btnChronicleRefresh) {
+      els.btnChronicleRefresh.disabled = Boolean(state.chronicleUpdating || !ch?.active);
+    }
+
+    const panes = [els.chroniclePaneClock, els.chroniclePaneNpcs, els.chroniclePaneWorld, els.chroniclePaneCards];
+    if (!ch) {
+      panes.forEach((p) => {
+        if (!p) return;
+        p.innerHTML = "";
+        p.appendChild(makeEl("div", "chronicle-muted", "Loading Chronicle state…"));
+      });
+      return;
+    }
+
+    // --- CLOCK TAB ---
+    if (els.chroniclePaneClock) {
+      const pane = els.chroniclePaneClock;
+      pane.innerHTML = "";
+      const clk = ch.clock || {};
+      const clkCard = makeEl("div", "chronicle-card");
+      const head = makeEl("div", "chronicle-card-head");
+      head.appendChild(makeEl("span", "chronicle-clock-big", clk.formatted || "Not initialized yet"));
+      if (ch.director?.tempo) head.appendChild(makeEl("span", "chronicle-badge", ch.director.tempo));
+      clkCard.appendChild(head);
+      const metaBits = [
+        clk.location ? `📍 ${clk.location}` : "",
+        clk.weather ? `☁ ${clk.weather}` : "",
+        clk.last_delta_minutes ? `+${clk.last_delta_minutes}m${clk.last_delta_reason ? " (" + clk.last_delta_reason + ")" : ""}` : "",
+      ].filter(Boolean);
+      if (metaBits.length) clkCard.appendChild(makeEl("div", "chronicle-muted", metaBits.join(" · ")));
+      if (clk.world_note) clkCard.appendChild(makeEl("div", "chronicle-muted", `World: ${clk.world_note}`));
+      if (ch.director?.nudge) clkCard.appendChild(makeEl("div", "chronicle-thought", `Cue: ${ch.director.nudge}`));
+
+      const skipRow = makeEl("div", "chronicle-row");
+      for (const [label, mins] of [["+15m", 15], ["+1h", 60], ["+3h", 180], ["+8h", 480]]) {
+        const b = makeEl("button", "chip-btn", label);
+        b.type = "button";
+        b.addEventListener("click", () => patchChronicle({ advance_minutes: mins, reason: `skipped ${label}` }));
+        skipRow.appendChild(b);
+      }
+      clkCard.appendChild(skipRow);
+
+      const editGrid = makeEl("div", "chronicle-grid-2");
+      const dayInp = document.createElement("input");
+      dayInp.type = "number"; dayInp.min = "1"; dayInp.value = String(clk.day || 1);
+      const timeInp = document.createElement("input");
+      timeInp.type = "text"; timeInp.placeholder = "HH:MM"; timeInp.value = clk.hhmm || "09:00";
+      const lblInp = document.createElement("input");
+      lblInp.type = "text"; lblInp.placeholder = "e.g. Mon, Oct 14"; lblInp.value = clk.date_label || "";
+      const wxInp = document.createElement("input");
+      wxInp.type = "text"; wxInp.placeholder = "Weather"; wxInp.value = clk.weather || "";
+      const locInp = document.createElement("input");
+      locInp.type = "text"; locInp.placeholder = "Location"; locInp.value = clk.location || "";
+      const mkField = (label, inp) => {
+        const w = makeEl("label", "chronicle-field", label);
+        w.appendChild(inp);
+        return w;
+      };
+      editGrid.append(mkField("Day", dayInp), mkField("Time (24h)", timeInp), mkField("Date Label", lblInp), mkField("Weather", wxInp));
+      clkCard.appendChild(editGrid);
+      clkCard.appendChild(mkField("Location", locInp));
+      const saveClk = makeEl("button", "secondary-btn small-btn", "Save Clock");
+      saveClk.type = "button";
+      saveClk.addEventListener("click", () => {
+        const mins = _parseHHMMToMinutes(timeInp.value);
+        const clockPatch = {
+          day: Math.max(1, parseInt(dayInp.value, 10) || 1),
+          date_label: lblInp.value.trim(),
+          weather: wxInp.value.trim(),
+          location: locInp.value.trim(),
+        };
+        if (mins !== null) clockPatch.minutes = mins;
+        patchChronicle({ clock: clockPatch });
+      });
+      clkCard.appendChild(saveClk);
+      pane.appendChild(clkCard);
+
+      // Obligations
+      const obCard = makeEl("div", "chronicle-card");
+      obCard.appendChild(makeEl("div", "chronicle-card-title", "Obligations & Routines"));
+      const obs = Array.isArray(ch.obligations) ? ch.obligations : [];
+      if (!obs.length) {
+        obCard.appendChild(makeEl("div", "chronicle-muted", "No active obligations yet."));
+      } else {
+        const list = makeEl("div", "chronicle-list");
+        for (const ob of obs) {
+          const item = makeEl("div", "chronicle-item");
+          const h = makeEl("div", "chronicle-card-head");
+          h.appendChild(makeEl("span", "", ob.title));
+          h.appendChild(makeEl("span", `chronicle-badge ${ob.status || ""}`, (ob.status || "upcoming").replace("_", " ")));
+          item.appendChild(h);
+          const sub = [ob.kind, ob.relative, ob.note].filter(Boolean).join(" · ");
+          if (sub) item.appendChild(makeEl("div", "chronicle-muted", sub));
+          const acts = makeEl("div", "chronicle-row");
+          if (ob.status !== "done" && ob.status !== "cancelled") {
+            const doneBtn = makeEl("button", "ghost-btn small-btn", "Done");
+            doneBtn.type = "button";
+            doneBtn.addEventListener("click", () => patchChronicle({ obligation_status: { id: ob.id, status: "done" } }));
+            acts.appendChild(doneBtn);
+          }
+          const delBtn = makeEl("button", "ghost-btn small-btn", "Delete");
+          delBtn.type = "button";
+          delBtn.addEventListener("click", () => patchChronicle({ obligation_delete: ob.id }));
+          acts.appendChild(delBtn);
+          item.appendChild(acts);
+          list.appendChild(item);
+        }
+        obCard.appendChild(list);
+      }
+      const addTitle = document.createElement("input");
+      addTitle.type = "text"; addTitle.placeholder = "Add obligation (e.g. Morning lecture)";
+      const addGrid = makeEl("div", "chronicle-grid-2");
+      const addDay = document.createElement("input");
+      addDay.type = "number"; addDay.min = "1"; addDay.value = String(clk.day || 1);
+      const addTime = document.createElement("input");
+      addTime.type = "text"; addTime.placeholder = "09:00"; addTime.value = "09:00";
+      addGrid.append(mkField("Due Day", addDay), mkField("Due HH:MM", addTime));
+      obCard.append(mkField("New Obligation", addTitle), addGrid);
+      const addObBtn = makeEl("button", "secondary-btn small-btn", "Add Obligation");
+      addObBtn.type = "button";
+      addObBtn.addEventListener("click", () => {
+        const title = addTitle.value.trim();
+        if (!title) return;
+        const mins = _parseHHMMToMinutes(addTime.value);
+        const ob = { title, kind: "routine", due_day: Math.max(1, parseInt(addDay.value, 10) || 1) };
+        if (mins !== null) ob.due_minutes = mins;
+        patchChronicle({ obligation_add: ob });
+      });
+      obCard.appendChild(addObBtn);
+      pane.appendChild(obCard);
+
+      // Protagonist snapshot (only if populated)
+      const p = ch.player || {};
+      const pLines = [
+        p.attire ? `Wearing: ${p.attire}` : "",
+        p.condition ? `State: ${p.condition}` : "",
+        Array.isArray(p.carrying) && p.carrying.length ? `Carrying: ${p.carrying.join(", ")}` : "",
+        p.focus ? `Focus: ${p.focus}` : "",
+      ].filter(Boolean);
+      if (pLines.length) {
+        const pCard = makeEl("div", "chronicle-card");
+        pCard.appendChild(makeEl("div", "chronicle-card-title", "Protagonist Snapshot"));
+        for (const line of pLines) pCard.appendChild(makeEl("div", "chronicle-muted", line));
+        pane.appendChild(pCard);
+      }
+    }
+
+    // --- NPCs TAB ---
+    if (els.chroniclePaneNpcs) {
+      const pane = els.chroniclePaneNpcs;
+      pane.innerHTML = "";
+      const togCard = makeEl("div", "chronicle-card");
+      const togRow = makeEl("label", "chronicle-check");
+      togRow.appendChild(makeEl("span", "", "Show NPC thoughts (spoilers)"));
+      const togInp = document.createElement("input");
+      togInp.type = "checkbox";
+      togInp.checked = Boolean(ch.config?.show_thoughts_in_ui);
+      togInp.addEventListener("change", () => patchChronicle({ config: { show_thoughts_in_ui: togInp.checked } }));
+      togRow.appendChild(togInp);
+      togCard.appendChild(togRow);
+      pane.appendChild(togCard);
+
+      const chars = Array.isArray(ch.characters) ? ch.characters : [];
+      if (!chars.length) {
+        pane.appendChild(makeEl("div", "chronicle-muted", "No tracked NPCs yet."));
+      } else {
+        for (const c of chars) {
+          const card = makeEl("div", "chronicle-card");
+          const head = makeEl("div", "chronicle-card-head");
+          head.appendChild(makeEl("span", "chronicle-card-title", `${c.name}${c.role ? " · " + c.role : ""}`));
+          head.appendChild(makeEl("span", `chronicle-badge ${c.present ? "present" : ""}`, c.present ? "present" : "offscreen"));
+          card.appendChild(head);
+          if (c.voice) card.appendChild(makeEl("div", "chronicle-muted", `Voice: ${c.voice}`));
+          const meta = [c.mood ? `Mood: ${c.mood}` : "", c.relationship ? `Rel: ${c.relationship}` : ""].filter(Boolean).join(" · ");
+          if (meta) card.appendChild(makeEl("div", "chronicle-muted", meta));
+          if (c.goal) card.appendChild(makeEl("div", "chronicle-muted", `Goal: ${c.goal}`));
+          if (c.thought) {
+            card.appendChild(makeEl("div", "chronicle-thought", `“${c.thought}”`));
+          } else if (c.thought_hidden) {
+            card.appendChild(makeEl("div", "chronicle-muted", "Thought hidden (enable spoilers above)."));
+          }
+          if (Array.isArray(c.knows) && c.knows.length) {
+            card.appendChild(makeEl("div", "chronicle-muted", `Knows: ${c.knows.join("; ")}`));
+          }
+          if (Array.isArray(c.does_not_know) && c.does_not_know.length) {
+            card.appendChild(makeEl("div", "chronicle-muted", `Doesn't know: ${c.does_not_know.join("; ")}`));
+          }
+          if (Array.isArray(c.memories) && c.memories.length) {
+            card.appendChild(makeEl("div", "chronicle-muted", `Recent: ${c.memories.slice(-3).join(" | ")}`));
+          }
+          const foot = makeEl("div", "chronicle-card-head");
+          foot.appendChild(makeEl("span", "chronicle-muted", c.last_seen ? `Last seen: ${c.last_seen}` : ""));
+          const del = makeEl("button", "ghost-btn small-btn", "Remove");
+          del.type = "button";
+          del.addEventListener("click", () => patchChronicle({ delete_character: c.name }));
+          foot.appendChild(del);
+          card.appendChild(foot);
+          pane.appendChild(card);
+        }
+      }
+    }
+
+    // --- WORLD TAB ---
+    if (els.chroniclePaneWorld) {
+      const pane = els.chroniclePaneWorld;
+      pane.innerHTML = "";
+      const fCard = makeEl("div", "chronicle-card");
+      fCard.appendChild(makeEl("div", "chronicle-card-title", "Established Facts"));
+      const facts = Array.isArray(ch.facts) ? ch.facts : [];
+      if (!facts.length) {
+        fCard.appendChild(makeEl("div", "chronicle-muted", "No settled facts recorded yet."));
+      } else {
+        const list = makeEl("div", "chronicle-list");
+        for (const f of facts) {
+          const item = makeEl("div", "chronicle-item chronicle-card-head");
+          item.appendChild(makeEl("span", "", f));
+          const rm = makeEl("button", "ghost-btn small-btn", "×");
+          rm.type = "button";
+          rm.title = "Remove fact";
+          rm.addEventListener("click", () => patchChronicle({ fact_remove: f }));
+          item.appendChild(rm);
+          list.appendChild(item);
+        }
+        fCard.appendChild(list);
+      }
+      const addF = document.createElement("input");
+      addF.type = "text"; addF.placeholder = "Add hard fact…";
+      const addFBtn = makeEl("button", "secondary-btn small-btn", "Add Fact");
+      addFBtn.type = "button";
+      addFBtn.addEventListener("click", () => {
+        if (addF.value.trim()) patchChronicle({ fact_add: addF.value.trim() });
+      });
+      const fw = makeEl("label", "chronicle-field", "New Fact");
+      fw.appendChild(addF);
+      fCard.append(fw, addFBtn);
+      pane.appendChild(fCard);
+
+      const tlCard = makeEl("div", "chronicle-card");
+      tlCard.appendChild(makeEl("div", "chronicle-card-title", "Timeline"));
+      const tl = Array.isArray(ch.timeline) ? [...ch.timeline].reverse() : [];
+      if (!tl.length) {
+        tlCard.appendChild(makeEl("div", "chronicle-muted", "No timeline entries yet."));
+      } else {
+        const list = makeEl("div", "chronicle-list");
+        for (const e of tl) {
+          const it = makeEl("div", "chronicle-item");
+          it.appendChild(makeEl("div", "chronicle-muted", `[${e.stamp || ""}${e.location ? " @ " + e.location : ""}]`));
+          it.appendChild(makeEl("div", "", e.summary || ""));
+          list.appendChild(it);
+        }
+        tlCard.appendChild(list);
+      }
+      pane.appendChild(tlCard);
+
+      if (Array.isArray(ch.last_echoes) && ch.last_echoes.length) {
+        const eCard = makeEl("div", "chronicle-card");
+        eCard.appendChild(makeEl("div", "chronicle-card-title", "Soft Echo Hints"));
+        eCard.appendChild(makeEl("div", "chronicle-muted", ch.last_echoes.map((x) => `"${x}"`).join(", ")));
+        pane.appendChild(eCard);
+      }
+    }
+
+    // --- CARDS & SETTINGS TAB ---
+    if (els.chroniclePaneCards) {
+      const pane = els.chroniclePaneCards;
+      pane.innerHTML = "";
+      const cfg = ch.config || {};
+      const sCard = makeEl("div", "chronicle-card");
+      sCard.appendChild(makeEl("div", "chronicle-card-title", "Auto-Cards & Settings"));
+      sCard.appendChild(
+        makeEl("div", "chronicle-muted", `Turns since last auto-card: ${ch.turns_since_card || 0} / ${cfg.card_cooldown || 10} (total turns: ${ch.turn_count || 0})`)
+      );
+      const mkCheck = (label, checked) => {
+        const row = makeEl("label", "chronicle-check");
+        row.appendChild(makeEl("span", "", label));
+        const inp = document.createElement("input");
+        inp.type = "checkbox";
+        inp.checked = Boolean(checked);
+        row.appendChild(inp);
+        return { row, inp };
+      };
+      const pauseC = mkCheck("Paused", cfg.paused);
+      const echoC = mkCheck("Soft echo guard", cfg.echo_guard);
+      const inpC = mkCheck("Scan player inputs for cards", cfg.detect_from_inputs);
+      const openC = mkCheck("Ban opening words", cfg.ban_opening_titles);
+      const cdInp = document.createElement("input");
+      cdInp.type = "number"; cdInp.min = "1"; cdInp.max = "200"; cdInp.value = String(cfg.card_cooldown || 10);
+      const tsSel = document.createElement("select");
+      for (const opt of ["auto", "clock", "period"]) {
+        const o = document.createElement("option");
+        o.value = opt; o.textContent = opt;
+        if ((cfg.time_style || "auto") === opt) o.selected = true;
+        tsSel.appendChild(o);
+      }
+      const grid = makeEl("div", "chronicle-grid-2");
+      const cdW = makeEl("label", "chronicle-field", "Card cooldown");
+      cdW.appendChild(cdInp);
+      const tsW = makeEl("label", "chronicle-field", "Time style");
+      tsW.appendChild(tsSel);
+      grid.append(cdW, tsW);
+      const saveCfg = makeEl("button", "secondary-btn small-btn", "Save Settings");
+      saveCfg.type = "button";
+      saveCfg.addEventListener("click", () => {
+        patchChronicle({
+          config: {
+            paused: pauseC.inp.checked,
+            echo_guard: echoC.inp.checked,
+            detect_from_inputs: inpC.inp.checked,
+            ban_opening_titles: openC.inp.checked,
+            card_cooldown: Math.max(1, Math.min(200, parseInt(cdInp.value, 10) || 10)),
+            time_style: tsSel.value,
+          },
+        });
+      });
+      sCard.append(pauseC.row, echoC.row, inpC.row, openC.row, grid, saveCfg);
+      pane.appendChild(sCard);
+
+      const lockCard = makeEl("div", "chronicle-card");
+      lockCard.appendChild(makeEl("div", "chronicle-card-title", "Story Card Locks"));
+      const lockedSet = new Set(cfg.locked_card_ids || []);
+      const storyCards = Array.isArray(state.currentStory?.story_cards) ? state.currentStory.story_cards : [];
+      if (!storyCards.length) {
+        lockCard.appendChild(makeEl("div", "chronicle-muted", "No Story Cards yet."));
+      } else {
+        const list = makeEl("div", "chronicle-list");
+        for (const sc of storyCards) {
+          const isLocked = lockedSet.has(sc.id);
+          const row = makeEl("div", "chronicle-item chronicle-card-head");
+          const info = makeEl("div", "");
+          info.appendChild(makeEl("div", "", sc.title));
+          const memInfo = ch.card_memories?.[sc.id];
+          if (memInfo?.memory) {
+            info.appendChild(makeEl("div", "chronicle-muted", `${memInfo.memory.length} chars memory`));
+          }
+          const btn = makeEl("button", "ghost-btn small-btn", isLocked ? "🔒 Locked" : "🔓 Auto");
+          btn.type = "button";
+          btn.addEventListener("click", () => patchChronicle({ toggle_card_lock: { card_id: sc.id, locked: !isLocked } }));
+          row.append(info, btn);
+          list.appendChild(row);
+        }
+        lockCard.appendChild(list);
+      }
+      pane.appendChild(lockCard);
+
+      const logs = Array.isArray(ch.last_update_log) ? [...ch.last_update_log].reverse() : [];
+      if (logs.length) {
+        const logCard = makeEl("div", "chronicle-card");
+        logCard.appendChild(makeEl("div", "chronicle-card-title", "Recent Update Log"));
+        for (const entry of logs.slice(0, 10)) {
+          logCard.appendChild(makeEl("div", "chronicle-log-line", `[${entry.stamp || ""}] ${entry.message || ""}`));
+        }
+        pane.appendChild(logCard);
+      }
+    }
   }
 
   init().catch((err) => {

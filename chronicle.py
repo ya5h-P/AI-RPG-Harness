@@ -186,11 +186,54 @@ def _total_minutes(day: int, minutes: int) -> int:
     return (max(1, int(day)) - 1) * 1440 + (int(minutes) % 1440)
 
 
-def format_relative_delta(diff_minutes: int) -> str:
-    """Format signed minutes difference (due - now)."""
-    if abs(diff_minutes) <= 5:
-        return "now"
-    abs_m = abs(diff_minutes)
+_PLACEHOLDER_VALUES = frozenset({"unknown", "n/a", "na", "none", "unspecified", "null", "tbd"})
+_STAMP_SPLIT_RE = re.compile(r"(?=\[D\d+\s+\d{2}:\d{2}\])")
+
+
+def _clean_optional_value(value: Any, max_len: int = 120) -> str:
+    s = _clean_str(value, max_len)
+    return "" if s.lower() in _PLACEHOLDER_VALUES else s
+
+
+def _content_tokens(text: str) -> set[str]:
+    clean = re.sub(r"^\[D\d+\s+\d{2}:\d{2}\]\s*", "", str(text or ""))
+    out: set[str] = set()
+    for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'’-]*", clean):
+        wl = re.sub(r"['’]s$", "", w.lower())
+        if (len(wl) >= 3 or wl.isdigit()) and wl not in _STOPWORDS:
+            out.add(wl)
+    return out
+
+
+def _is_near_duplicate(candidate: str, existing: list[str], *, threshold: float = 0.58) -> bool:
+    cand_norm = re.sub(r"^\[D\d+\s+\d{2}:\d{2}\]\s*", "", str(candidate or "")).strip().lower()
+    if not cand_norm:
+        return True
+    cand_toks = _content_tokens(cand_norm)
+    for item in existing:
+        item_norm = re.sub(r"^\[D\d+\s+\d{2}:\d{2}\]\s*", "", str(item or "")).strip().lower()
+        if not item_norm:
+            continue
+        if cand_norm == item_norm or (len(cand_norm) >= 16 and (cand_norm in item_norm or item_norm in cand_norm)):
+            return True
+        if not cand_toks:
+            continue
+        item_toks = _content_tokens(item_norm)
+        if not item_toks:
+            continue
+        overlap = len(cand_toks & item_toks)
+        smaller = min(len(cand_toks), len(item_toks))
+        union = len(cand_toks | item_toks)
+        if (smaller >= 3 and overlap / smaller >= 0.75) or (union > 0 and overlap / union >= threshold):
+            return True
+    return False
+
+
+def format_duration(minutes: int) -> str:
+    """Format a positive duration in minutes (never collapses small deltas to 'now')."""
+    abs_m = max(0, int(minutes))
+    if abs_m < 60:
+        return f"{abs_m}m"
     days = abs_m // 1440
     rem = abs_m % 1440
     hours = rem // 60
@@ -202,7 +245,14 @@ def format_relative_delta(diff_minutes: int) -> str:
         parts.append(f"{hours}h")
     if mins and not days:
         parts.append(f"{mins}m")
-    span = " ".join(parts) or f"{abs_m}m"
+    return " ".join(parts) or f"{abs_m}m"
+
+
+def format_relative_delta(diff_minutes: int) -> str:
+    """Format signed minutes difference (due - now)."""
+    if abs(diff_minutes) <= 5:
+        return "now"
+    span = format_duration(abs(diff_minutes))
     return f"in {span}" if diff_minutes > 0 else f"{span} late"
 
 
@@ -441,7 +491,21 @@ def scan_card_candidates(
             display.setdefault(key, cand)
 
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], -len(kv[0]), kv[0]))
-    return [display[k] for k, _ in ranked[:max_candidates]]
+    out = [display[k] for k, _ in ranked[:max_candidates]]
+    # Always allow tracked NPCs that still lack a Story Card, even if introduced in the opening.
+    out_lower = {x.lower() for x in out}
+    for c in (chronicle.get("characters") or {}).values():
+        if not isinstance(c, dict):
+            continue
+        cname = str(c.get("name") or "").strip()
+        cl = cname.lower()
+        if not cname or cl in existing_terms or cl in out_lower or (pc_name and cl == pc_name):
+            continue
+        out.insert(0, cname)
+        out_lower.add(cl)
+        if len(out) >= max_candidates + 2:
+            break
+    return out[: max_candidates + 2]
 
 
 def _match_word(text_lower: str, term: str) -> bool:
@@ -622,7 +686,7 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
         delta = _safe_int(clock.get("last_delta_minutes"), 0)
         if delta > 0:
             reason = f" ({clock['last_delta_reason']})" if clock.get("last_delta_reason") else ""
-            scene_bits.append(f"Elapsed: +{format_relative_delta(-delta).replace(' late', '')}{reason}")
+            scene_bits.append(f"Elapsed: +{format_duration(delta)}{reason}")
         if clock.get("location"):
             scene_bits.append(f"Location: {clock['location']}")
         if clock.get("weather"):
@@ -688,16 +752,24 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
             + "\n".join(_format_character_dossier(c, full=False) for _, c in offscreen[:_MAX_OFFSCREEN_CHARACTERS_IN_PROMPT])
         )
 
-    # Triggered Auto-Card timestamped memories (stored separately so card entries stay clean)
-    if triggered_card_ids:
+    # Triggered Auto-Card timestamped memories (also include current clock.location card)
+    mem_card_ids = set(triggered_card_ids or ())
+    cur_loc = str(clock.get("location") or "").strip().lower()
+    if cur_loc:
+        for c in (story.story_cards or []):
+            if c.title.strip().lower() == cur_loc:
+                mem_card_ids.add(c.id)
+    if mem_card_ids:
         mem_lines: list[str] = []
         card_map = {c.id: c.title for c in (story.story_cards or [])}
         for cid, info in (ch.get("card_memories") or {}).items():
-            if cid not in triggered_card_ids or not isinstance(info, dict):
+            if cid not in mem_card_ids or not isinstance(info, dict):
                 continue
             mem = str(info.get("memory") or "").strip()
             if mem:
-                mem_lines.append(f"- {card_map.get(cid, cid)}: {mem}")
+                entries = [e.strip() for e in _STAMP_SPLIT_RE.split(mem) if e.strip()]
+                snippet = " ".join(entries[-6:]) if entries else mem
+                mem_lines.append(f"- {card_map.get(cid, cid)}: {snippet}")
         if mem_lines:
             tail_parts.append("## Card Memories\n" + "\n".join(mem_lines))
 
@@ -803,14 +875,26 @@ def build_updater_messages(
         for c in (story.story_cards or [])[:25]
     ]
 
-    prior_context = "\n\n".join(
-        s.text.strip()[:450] for s in (story.segments or [])[-4:-1] if getattr(s, "text", "").strip()
-    )
+    is_init = bool(chronicle.get("initialized"))
+    segs = getattr(story, "segments", None) or []
+    if is_init:
+        prior_context = "\n\n".join(
+            s.text.strip()[:550] for s in segs[-4:-1] if getattr(s, "text", "").strip()
+        )
+    else:
+        # On Turn 1, include the full opening scene so time-of-day, setting, and obligations aren't truncated.
+        opening_parts: list[str] = []
+        if segs and segs[0].kind == "opening" and segs[0].text.strip():
+            opening_parts.append(segs[0].text.strip()[:2400])
+        for s in segs[1:-1][-3:]:
+            if getattr(s, "text", "").strip():
+                opening_parts.append(s.text.strip()[:600])
+        prior_context = "\n\n".join(opening_parts)
 
     cand_note = ""
     if card_candidates:
         cand_note = (
-            "\nAuto-Cards cooldown is ready. Optional new-card candidates spotted in prose: "
+            "\nAuto-Cards cooldown is ready. Optional new-card candidates (including tracked NPCs missing cards): "
             + ", ".join(card_candidates)
             + ". Only emit `new_card_requests` for genuinely plot-important entities (max 1)."
         )
@@ -821,16 +905,17 @@ def build_updater_messages(
         "Return ONLY a single valid JSON object matching the schema below. Omit unchanged keys or use empty arrays.\n\n"
         "Rules:\n"
         "1. TIME: Estimate realistic elapsed `delta_minutes` for this beat (dialogue 1-5m, meal/task 15-45m, travel 20-120m, sleep 360-540m, montage/skip accurately). Never blindly add 5m if nothing moved or hours clearly passed.\n"
-        "   - On the first turn (`initialized=false`), you may also set `set_day` (int>=1), `set_minutes` (0-1439), and a genre-fitting `date_label` (e.g. 'Tue, Oct 14' or '12th of Frostfall' or '').\n"
-        "   - Set `world_note` concisely when time affects the world (e.g. 'Morning lecture starts soon', 'Market closing in 20m', 'Night watch rotating').\n"
-        "2. OBLIGATIONS (natural routines/deadlines): Track real commitments mentioned or implied (classes, work shifts, duties, appointments, promises). If characters fool around past a class/shift/meeting, keep it active so lateness/skipping causes natural consequences.\n"
-        "   - `due_minutes` is minutes since midnight (09:00 = 540, 21:30 = 1290).\n"
+        "   - On Turn 1 (`current_clock=UNSET`), you MUST infer `set_day` (int>=1) and `set_minutes` (0-1439) from scene cues! E.g. 'night', 'after dark', 'wine', 'dinner', 'bedtime', 'work tomorrow' -> 1200-1380 (20:00-23:00); 'sunrise', 'breakfast', 'morning class' -> 420-570 (07:00-09:30); 'afternoon' -> 780-960. Do NOT default to 09:00 for evening/night scenes.\n"
+        "   - Leave `weather`, `location`, `date_label` empty `\"\"` if not stated (never write 'unknown' or 'n/a').\n"
+        "   - Set `world_note` concisely only when time affects the world (e.g. 'Morning lecture starts soon', 'Market closing in 20m', 'Night watch rotating').\n"
+        "2. OBLIGATIONS (natural routines/deadlines): Track real commitments mentioned or implied — e.g. 'work tomorrow at 7am' -> `due_day=2, due_minutes=420`, 'moving in tomorrow' -> `due_day=2`, 'class at 9' -> `due_minutes=540`. Keep active if skipped/delayed so lateness causes natural consequences.\n"
+        "   - `due_minutes` is minutes since midnight (07:00 = 420, 09:00 = 540, 21:30 = 1290).\n"
         "3. PLAYER: Keep light-touch & genre-agnostic. Only fill fields that are actually notable right now (omit generic fluff).\n"
-        "4. CHARACTERS (Inner Self++): Track named NPCs (never the protagonist). Record `voice` (1 short line), `goal`, `mood`, private `thought`, `relationship` to protagonist, `knows` vs `does_not_know` (enforce anti-omniscience!), `present` (true/false), `location`, `offscreen_status`, and brief `memory_add` (1 crisp fact from this turn). Use `op`: `upsert`, `rename` (with `old_name`), or `delete`.\n"
+        "4. CHARACTERS (Inner Self++): Track named NPCs (never the protagonist). Record `voice` (1 short line), `goal`, `mood`, private `thought`, `relationship` to protagonist, `knows` vs `does_not_know` (enforce anti-omniscience!), `present` (true/false), `location`, `offscreen_status`, and brief `memory_add` (1 crisp NEW fact only; leave empty if nothing meaningfully new happened). Do NOT repeat facts already in `knows` or prior memories. Use `op`: `upsert`, `rename` (with `old_name`), or `delete`.\n"
         "5. FACTS: Add ONLY settled hard truths (deaths, unique item ownership, revealed secrets, major status changes). Remove invalidated ones via `facts_remove`.\n"
         "6. LIVING-WORLD NUDGE: Assess `tempo` (`calm|rising|tense|climax|aftermath|stalling`) and an optional 1-sentence `nudge` ONLY when useful (e.g. stalling scene, overdue obligation, offscreen ripple). Leave empty if the scene flows naturally.\n"
-        "7. TIMELINE: Add `timeline_entry` (1 sentence) only when a scene ends, location changes notably, or a big time skip happens.\n"
-        "8. CARD MEMORIES: Append short event notes to existing relevant non-locked story cards via `card_memory_adds` (`card_title`, `note`). Do NOT rewrite card entries here.\n"
+        "7. TIMELINE: Add `timeline_entry` (1 sentence) only when a scene ends, location changes notably, a relationship milestone occurs, or a big time skip happens.\n"
+        "8. CARD MEMORIES: Leave `card_memory_adds` EMPTY `[]` on ordinary back-and-forth turns! ONLY append a note for a genuinely new, concrete, durable event at/about that card (object broken, deal made, person moving in, secret revealed). NEVER paraphrase mood, tension, or atmosphere.\n"
     )
 
     schema_hint = (
@@ -847,9 +932,10 @@ def build_updater_messages(
         '"timeline_entry":"","director":{"tempo":"calm","nudge":""}}'
     )
 
+    clock_display = stamp if is_init else "UNSET (infer starting day & time of day from scene cues)"
     user_prompt = (
-        f"initialized={bool(chronicle.get('initialized'))} | current_clock={stamp} | "
-        f"location={clock.get('location') or 'unknown'} | weather={clock.get('weather') or 'unknown'}\n"
+        f"initialized={is_init} | current_clock={clock_display} | "
+        f"location={clock.get('location') or ''} | weather={clock.get('weather') or ''}\n"
         f"Protagonist: {story.character_name or 'Player'}\n"
         f"Existing facts: {json.dumps((chronicle.get('facts') or [])[-12:])}\n"
         f"Active obligations: {json.dumps(obs_summary)}\n"
@@ -953,17 +1039,20 @@ def apply_updater_delta(
     applied_delta = advance_clock(clock, _safe_int(t.get("delta_minutes"), 0))
     clock["last_delta_minutes"] = max(0, applied_delta)
     if t.get("reason") is not None:
-        clock["last_delta_reason"] = _clean_str(t.get("reason"), 120)
-    if t.get("date_label"):
-        clock["date_label"] = _clean_str(t.get("date_label"), 60)
-    if t.get("weather"):
-        clock["weather"] = _clean_str(t.get("weather"), 60)
-    if t.get("location"):
-        clock["location"] = _clean_str(t.get("location"), 100)
+        clock["last_delta_reason"] = _clean_optional_value(t.get("reason"), 120)
+    date_lbl = _clean_optional_value(t.get("date_label"), 60)
+    if date_lbl:
+        clock["date_label"] = date_lbl
+    weather_val = _clean_optional_value(t.get("weather"), 60)
+    if weather_val:
+        clock["weather"] = weather_val
+    loc_val = _clean_optional_value(t.get("location"), 100)
+    if loc_val:
+        clock["location"] = loc_val
     if "world_note" in t:
-        clock["world_note"] = _clean_str(t.get("world_note"), 180)
+        clock["world_note"] = _clean_optional_value(t.get("world_note"), 180)
     if applied_delta:
-        changes.append(f"+{format_relative_delta(-applied_delta).replace(' late', '')}")
+        changes.append(f"+{format_duration(applied_delta)}")
 
     day = _safe_int(clock.get("day"), 1)
     minutes = _safe_int(clock.get("minutes"), 540)
@@ -1125,14 +1214,24 @@ def apply_updater_delta(
                     if val:
                         entry[fld] = val
             if isinstance(item.get("knows_add"), list):
-                merged_k = list(entry.get("knows") or []) + item["knows_add"]
-                entry["knows"] = _clean_str_list(merged_k, max_items=12, max_len=140)
+                cur_k = list(entry.get("knows") or [])
+                for raw_k in item["knows_add"]:
+                    k_str = _clean_optional_value(raw_k, 140)
+                    if k_str and not _is_near_duplicate(k_str, cur_k, threshold=0.55):
+                        cur_k.append(k_str)
+                entry["knows"] = cur_k[-12:]
                 # Remove newly learned facts from does_not_know
-                new_lower = {x.lower() for x in entry["knows"]}
-                entry["does_not_know"] = [x for x in (entry.get("does_not_know") or []) if x.lower() not in new_lower]
+                entry["does_not_know"] = [
+                    x for x in (entry.get("does_not_know") or [])
+                    if not _is_near_duplicate(x, entry["knows"], threshold=0.65)
+                ]
             if isinstance(item.get("does_not_know_add"), list):
-                merged_dk = list(entry.get("does_not_know") or []) + item["does_not_know_add"]
-                entry["does_not_know"] = _clean_str_list(merged_dk, max_items=10, max_len=140)
+                cur_dk = list(entry.get("does_not_know") or [])
+                for raw_dk in item["does_not_know_add"]:
+                    dk_str = _clean_optional_value(raw_dk, 140)
+                    if dk_str and not _is_near_duplicate(dk_str, cur_dk, threshold=0.55):
+                        cur_dk.append(dk_str)
+                entry["does_not_know"] = cur_dk[-10:]
             if isinstance(item.get("present"), bool):
                 entry["present"] = item["present"]
                 if item["present"]:
@@ -1142,11 +1241,11 @@ def apply_updater_delta(
                     entry["last_seen_minutes"] = minutes
                     if clock.get("location") and not item.get("location"):
                         entry["location"] = clock["location"]
-            mem_add = _clean_str(item.get("memory_add"), 180)
+            mem_add = _clean_optional_value(item.get("memory_add"), 180)
             if mem_add:
-                stamped = mem_add if mem_add.startswith("[D") else f"[{stamp}] {mem_add}"
                 mems = list(entry.get("memories") or [])
-                if stamped not in mems:
+                if not _is_near_duplicate(mem_add, mems, threshold=0.58):
+                    stamped = mem_add if mem_add.startswith("[D") else f"[{stamp}] {mem_add}"
                     mems.append(stamped)
                 entry["memories"] = mems[-_MAX_CHARACTER_MEMORIES:]
 
@@ -1158,36 +1257,36 @@ def apply_updater_delta(
             ch["facts"] = [f for f in facts if f.lower() not in rm]
             facts = ch["facts"]
     if isinstance(delta.get("facts_add"), list):
-        existing_f = {f.lower() for f in facts}
         for raw_f in delta["facts_add"][:8]:
-            f = _clean_str(raw_f, 180)
-            if f and f.lower() not in existing_f:
+            f = _clean_optional_value(raw_f, 180)
+            if f and not _is_near_duplicate(f, facts, threshold=0.62):
                 facts.append(f)
-                existing_f.add(f.lower())
         if len(facts) > _MAX_HARD_FACTS:
             ch["facts"] = facts[-_MAX_HARD_FACTS:]
 
-    # 6. Timeline entry
-    tl_entry = _clean_str(delta.get("timeline_entry"), 220)
+    # 6. Timeline entry (skip near-duplicates)
+    tl_entry = _clean_optional_value(delta.get("timeline_entry"), 220)
     if tl_entry:
-        ch["timeline"].append({
-            "day": day,
-            "minutes": minutes,
-            "stamp": stamp,
-            "location": clock.get("location", ""),
-            "summary": tl_entry,
-        })
-        if len(ch["timeline"]) > _MAX_TIMELINE_ENTRIES:
-            ch["timeline"] = ch["timeline"][-_MAX_TIMELINE_ENTRIES:]
+        recent_tl = [str(e.get("summary") or "") for e in ch["timeline"][-6:]]
+        if not _is_near_duplicate(tl_entry, recent_tl, threshold=0.58):
+            ch["timeline"].append({
+                "day": day,
+                "minutes": minutes,
+                "stamp": stamp,
+                "location": clock.get("location", ""),
+                "summary": tl_entry,
+            })
+            if len(ch["timeline"]) > _MAX_TIMELINE_ENTRIES:
+                ch["timeline"] = ch["timeline"][-_MAX_TIMELINE_ENTRIES:]
 
     # 7. Living-world director cue
     if isinstance(delta.get("director"), dict):
         d = delta["director"]
         tempo = str(d.get("tempo") or "calm").strip().lower()
         ch["director"]["tempo"] = tempo if tempo in _VALID_TEMPOS else "calm"
-        ch["director"]["nudge"] = _clean_str(d.get("nudge"), 220)
+        ch["director"]["nudge"] = _clean_optional_value(d.get("nudge"), 220)
 
-    # 8. Card memories (Auto-Cards++ memory bank stored cleanly outside card entry)
+    # 8. Card memories (Auto-Cards++ memory bank stored cleanly outside card entry, deduped)
     locked_ids = set(cfg.get("locked_card_ids") or [])
     card_by_title = {c.title.strip().lower(): c for c in (story.story_cards or [])}
     compress_cards: list[dict[str, str]] = []
@@ -1196,15 +1295,16 @@ def apply_updater_delta(
             if not isinstance(cm, dict):
                 continue
             ctitle = _clean_str(cm.get("card_title"), 80)
-            note = _clean_str(cm.get("note"), 200)
+            note = _clean_optional_value(cm.get("note"), 200)
             if not ctitle or not note:
                 continue
             card = card_by_title.get(ctitle.lower())
             if card is None or card.id in locked_ids:
                 continue
             slot = ch["card_memories"].setdefault(card.id, {"memory": "", "updated_at_stamp": stamp})
-            stamped_note = note if note.startswith("[D") else f"[{stamp}] {note}"
-            if stamped_note not in slot["memory"]:
+            existing_entries = [e.strip() for e in _STAMP_SPLIT_RE.split(slot["memory"]) if e.strip()]
+            if not _is_near_duplicate(note, existing_entries[-10:], threshold=0.55):
+                stamped_note = note if note.startswith("[D") else f"[{stamp}] {note}"
                 slot["memory"] = (slot["memory"] + " " + stamped_note).strip() if slot["memory"] else stamped_note
                 slot["updated_at_stamp"] = stamp
                 changes.append(f"mem:{card.title}")
@@ -1225,9 +1325,18 @@ def apply_updater_delta(
 
     new_card_requests: list[dict[str, str]] = []
     if ch["turns_since_card"] >= cfg["card_cooldown"] and isinstance(delta.get("new_card_requests"), list):
+        tracked_npc_names = {
+            str(c.get("name") or "").strip().lower()
+            for c in (ch.get("characters") or {}).values()
+            if isinstance(c, dict) and c.get("name")
+        }
         banned = {b.strip().lower() for b in cfg["banned_titles"] if b.strip()}
         if cfg["ban_opening_titles"]:
-            banned.update(b.strip().lower() for b in ch.get("opening_banned", []) if b.strip())
+            banned.update(
+                b.strip().lower()
+                for b in ch.get("opening_banned", [])
+                if b.strip() and b.strip().lower() not in tracked_npc_names
+            )
         for req in delta["new_card_requests"][:1]:
             if not isinstance(req, dict):
                 continue
@@ -1356,7 +1465,80 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
         target = patch["fact_remove"].strip().lower()
         ch["facts"] = [f for f in ch["facts"] if f.lower() != target]
 
-    return build_chronicle_summary(story, include_spoilers=True)
+    return build_chronicle_summary(story)
+
+
+_CHECKPOINTS_KEY = "chronicle_checkpoints"
+_MAX_CHECKPOINTS = 25
+
+
+def save_checkpoint(story: Any, seg_id: str) -> None:
+    """Save pre-update Chronicle snapshot keyed by AI segment id (outside chronicle dict)."""
+    sid = str(seg_id or "").strip()
+    if not sid or not isinstance(getattr(story, "script_state", None), dict):
+        return
+    ch = story.script_state.get("chronicle")
+    if not isinstance(ch, dict):
+        return
+    cps = story.script_state.get(_CHECKPOINTS_KEY)
+    if not isinstance(cps, list):
+        cps = []
+    # Keep chronological order; replace existing entry for same seg_id without advancing past it.
+    for i, item in enumerate(cps):
+        if isinstance(item, dict) and item.get("seg_id") == sid:
+            cps[i] = {"seg_id": sid, "state": copy.deepcopy(ch), "created_card_ids": []}
+            story.script_state[_CHECKPOINTS_KEY] = cps[-_MAX_CHECKPOINTS:]
+            return
+    cps.append({"seg_id": sid, "state": copy.deepcopy(ch), "created_card_ids": []})
+    story.script_state[_CHECKPOINTS_KEY] = cps[-_MAX_CHECKPOINTS:]
+
+
+def record_checkpoint_created_card(story: Any, seg_id: str, card_id: str) -> None:
+    """Track auto-created StoryCard id on a segment's checkpoint so rewinds clean it up."""
+    sid = str(seg_id or "").strip()
+    cid = str(card_id or "").strip()
+    if not sid or not cid or not isinstance(getattr(story, "script_state", None), dict):
+        return
+    cps = story.script_state.get(_CHECKPOINTS_KEY)
+    if not isinstance(cps, list):
+        return
+    for item in reversed(cps):
+        if isinstance(item, dict) and item.get("seg_id") == sid:
+            created = item.setdefault("created_card_ids", [])
+            if cid not in created:
+                created.append(cid)
+            return
+
+
+def rewind_for_removed_segments(story: Any, removed_seg_ids: list[str]) -> bool:
+    """Rewind Chronicle state to before the earliest removed segment that has a checkpoint."""
+    if not removed_seg_ids or not isinstance(getattr(story, "script_state", None), dict):
+        return False
+    cps = story.script_state.get(_CHECKPOINTS_KEY)
+    if not isinstance(cps, list) or not cps:
+        return False
+    removed = {str(x) for x in removed_seg_ids if x}
+    if not removed:
+        return False
+    cut_idx = next(
+        (i for i, item in enumerate(cps) if isinstance(item, dict) and item.get("seg_id") in removed),
+        -1,
+    )
+    if cut_idx < 0:
+        return False
+    target = cps[cut_idx]
+    if isinstance(target.get("state"), dict):
+        story.script_state["chronicle"] = copy.deepcopy(target["state"])
+    drop_card_ids: set[str] = set()
+    for item in cps[cut_idx:]:
+        if isinstance(item, dict):
+            for cid in item.get("created_card_ids") or []:
+                if cid:
+                    drop_card_ids.add(str(cid))
+    if drop_card_ids and isinstance(getattr(story, "story_cards", None), list):
+        story.story_cards = [c for c in story.story_cards if c.id not in drop_card_ids]
+    story.script_state[_CHECKPOINTS_KEY] = cps[:cut_idx]
+    return True
 
 
 def build_chronicle_summary(story: Any, *, include_spoilers: bool | None = None) -> dict[str, Any]:

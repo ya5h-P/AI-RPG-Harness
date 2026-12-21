@@ -193,6 +193,7 @@ class Segment:
     created_at: float = field(default_factory=time.time)
     variants: list[str] = field(default_factory=list)
     variant_idx: int = 0
+    reasoning: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Segment:
@@ -217,6 +218,7 @@ class Segment:
             created_at=_safe_float(data.get("created_at"), time.time()),
             variants=raw_vars,
             variant_idx=idx,
+            reasoning=str(data.get("reasoning") or ""),
         )
 
 
@@ -1497,7 +1499,8 @@ def erase_last_segment(story: Story) -> bool:
     if not story.segments or (len(story.segments) == 1 and story.segments[0].kind == "opening"):
         return False
     push_undo_snapshot(story)
-    story.segments.pop()
+    removed = story.segments.pop()
+    chronicle.rewind_for_removed_segments(story, [removed.id])
     _sync_memory_bounds(story)
     return True
 
@@ -1534,7 +1537,9 @@ def erase_to_here(story: Story, seg_id: str) -> int:
     if erased <= 0:
         return 0
     push_undo_snapshot(story)
+    removed_ids = [s.id for s in story.segments[cut_idx:]]
     story.segments = story.segments[:cut_idx]
+    chronicle.rewind_for_removed_segments(story, removed_ids)
     _sync_memory_bounds(story)
     return erased
 
@@ -1983,17 +1988,24 @@ def build_context_plan(
             or ("medium" if story.settings.enable_thinking else "off")
         ).strip().lower()
         is_thinking = thinking_active if thinking_active is not None else (eff != "off")
-        budget_lines = [
-            f"Output limit: ~{out_toks} tokens (~{out_words} words). Pace your response to finish cleanly before the limit."
-        ]
         if is_thinking:
+            budget_lines = [
+                f"Output limit: ~{out_toks} tokens (~{out_words} words). Aim to land cleanly around this length in a single pass—do not count words."
+            ]
             t_max = story.settings.thinking_max_tokens
             if t_max is not None and int(t_max) > 0:
                 budget_lines.append(
-                    f"Thinking limit: ~{int(t_max)} tokens. Keep reasoning concise and leave room for the response."
+                    f"Thinking limit: ~{int(t_max)} tokens. Keep reasoning brief (3-5 short notes covering the next beat, continuity/NPC limits, and tone). "
+                    "Do not draft prose, count words, or rewrite lines while thinking—leave room for the response."
                 )
             else:
-                budget_lines.append("Thinking limit: unlimited.")
+                budget_lines.append(
+                    "Thinking limit: unlimited. Keep reasoning brief (next beat, continuity/NPC limits, and tone) without pre-drafting or rewriting prose."
+                )
+        else:
+            budget_lines = [
+                f"Output limit: ~{out_toks} tokens (~{out_words} words). Pace your response to finish cleanly before the limit."
+            ]
         system_parts.append("## Response Budget\n" + "\n".join(budget_lines))
     if used_summary:
         system_parts.append(f"## Story Summary\n{used_summary}")

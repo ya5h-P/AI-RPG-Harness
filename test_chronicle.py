@@ -271,6 +271,104 @@ class TestChronicleCore(unittest.TestCase):
         self.assertFalse(by_id["community-auto-cards"])
         self.assertTrue(by_id["community-toolbox"])
 
+    def test_playtest_regressions_fixes(self) -> None:
+        long_opening = ("Intro filler. " * 45) + "The night was quiet until Ellie Fisher poured wine after dark."
+        st = self._make_story(name="Alex", opening=long_opening)
+        st.story_cards.append(
+            harness.StoryCard(id="apt1", title="Ellie's Apartment", card_type="Location", keys="Ellie's Apartment", entry="Small flat.")
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        msgs = chronicle.build_updater_messages(st, ch, "She sighed into her glass.")
+        self.assertIn("current_clock=UNSET", msgs[1]["content"])
+        self.assertIn("poured wine after dark", msgs[1]["content"])
+
+        # Short delta logs "+3m" (never "+now"), placeholder "unknown" ignored, near-dups dropped
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"set_day": 1, "set_minutes": 1320, "delta_minutes": 3, "weather": "unknown", "location": "Ellie's Apartment"},
+                "characters": [
+                    {
+                        "op": "upsert",
+                        "name": "Ellie Fisher",
+                        "present": True,
+                        "knows_add": [
+                            "The protagonist is her safe harbor",
+                            "The protagonist's presence is her safe harbor",
+                        ],
+                        "memory_add": "Shared a quiet drink together after work.",
+                    }
+                ],
+                "card_memory_adds": [
+                    {"card_title": "Ellie's Apartment", "note": "The tension shifted from playful to intense."},
+                    {"card_title": "Ellie's Apartment", "note": "The tension shifted from playful to deeply intense."},
+                ],
+            },
+        )
+        self.assertEqual(ch["clock"]["weather"], "")
+        self.assertEqual(ch["clock"]["minutes"], 1323)
+        self.assertIn("+3m", ch["last_update_log"][-1]["message"])
+        self.assertNotIn("+now", ch["last_update_log"][-1]["message"])
+        elena = ch["characters"]["ellie_fisher"]
+        self.assertEqual(len(elena["knows"]), 1)
+        self.assertEqual(ch["card_memories"]["apt1"]["memory"].count("[D1"), 1)
+
+        # Card memories for current clock.location inject even when triggered_card_ids is empty
+        blocks = chronicle.build_prompt_blocks(st, triggered_card_ids=set())
+        self.assertIn("Elapsed: +3m", blocks["volatile_tail"])
+        self.assertIn("## Card Memories", blocks["volatile_tail"])
+
+        # Tracked NPC named in opening is NOT blocked from Auto-Cards creation
+        ch["opening_banned"] = ["Ellie Fisher", "Intro"]
+        ch["turns_since_card"] = 10
+        st.segments.extend([
+            harness.Segment(id="a1", kind="ai", text="Ellie Fisher laughed softly."),
+            harness.Segment(id="a2", kind="ai", text="Ellie Fisher poured another glass."),
+            harness.Segment(id="a3", kind="ai", text="Ellie Fisher leaned on the counter."),
+        ])
+        cands = chronicle.scan_card_candidates(st, ch)
+        self.assertIn("Ellie Fisher", cands)
+        res = chronicle.apply_updater_delta(
+            st,
+            {"new_card_requests": [{"title": "Ellie Fisher", "type": "Character"}]},
+        )
+        self.assertEqual(res["new_card_requests"], [{"title": "Ellie Fisher", "type": "Character"}])
+
+    def test_checkpoint_rewind_on_erase_and_erase_to_here(self) -> None:
+        st = self._make_story(name="Alex", opening="Opening scene.")
+        seg1 = harness.Segment(id="a1", kind="ai", text="Turn one.")
+        seg2 = harness.Segment(id="a2", kind="ai", text="Turn two.")
+        seg3 = harness.Segment(id="a3", kind="ai", text="Turn three.")
+        st.segments.extend([seg1, seg2, seg3])
+
+        # Turn 1 baseline
+        chronicle.save_checkpoint(st, seg1.id)
+        chronicle.apply_updater_delta(st, {"time": {"set_day": 1, "set_minutes": 1260, "delta_minutes": 5}, "facts_add": ["Fact 1"]})
+        # Turn 2 + auto-created card
+        chronicle.save_checkpoint(st, seg2.id)
+        chronicle.apply_updater_delta(st, {"time": {"delta_minutes": 30}, "facts_add": ["Fact 2"]})
+        st.story_cards.append(harness.StoryCard(id="auto2", title="AutoCard2", entry="Auto."))
+        chronicle.record_checkpoint_created_card(st, seg2.id, "auto2")
+        # Turn 3
+        chronicle.save_checkpoint(st, seg3.id)
+        chronicle.apply_updater_delta(st, {"time": {"delta_minutes": 60}, "facts_add": ["Fact 3"]})
+
+        # Erase last segment (seg3) -> rewinds to post-Turn-2 (1295, Fact 1+2, AutoCard2 kept)
+        self.assertTrue(harness.erase_last_segment(st))
+        ch = chronicle.ensure_chronicle_state(st)
+        self.assertEqual(ch["clock"]["minutes"], 1295)
+        self.assertEqual(ch["facts"], ["Fact 1", "Fact 2"])
+        self.assertEqual(ch["turn_count"], 2)
+        self.assertTrue(any(c.id == "auto2" for c in st.story_cards))
+
+        # Erase to seg2 -> rewinds to post-Turn-1 (1265, Fact 1 only, AutoCard2 removed!)
+        self.assertEqual(harness.erase_to_here(st, seg2.id), 1)
+        ch = chronicle.ensure_chronicle_state(st)
+        self.assertEqual(ch["clock"]["minutes"], 1265)
+        self.assertEqual(ch["facts"], ["Fact 1"])
+        self.assertEqual(ch["turn_count"], 1)
+        self.assertFalse(any(c.id == "auto2" for c in st.story_cards))
+
 
 class TestChronicleServerIntegration(unittest.TestCase):
     def setUp(self) -> None:

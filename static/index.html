@@ -38,6 +38,19 @@
             <span class="dot"></span><span id="endpoint-btn-label">Model</span>
           </button>
           <button type="button" id="community-status-pill" class="community-status-pill hidden" title="Active community scripts (click to open Scripts)"></button>
+          <button type="button" id="btn-settings" class="icon-btn hidden" title="Adventure &amp; AI Settings" aria-label="Settings">
+            ⚙<span class="btn-label-sm"> Settings</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="play-toolbar" class="play-toolbar hidden" role="toolbar" aria-label="Adventure actions">
+        <div class="play-toolbar-left">
+          <button type="button" id="btn-chronicle" class="icon-btn chronicle-pill hidden" title="Open Chronicle (Clock, Obligations, NPCs & Auto-Cards)" aria-label="Chronicle">
+            <span class="chronicle-dot"></span><span id="chronicle-pill-label">⏳ Chronicle</span>
+          </button>
+        </div>
+        <div class="play-toolbar-right">
           <button type="button" id="btn-undo" class="icon-btn topbar-icon-btn hidden" title="Undo last change" aria-label="Undo">
             ↶
           </button>
@@ -47,11 +60,8 @@
           <button type="button" id="btn-context" class="icon-btn hidden" title="Inspect Prompt & Token Usage" aria-label="Context">
             🔍<span class="btn-label-sm"> Context</span>
           </button>
-          <button type="button" id="btn-settings" class="icon-btn hidden" title="Adventure &amp; AI Settings" aria-label="Settings">
-            ⚙<span class="btn-label-sm"> Settings</span>
-          </button>
         </div>
-      </header>
+      </div>
 
       <div id="error-banner" class="error-banner hidden" role="alert" aria-live="assertive" title="Click to dismiss"></div>
 
@@ -668,6 +678,28 @@
           <div id="settings-save-status" class="settings-save-status" aria-live="polite">
             All changes auto-save
           </div>
+        </aside>
+
+        <!-- Chronicle Drawer (right side) -->
+        <aside id="drawer-chronicle" class="drawer drawer-right hidden" aria-label="Chronicle">
+          <div class="drawer-header">
+            <h2>⏳ Chronicle</h2>
+            <div class="chronicle-header-actions">
+              <button type="button" id="btn-chronicle-refresh" class="ghost-btn small-btn" title="Run Chronicle updater now">↻ Update</button>
+              <button type="button" id="btn-close-chronicle" class="close-btn" aria-label="Close Chronicle">×</button>
+            </div>
+          </div>
+          <div id="chronicle-status-bar" class="chronicle-status-bar hidden"></div>
+          <div class="drawer-tabs drawer-tabs-4" role="tablist" aria-label="Chronicle tabs">
+            <button type="button" class="drawer-tab active" role="tab" aria-selected="true" data-chronicle-tab="clock">Clock</button>
+            <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-chronicle-tab="npcs">NPCs</button>
+            <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-chronicle-tab="world">World</button>
+            <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-chronicle-tab="cards">Cards</button>
+          </div>
+          <div id="chronicle-pane-clock" class="drawer-tab-pane chronicle-pane"></div>
+          <div id="chronicle-pane-npcs" class="drawer-tab-pane chronicle-pane hidden"></div>
+          <div id="chronicle-pane-world" class="drawer-tab-pane chronicle-pane hidden"></div>
+          <div id="chronicle-pane-cards" class="drawer-tab-pane chronicle-pane hidden"></div>
         </aside>
       </div>
     </div>
