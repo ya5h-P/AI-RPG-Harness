@@ -24,6 +24,12 @@
 
 </div>
 
+> [!NOTE]
+> **AI disclosure:** All code in this repository was generated with AI assistance—review before relying on it in sensitive environments.
+
+> [!WARNING]
+> **Security:** No login screen or TLS, API keys sit in plaintext inside `data/ai_dungeon.db` (`0600` in a `0700` `data/` dir—or pass via `LLM_API_KEY`), and scenario JS hooks run locally in Node `vm` (guardrails, not a hardened sandbox). Keep it on `127.0.0.1` or Tailscale and only run trusted scripts. See [Security & Trust Model](#for-tinkerers--contributors).
+
 ---
 
 ## Pick Your Trade-off—Or Don't
@@ -285,15 +291,12 @@ python3 -m unittest discover -v -p "test_*.py" # test_harness.py + test_chronicl
 <summary><strong>Security & Trust Model</strong></summary>
 
 - **No TLS or login UI:** Bind to `127.0.0.1` or a private overlay network like Tailscale, and set `APP_AUTH_TOKEN` if exposing mutations beyond localhost.
-- **API & SSRF protections:** State-changing routes enforce same-origin CSRF checks (`Origin`/`Host`, `Sec-Fetch-Site`), `Content-Type: application/json`, and a `10 MB` body cap. LLM URLs permit only `http://`/`https://` without embedded credentials, pin validated resolved IPs against DNS rebinding, block link-local, multicast, unspecified, IPv6 ULA (`fc00::/7`), IPv4-mapped unsafe, and cloud metadata addresses, and re-validate redirects (stripping `Authorization` cross-origin). Saved API keys are origin-scoped in `data/ai_dungeon.db`.
+- **API & SSRF protections:** State-changing routes enforce same-origin CSRF checks (`Origin`/`Host`, `Sec-Fetch-Site`), `Content-Type: application/json`, and a `10 MB` body cap. LLM URLs permit only `http://`/`https://` without embedded credentials, pin validated resolved IPs against DNS rebinding, block link-local, multicast, unspecified, IPv6 ULA (`fc00::/7`), IPv4-mapped unsafe, and cloud metadata addresses, and re-validate redirects (stripping `Authorization` cross-origin). Saved API keys are origin-scoped in plaintext inside `data/ai_dungeon.db` (gitignored; POSIX `0700` on `data/` and `0600` on the DB and `-wal`/`-shm` sidecars), or supplied via `LLM_API_KEY` without writing them to SQLite.
 - **JS script caveat:** Node.js `vm` runs with `--permission`, empty `env={}`, `--max-old-space-size=128`, and `8 MB` stdin/stdout caps as guardrails—not a hardened security boundary against hostile JS. Only run scripts you trust.
 
 </details>
 
 ---
-
-> [!NOTE]
-> All code in this repository was generated with AI assistance.
 
 <div align="center">
 

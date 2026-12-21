@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from pathlib import Path
@@ -135,8 +136,29 @@ def _migrate_db(conn: sqlite3.Connection) -> None:
         conn.executemany("UPDATE stories SET data = ? WHERE id = ?", st_data_updates)
 
 
+def _harden_db_permissions(db_path: Path) -> None:
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(db_path.parent, 0o700)
+    except OSError:
+        pass
+    for suffix in ("", "-wal", "-shm"):
+        p = db_path.with_name(db_path.name + suffix)
+        if p.exists():
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+
+
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(db_path.parent, 0o700)
+        except OSError:
+            pass
     key = str(db_path.resolve())
     conn = sqlite3.connect(key, timeout=10.0)
     conn.row_factory = sqlite3.Row
@@ -147,6 +169,7 @@ def _connect(db_path: Path) -> sqlite3.Connection:
             conn.executescript(_SCHEMA_SQL)
             _migrate_db(conn)
             conn.commit()
+            _harden_db_permissions(db_path)
             _INITIALIZED.add(key)
     return conn
 
