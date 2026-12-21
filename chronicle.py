@@ -966,6 +966,7 @@ def build_updater_messages(
             "repeat": _normalize_repeat(ob.get("repeat")),
             "status": ob.get("status"),
             "kind": ob.get("kind"),
+            "note": ob.get("note", ""),
         }
         for ob in (chronicle.get("obligations") or [])
         if ob.get("status") not in ("done", "cancelled")

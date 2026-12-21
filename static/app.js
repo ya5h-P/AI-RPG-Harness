@@ -6973,9 +6973,9 @@
             ob.repeat === "daily" ? "daily" : "",
             ob.time_range || "",
             ob.status === "done" && ob.next_label ? ob.next_label : ob.relative,
-            ob.note,
           ].filter(Boolean).join(" · ");
           if (sub) item.appendChild(makeEl("div", "chronicle-muted", sub));
+          if (ob.note) item.appendChild(makeEl("div", "chronicle-muted", ob.note));
           const acts = makeEl("div", "chronicle-row");
           if (ob.status !== "done" && ob.status !== "cancelled") {
             const doneBtn = makeEl("button", "ghost-btn small-btn", "Done");
@@ -7035,7 +7035,12 @@
       addEndTime.placeholder = "17:00 (optional)";
       addEndTime.value = editingOb ? _formatMinutesToHHMM(editingOb.end_minutes) : "";
       timeGrid.append(mkField("Start", addTime), mkField("End", addEndTime));
-      obCard.append(mkField(editingOb ? "Edit Obligation" : "New Obligation", addTitle), metaGrid, timeGrid);
+      const addNote = document.createElement("input");
+      addNote.type = "text";
+      addNote.maxLength = 140;
+      addNote.placeholder = "Short description (optional)";
+      addNote.value = editingOb ? (editingOb.note || "") : "";
+      obCard.append(mkField(editingOb ? "Edit Obligation" : "New Obligation", addTitle), metaGrid, timeGrid, mkField("Description", addNote));
       const obBtnRow = makeEl("div", "chronicle-row");
       const addObBtn = makeEl("button", "secondary-btn small-btn", editingOb ? "Save Obligation" : "Add Obligation");
       addObBtn.type = "button";
@@ -7060,6 +7065,7 @@
           repeat: addRepeat.value,
           due_minutes: mins,
           end_minutes: endMins,
+          note: addNote.value.trim(),
         };
         if (editingOb) {
           ob.id = editingOb.id;

@@ -85,6 +85,7 @@ class TestChronicleCore(unittest.TestCase):
                     "due_minutes": 540,   # 09:00
                     "end_minutes": 1020,  # 17:00
                     "repeat": "everyday",
+                    "note": "Harbor café shift",
                 },
             },
         )
@@ -93,7 +94,10 @@ class TestChronicleCore(unittest.TestCase):
         self.assertEqual(ob["repeat"], "daily")
         self.assertEqual(ob["status"], "upcoming")
         self.assertEqual(ob["time_range"], "09:00–17:00")
-        self.assertIn("daily 09:00–17:00", chronicle.build_prompt_blocks(st)["volatile_tail"])
+        self.assertEqual(ob["note"], "Harbor café shift")
+        tail = chronicle.build_prompt_blocks(st)["volatile_tail"]
+        self.assertIn("daily 09:00–17:00", tail)
+        self.assertIn("Harbor café shift", tail)
 
         # Mid-shift (D1 11:00) -> active (due_now) with ends-in label
         chronicle.apply_manual_override(st, {"clock": {"day": 1, "minutes": 660}})
@@ -123,16 +127,19 @@ class TestChronicleCore(unittest.TestCase):
         self.assertEqual(ui["obligations"][0]["due_day"], 3)
         self.assertEqual(ui["obligations"][0]["status"], "upcoming")
 
-        # Edit to overnight shift 22:00–06:00 and verify active across midnight
+        # Edit to overnight shift 22:00–06:00, update description, and verify active across midnight
         chronicle.apply_manual_override(
             st,
-            {"obligation_update": {"id": oid, "due_day": 3, "due_minutes": 1320, "end_minutes": 360, "repeat": "daily"}},
+            {"obligation_update": {"id": oid, "due_day": 3, "due_minutes": 1320, "end_minutes": 360, "repeat": "daily", "note": "Night security"}},
         )
         chronicle.apply_manual_override(st, {"clock": {"day": 4, "minutes": 120}})  # D4 02:00
         ui = chronicle.build_chronicle_summary(st)
         self.assertEqual(ui["obligations"][0]["due_day"], 3)
         self.assertEqual(ui["obligations"][0]["status"], "due_now")
         self.assertEqual(ui["obligations"][0]["relative"], "ends in 4h")
+        self.assertEqual(ui["obligations"][0]["note"], "Night security")
+        chronicle.apply_manual_override(st, {"obligation_update": {"id": oid, "note": ""}})
+        self.assertEqual(chronicle.build_chronicle_summary(st)["obligations"][0]["note"], "")
         chronicle.apply_manual_override(st, {"clock": {"day": 4, "minutes": 600}})  # D4 10:00 (> 06:00+3h)
         ui = chronicle.build_chronicle_summary(st)
         self.assertEqual(ui["obligations"][0]["due_day"], 4)
