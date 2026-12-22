@@ -14,12 +14,13 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
 import zipfile
 from collections import Counter
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -1085,25 +1086,30 @@ class Story:
         )
 
 
-def estimate_tokens(text: str) -> int:
-    if not text:
-        return 0
+def _token_quarters(text: str) -> int:
+    """Count ASCII characters as a quarter token and other characters as one."""
     if text.isascii():
-        return max(1, (len(text) + 3) // 4)
-    ascii_chars = sum(1 for c in text if ord(c) < 128)
-    non_ascii = len(text) - ascii_chars
-    return max(1, (ascii_chars + 3) // 4 + non_ascii)
+        return len(text)
+    return sum(1 if ord(c) < 128 else 4 for c in text)
+
+
+def estimate_tokens(text: str) -> int:
+    return (_token_quarters(text) + 3) // 4
 
 
 def _trim_to_token_budget(text: str, budget_tokens: int) -> str:
-    if budget_tokens <= 0:
+    return _trim_to_quarters(text, budget_tokens * 4)
+
+
+def _trim_to_quarters(text: str, quarters: int) -> str:
+    if quarters <= 0:
         return ""
-    if estimate_tokens(text) <= budget_tokens:
+    if _token_quarters(text) <= quarters:
         return text
-    lo, hi = 0, min(len(text), budget_tokens * 4)
+    lo, hi = 0, min(len(text), quarters)
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        if estimate_tokens(text[:mid]) <= budget_tokens:
+        if _token_quarters(text[:mid]) <= quarters:
             lo = mid
         else:
             hi = mid - 1
@@ -1300,7 +1306,8 @@ def remove_repeated_leading_sentences(
 
 
 def _tokenize_words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]{2,}", text.lower())
+    normalized = unicodedata.normalize("NFC", text.casefold())
+    return re.findall(r"[^\W_]{2,}|[\u3400-\u4dbf\u4e00-\u9fff]", normalized)
 
 
 def rank_memories(memories: list[MemoryItem], query_text: str) -> list[tuple[MemoryItem, float]]:
@@ -1381,16 +1388,27 @@ def find_triggered_story_cards(
 
     scored_cards.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
 
+    if card_budget_tokens is None:
+        return [card for _, _, _, card in scored_cards]
+
     selected: list[StoryCard] = []
-    used_tokens = 0
+    remaining = card_budget_tokens * 4 - _token_quarters("World Lore:\n")
     for _, _, _, card in scored_cards:
-        toks = estimate_tokens(card.entry.strip())
-        if card_budget_tokens is not None and selected and used_tokens + toks > card_budget_tokens:
-            continue
-        if card_budget_tokens is not None and not selected and toks > card_budget_tokens:
-            continue
+        available = remaining - (_token_quarters("\n\n") if selected else 0)
+        if available <= 0:
+            break
+        entry = card.entry.strip()
+        cost = _token_quarters(entry)
+        if cost > available:
+            if not card.is_pinned:
+                continue
+            entry = _trim_to_quarters(entry, available)
+            if not entry:
+                continue
+            card = replace(card, entry=entry)
+            cost = _token_quarters(entry)
         selected.append(card)
-        used_tokens += toks
+        remaining = available - cost
     return selected
 
 
@@ -1940,7 +1958,8 @@ def build_context_plan(
         story, scan_segments=card_scan_segments, card_budget_tokens=cards_budget
     )
     dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
-    cards_used_toks = sum(estimate_tokens(c.entry) for c in triggered_cards)
+    cards_text = "\n\n".join(c.entry.strip() for c in triggered_cards)
+    cards_used_toks = estimate_tokens(f"World Lore:\n{cards_text}") if cards_text else 0
 
     # Memory Bank retrieval
     used_memories: list[dict[str, Any]] = []
@@ -2155,7 +2174,6 @@ def build_context_plan(
             "content": prompt_msg,
         })
 
-    cards_text = "\n\n".join(c.entry.strip() for c in triggered_cards)
     memories_text = "\n".join(f"- {m['text']}" for m in used_memories)
 
     tail_additions: list[str] = []

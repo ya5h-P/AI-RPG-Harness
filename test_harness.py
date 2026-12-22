@@ -96,6 +96,30 @@ class TestHarness(unittest.TestCase):
             ["system", "user", "assistant", "user", "assistant", "user"],
         )
 
+    def test_unicode_memory_ranking(self):
+        for word in ("Москва", "東京", "龍", "Été"):
+            with self.subTest(word=word):
+                match = harness.MemoryItem(id="old", text=word, created_at="2026-01-01")
+                other = harness.MemoryItem(id="new", text="lantern", created_at="2026-01-02")
+                ranked = harness.rank_memories([match, other], word.lower())
+                self.assertEqual(ranked[0], (match, 1.0))
+
+    def test_trim_pinned_lore_without_mutating_story(self):
+        entry = "龍" * 30
+        card = harness.StoryCard(id="c", title="Dragon", keys="", entry=entry, is_pinned=True)
+        story = harness.Story(id="s", title="Story", story_cards=[card])
+        selected = harness.find_triggered_story_cards(story, card_budget_tokens=8)
+        self.assertEqual([c.entry for c in selected], ["龍" * 5])
+        self.assertEqual(card.entry, entry)
+        self.assertEqual(harness.find_triggered_story_cards(story), [card])
+        self.assertEqual(harness.find_triggered_story_cards(story, card_budget_tokens=3), [])
+
+    def test_story_card_budget_includes_heading_and_separator(self):
+        cards = [harness.StoryCard(id=k, title=k, keys=k, entry=k) for k in ("gate", "rune")]
+        story = harness.Story(id="s", title="Story", story_cards=cards, world_description="gate rune")
+        self.assertEqual(harness.find_triggered_story_cards(story, card_budget_tokens=5), cards[:1])
+        self.assertEqual(harness.find_triggered_story_cards(story, card_budget_tokens=6), cards)
+
     def test_rank_memories_and_dropped_memories_warning(self):
         self.assertEqual(harness.rank_memories([], "lantern"), [])
         m_old = harness.MemoryItem(id="m_old", text="Bronze key in the cellar.", created_at="2026-01-01T00:00:00Z")
