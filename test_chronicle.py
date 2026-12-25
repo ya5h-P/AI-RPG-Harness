@@ -400,6 +400,121 @@ class TestChronicleCore(unittest.TestCase):
         )
         self.assertEqual(res["new_card_requests"], [{"title": "Ellie Fisher", "type": "Character"}])
 
+    def test_unnamed_character_rename_prevents_duplicate_present_entries(self) -> None:
+        """
+        Turn 1: Unknown character appears (present: true, keyed under unnamed slug).
+        Turn 2: Character gives their name (same entry renamed, history preserved, no duplicate).
+        Turn 3: Character walks offscreen (single entry has present: false and routes to Elsewhere).
+        """
+        st = self._make_story(name="Alex", opening="You enter a dimly lit tavern.")
+        
+        # Turn 1: Unknown character appears
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"set_day": 1, "set_minutes": 720, "location": "Tavern"},
+                "characters": [
+                    {
+                        "op": "upsert",
+                        "name": "Unknown",
+                        "role": "Mysterious figure",
+                        "mood": "Cautious",
+                        "goal": "Avoid attention",
+                        "present": True,
+                        "memory_add": "Sat in the corner hooded.",
+                    }
+                ],
+            },
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        
+        # Verify initial state: one character under "unknown" slug
+        self.assertEqual(len(ch["characters"]), 1)
+        self.assertIn("unknown", ch["characters"])
+        stranger = ch["characters"]["unknown"]
+        self.assertTrue(stranger["present"])
+        self.assertEqual(stranger["name"], "Unknown")
+        
+        # Turn 2: Character reveals their name (should rename, not duplicate)
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"delta_minutes": 15},
+                "characters": [
+                    {
+                        "op": "rename",
+                        "old_name": "Unknown",
+                        "name": "Kael",
+                    }
+                ],
+            },
+        )
+        
+        # Turn 2b: Update the renamed character with new information
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "characters": [
+                    {
+                        "op": "upsert",
+                        "name": "Kael",
+                        "relationship": "Protector",
+                        "knows_add": ["Alex is new in town"],
+                        "present": True,
+                        "memory_add": "Introduced themselves as Kael.",
+                    }
+                ],
+            },
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        
+        # Verify rename: still one character, keyed under "kael", old name in aliases
+        self.assertEqual(len(ch["characters"]), 1)
+        self.assertIn("kael", ch["characters"])
+        self.assertNotIn("unknown", ch["characters"])
+        
+        kael = ch["characters"]["kael"]
+        self.assertEqual(kael["name"], "Kael")
+        self.assertIn("Unknown", kael["aliases"])
+        self.assertTrue(kael["present"])
+        self.assertEqual(kael["relationship"], "Protector")
+        self.assertIn("Alex is new in town", kael["knows"])
+        self.assertTrue(any("Introduced themselves as Kael" in m for m in kael["memories"]))
+        self.assertTrue(any("Sat in the corner hooded" in m for m in kael["memories"]))
+        
+        # Verify no duplicate entry created
+        self.assertEqual(len(ch["characters"]), 1, "Rename should not create duplicate entry")
+        
+        # Turn 3: Character walks offscreen
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"delta_minutes": 30},
+                "characters": [
+                    {
+                        "op": "upsert",
+                        "name": "Kael",
+                        "present": False,
+                        "location": "Kitchen",
+                        "offscreen_status": "Preparing food",
+                    }
+                ],
+            },
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        
+        # Verify single entry with present: false
+        self.assertEqual(len(ch["characters"]), 1)
+        kael = ch["characters"]["kael"]
+        self.assertFalse(kael["present"])
+        self.assertEqual(kael["location"], "Kitchen")
+        
+        # Verify routing: character should be in Elsewhere / Offscreen, not Active Characters
+        blocks = chronicle.build_prompt_blocks(st)
+        self.assertNotIn("## Active Characters", blocks["volatile_tail"])
+        self.assertIn("## Elsewhere / Offscreen", blocks["volatile_tail"])
+        self.assertIn("Kael", blocks["volatile_tail"])
+
     def test_checkpoint_rewind_on_erase_and_erase_to_here(self) -> None:
         st = self._make_story(name="Alex", opening="Opening scene.")
         seg1 = harness.Segment(id="a1", kind="ai", text="Turn one.")
