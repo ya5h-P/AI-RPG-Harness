@@ -2436,6 +2436,22 @@
       arr.sort((a, b) => Number(b.segment_count || 0) - Number(a.segment_count || 0));
     } else if (state.homeSort === "segments_asc") {
       arr.sort((a, b) => Number(a.segment_count || 0) - Number(b.segment_count || 0));
+    } else if (state.homeSort === "recently_played") {
+      arr.sort((a, b) => {
+        const aTime = a.last_played_at || 0;
+        const bTime = b.last_played_at || 0;
+        if (aTime === 0 && bTime !== 0) return 1;
+        if (bTime === 0 && aTime !== 0) return -1;
+        return bTime - aTime;
+      });
+    } else if (state.homeSort === "least_recently_played") {
+      arr.sort((a, b) => {
+        const aTime = a.last_played_at || 0;
+        const bTime = b.last_played_at || 0;
+        if (aTime === 0 && bTime !== 0) return 1;
+        if (bTime === 0 && aTime !== 0) return -1;
+        return aTime - bTime;
+      });
     } else {
       arr.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
     }
