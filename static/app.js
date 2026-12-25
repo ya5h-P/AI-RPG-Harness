@@ -295,7 +295,6 @@
     retryChangesInput: document.getElementById("retry-changes-input"),
     btnSubmitRetryChanges: document.getElementById("btn-submit-retry-changes"),
     btnCancelRetryChanges: document.getElementById("btn-cancel-retry-changes"),
-    btnContinue: document.getElementById("btn-continue"),
     btnErase: document.getElementById("btn-erase"),
   };
 
@@ -370,6 +369,7 @@
     if (state.chatSetup) {
       const starting = Boolean(state.chatSetup.starting);
       els.btnSend.textContent = starting ? "Starting..." : "Send";
+      els.btnSend.title = starting ? "Starting story..." : "Send answer";
       els.btnSend.classList.remove("danger");
       els.btnSend.disabled = starting || !hasInput;
       els.btnAddOnly.disabled = true;
@@ -377,20 +377,21 @@
       els.btnRedo.disabled = true;
       els.btnRetry.disabled = true;
       els.btnRetryChanges.disabled = true;
-      els.btnContinue.disabled = true;
       els.btnErase.disabled = true;
       return;
     }
 
-    els.btnSend.textContent = genBusy ? "Stop" : "Send";
+    els.btnSend.textContent = genBusy ? "Stop" : (hasInput ? "Send" : "Continue");
+    els.btnSend.title = genBusy
+      ? "Stop generation"
+      : (hasInput ? "Send input" : "Let AI continue without input");
     els.btnSend.classList.toggle("danger", genBusy);
-    els.btnSend.disabled = state.isMutating || (!genBusy && (!hasStory || !hasInput));
+    els.btnSend.disabled = state.isMutating || (!genBusy && !hasStory);
     els.btnAddOnly.disabled = busy || !hasStory || state.mode === "guide";
     els.btnUndo.disabled = busy || !hasStory || (!hasUndoStack && (segs.length === 0 || onlyFixedOpening));
     els.btnRedo.disabled = busy || !hasStory || !hasRedoStack;
     els.btnRetry.disabled = busy || !hasStory || !lastIsAi;
     els.btnRetryChanges.disabled = busy || !hasStory || !lastIsAi;
-    els.btnContinue.disabled = busy || !hasStory;
     els.btnErase.disabled = busy || !hasStory || segs.length === 0 || onlyFixedOpening;
   }
 
@@ -5460,7 +5461,6 @@
 
     els.btnSend.addEventListener("click", handleSend);
     els.btnAddOnly.addEventListener("click", appendOnly);
-    els.btnContinue.addEventListener("click", () => streamGenerate({}));
     els.btnErase.addEventListener("click", () =>
       runStoryMutation(async (targetId) => {
         const data = await api(
