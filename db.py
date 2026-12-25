@@ -283,32 +283,48 @@ def list_scenario_summaries(db_path: Path) -> list[dict[str, Any]]:
     conn = _connect(db_path)
     try:
         rows = conn.execute(
-            "SELECT id, summary, CASE WHEN summary = '' THEN data ELSE NULL END AS raw_data "
-            "FROM scenarios ORDER BY updated_at DESC"
+            """
+            SELECT 
+                s.id, 
+                s.summary, 
+                CASE WHEN s.summary = '' THEN s.data ELSE NULL END AS raw_data,
+                MAX(st.updated_at) AS last_played_at
+            FROM scenarios s
+            LEFT JOIN stories st ON json_extract(st.data, '$.scenario_id') = s.id
+            GROUP BY s.id
+            ORDER BY s.updated_at DESC
+            """
         ).fetchall()
         out: list[dict[str, Any]] = []
         backfill: list[tuple[str, str]] = []
         for row in rows:
+            last_played_at = row["last_played_at"]
             raw_summary = row["summary"]
+            
             if raw_summary:
                 try:
                     parsed = json.loads(raw_summary)
                     if isinstance(parsed, dict):
+                        parsed["last_played_at"] = last_played_at
                         out.append(parsed)
                         continue
                 except (json.JSONDecodeError, TypeError):
                     pass
+            
             raw_data = row["raw_data"]
             if raw_data is None:
                 continue
+                
             try:
                 parsed = json.loads(raw_data)
                 if isinstance(parsed, dict):
                     summary = build_scenario_summary(parsed)
+                    summary["last_played_at"] = last_played_at
                     out.append(summary)
                     backfill.append((json.dumps(summary, ensure_ascii=False), row["id"]))
             except (json.JSONDecodeError, TypeError, ValueError):
                 continue
+                
         if backfill:
             conn.executemany("UPDATE scenarios SET summary = ? WHERE id = ?", backfill)
             conn.commit()
