@@ -3757,7 +3757,7 @@
     );
     const computedTotal = sectionTokens.reduce((a, b) => a + b, 0);
     const totalToks = data.total_tokens !== undefined ? Number(data.total_tokens) : computedTotal;
-    els.contextTotalSummary.textContent = `${totalToks.toLocaleString()} / ${limit.toLocaleString()} tokens (${modeLabel})`;
+    els.contextTotalSummary.textContent = `${totalToks.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} tokens (${modeLabel})`;
 
     if (Array.isArray(data.warnings) && data.warnings.length > 0) {
       const warnBox = document.createElement("div");
@@ -3787,14 +3787,14 @@
       segDiv.className = "context-usage-seg";
       segDiv.style.width = `${pct.toFixed(2)}%`;
       segDiv.style.background = getSectionCategoryColor(sec.label);
-      segDiv.title = `${sec.label}: ${tok.toLocaleString()} tokens`;
+      segDiv.title = `${sec.label}: ${tok.toLocaleString('en-US')} tokens`;
       barTrack.appendChild(segDiv);
     });
     if (reserved > 0) {
       const resSeg = document.createElement("div");
       resSeg.className = "context-usage-seg reserved";
       resSeg.style.width = `${Math.max(0.6, (reserved / limit) * 100).toFixed(2)}%`;
-      resSeg.title = `Reserved AI Response: ${reserved.toLocaleString()} tokens`;
+      resSeg.title = `Reserved AI Response: ${reserved.toLocaleString('en-US')} tokens`;
       barTrack.appendChild(resSeg);
     }
 
@@ -3805,7 +3805,7 @@
       item.className = "context-legend-item";
       const dot = document.createElement("i");
       dot.style.background = getSectionCategoryColor(sec.label);
-      item.append(dot, document.createTextNode(`${sec.label}: ${sectionTokens[idx].toLocaleString()}`));
+      item.append(dot, document.createTextNode(`${sec.label}: ${sectionTokens[idx].toLocaleString('en-US')}`));
       legend.appendChild(item);
     });
     if (reserved > 0) {
@@ -3813,7 +3813,7 @@
       rItem.className = "context-legend-item";
       const rDot = document.createElement("i");
       rDot.className = "reserved";
-      rItem.append(rDot, document.createTextNode(`Response Buffer: ${reserved.toLocaleString()}`));
+      rItem.append(rDot, document.createTextNode(`Response Buffer: ${reserved.toLocaleString('en-US')}`));
       legend.appendChild(rItem);
     }
     barWrap.append(barTrack, legend);
@@ -3859,8 +3859,8 @@
       badge.className = "context-token-badge";
       badge.textContent =
         sec.tokens !== undefined
-          ? `${sec.tokens.toLocaleString()} tok`
-          : `~${Math.ceil((sec.text || "").length / 4).toLocaleString()} tok`;
+          ? `${sec.tokens.toLocaleString('en-US')} tok`
+          : `~${Math.ceil((sec.text || "").length / 4).toLocaleString('en-US')} tok`;
 
       head.append(title, badge);
       card.appendChild(head);
@@ -4796,7 +4796,7 @@
     }
     if (els.settingThinkingLimitLabel) {
       els.settingThinkingLimitLabel.textContent =
-        val === null ? "Unlimited (∞)" : `${val.toLocaleString()} tokens`;
+        val === null ? "Unlimited (∞)" : `${val.toLocaleString('en-US')} tokens`;
     }
     return val;
   }
@@ -4832,8 +4832,8 @@
     if (els.settingContextMaxLabel) {
       const sourceTag = state.llmMaxContextSource ? ` (${state.llmMaxContextSource})` : "";
       els.settingContextMaxLabel.textContent = state.llmMaxContext
-        ? `Max: ${maxCtx.toLocaleString()}${sourceTag}`
-        : `Max: ${maxCtx.toLocaleString()}`;
+        ? `Max: ${maxCtx.toLocaleString('en-US')}${sourceTag}`
+        : `Max: ${maxCtx.toLocaleString('en-US')}`;
     }
     const baseVal =
       rawVal !== null
@@ -5134,7 +5134,7 @@
       els.epInfoContext.textContent = "";
       if (typeof info.max_context === "number" && info.max_context >= 1024) {
         const ctxVal = Math.floor(info.max_context);
-        let label = `${ctxVal.toLocaleString()} tokens`;
+        let label = `${ctxVal.toLocaleString('en-US')} tokens`;
         if (ctxVal % 1024 === 0) {
           label += ` (${ctxVal / 1024}k)`;
         }
