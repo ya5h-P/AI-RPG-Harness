@@ -1140,17 +1140,63 @@ def _trim_to_quarters(text: str, quarters: int) -> str:
     return cut.rstrip()
 
 
+_ABBREV_END_RE = re.compile(
+    r"(?:^|\s)(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|e\.g|i\.e|no|vol|fig|capt|lt|sgt|col|gen|rev)\.$",
+    re.IGNORECASE,
+)
+
+
+def _is_balanced_quotes(text: str) -> bool:
+    last_para = text.rsplit("\n", 1)[-1]
+    if last_para.count('"') % 2 == 1:
+        return False
+    if last_para.count("\u201c") > last_para.count("\u201d"):
+        return False
+    return True
+
+
 def trim_incomplete_sentence(text: str) -> str:
     """Trim trailing partial sentence fragment when generation ends mid-sentence."""
     s = text.strip()
-    if not s or s[-1] in '.!?"\'\u201d\u2019)]…\n':
+    if not s:
         return s
-    last_end = max(s.rfind("."), s.rfind("!"), s.rfind("?"), s.rfind("…"), s.rfind("\n"))
-    if last_end > len(s) // 4:
-        end_pos = last_end + 1
-        while end_pos < len(s) and s[end_pos] in '"\'\u201d\u2019)]':
-            end_pos += 1
-        return s[:end_pos].strip()
+    if s[-1] in '.!?"\'\u201d\u2019)]…\n':
+        # Trailing opening quote (e.g. `He said, "`) is still incomplete.
+        if not (s[-1] in '"\u201c' and not _is_balanced_quotes(s)):
+            return s
+
+    min_cut = len(s) // 4
+    fallback_cut = -1
+    candidates: list[int] = []
+
+    for m in re.finditer(r'(?:[.!?…]+["\'\u201d\u2019)]*)(?=\s|$)|\n+', s):
+        start, end = m.start(), m.end()
+        token = m.group(0)
+        if "\n" in token:
+            before = s[:start].rstrip()
+            if not before or before[-1] in ",;:-—–":
+                continue
+            cut = start
+        else:
+            if start > 0 and end < len(s) and s[start] == "." and s[start - 1].isdigit() and s[end].isdigit():
+                continue
+            if s[start] == "." and _ABBREV_END_RE.search(s[: start + 1]):
+                continue
+            cut = end
+        if cut > min_cut:
+            candidates.append(cut)
+
+    for cut in reversed(candidates):
+        cand = s[:cut].strip()
+        if not cand:
+            continue
+        if _is_balanced_quotes(cand):
+            return cand
+        if fallback_cut == -1:
+            fallback_cut = cut
+
+    if fallback_cut > min_cut:
+        return s[:fallback_cut].strip()
     return s
 
 
@@ -1218,6 +1264,13 @@ def _strip_suffix_prefix_overlap(text: str, prev_text: str) -> tuple[str, str]:
     if not s or not prev:
         return s, ""
 
+    # When `prev` is a player `You say,` line, skip suffix-prefix stripping unless the AI
+    # also starts with `You say,`, so NPC replies echoing the player's words are kept.
+    prev_is_player_say = bool(re.match(r"^\s*(?:>\s*)?you\s+say\b", prev, re.IGNORECASE))
+    s_is_player_say = bool(re.match(r"^\s*(?:>\s*)?you\s+say\b", s, re.IGNORECASE))
+    if prev_is_player_say and not s_is_player_say:
+        return s, ""
+
     incomplete_tail = _has_incomplete_tail(prev)
 
     # 0. Direct suffix-prefix character overlap (e.g. `"You are...` echoed at start of continuation).
@@ -1235,9 +1288,14 @@ def _strip_suffix_prefix_overlap(text: str, prev_text: str) -> tuple[str, str]:
                 continue
             cut = ln
             while cut < len(s) and s[cut] in '.…,:;"\'\u201d\u2019)]' and prev[-1] in '.…':
+                # Do not swallow an opening quote that starts the next sentence.
+                if s[cut] in '"\'' and cut + 1 < len(s) and s[cut + 1].isalnum():
+                    break
                 cut += 1
             remainder = s[cut:].lstrip()
             if remainder:
+                if not incomplete_tail and remainder[0] in ",;:":
+                    remainder = remainder.lstrip(",;: ").lstrip()
                 return remainder, s[:cut].strip()
 
     # 1. Word-level suffix-prefix overlap (e.g. model re-emits trailing words, even 2+ on interrupted beats).
@@ -1255,9 +1313,14 @@ def _strip_suffix_prefix_overlap(text: str, prev_text: str) -> tuple[str, str]:
                 if len(overlap_str) >= min_chars:
                     cut_end = gen_matches[k - 1].end()
                     while cut_end < len(s) and s[cut_end] in '.!?,;:"\'\u201d\u2019)]…':
+                        # Do not swallow an opening quote that starts the next sentence.
+                        if s[cut_end] in '"\'' and cut_end + 1 < len(s) and s[cut_end + 1].isalnum():
+                            break
                         cut_end += 1
                     remainder = s[cut_end:].lstrip()
                     if remainder:
+                        if not incomplete_tail and remainder[0] in ",;:":
+                            remainder = remainder.lstrip(",;: ").lstrip()
                         return remainder, s[:cut_end].strip()
 
     # 2. Echoed trailing quoted dialogue (with optional short speaker attribution).
@@ -1291,12 +1354,15 @@ def remove_repeated_leading_sentences(
     if not text or not recent_texts:
         return text, []
 
-    sent_split_re = r"(?<=[.!?…])\s+|(?<=[.!?…][\"'\u201d\u2019)])\s+"
+    sent_split_re = (
+        r"(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bProf\.)(?<!\bSt\.)(?<!\bSr\.)(?<!\bJr\.)"
+        r"(?:(?<=[.!?…])|(?<=[.!?…][\"'\u201d\u2019)]))\s+"
+    )
     recent_norm: set[str] = set()
     for block in recent_texts[-4:]:
         for sent in re.split(sent_split_re + r"|\n+", block.strip()):
             norm = re.sub(r"\W+", " ", sent).strip().lower()
-            if len(norm) >= 8:
+            if len(norm) >= 16:
                 recent_norm.add(norm)
 
     removed: list[str] = []

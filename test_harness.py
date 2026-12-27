@@ -288,6 +288,62 @@ class TestHarness(unittest.TestCase):
         early_dot = "Hi. " + ("a " * 40) + "unfinished"
         self.assertEqual(harness.trim_incomplete_sentence(early_dot), early_dot)
 
+        # trim_incomplete_sentence skips abbreviations, decimals, dangling newline colons, and unclosed quotes
+        self.assertEqual(
+            harness.trim_incomplete_sentence("The door opens. Dr. Miller enters the"),
+            "The door opens.",
+        )
+        self.assertEqual(
+            harness.trim_incomplete_sentence("The gauge holds steady. Pressure hits 3.5 bars and"),
+            "The gauge holds steady.",
+        )
+        self.assertEqual(
+            harness.trim_incomplete_sentence('She turns back. He says, "Wait here. I need'),
+            "She turns back.",
+        )
+        self.assertEqual(
+            harness.trim_incomplete_sentence('She freezes. He calls out, "'),
+            "She freezes.",
+        )
+
+        # _strip_suffix_prefix_overlap preserves opening quote of the next sentence
+        self.assertEqual(
+            harness._strip_suffix_prefix_overlap(
+                'You step into the dark hall "Come in."',
+                'You step into the dark hall.',
+            ),
+            ('"Come in."', 'You step into the dark hall'),
+        )
+        # remove_repeated_leading_sentences keeps abbreviations intact while matching
+        cleaned_abbr, removed_abbr = harness.remove_repeated_leading_sentences(
+            "Dr. Miller enters the ward. She checks the chart.",
+            ["Alarm bells fade. Dr. Miller enters the ward."],
+        )
+        self.assertEqual(cleaned_abbr, "She checks the chart.")
+        self.assertEqual(removed_abbr, ["Dr. Miller enters the ward."])
+
+        # Short dialogue echoes like "Good night." are NOT stripped
+        cleaned_short, removed_short = harness.remove_repeated_leading_sentences(
+            '"Good night." She turns off the lamp.',
+            ['Good night.'],
+        )
+        self.assertEqual(cleaned_short, '"Good night." She turns off the lamp.')
+        self.assertEqual(removed_short, [])
+
+        # NPC echoing a player `You say,` phrase is preserved as a valid reply
+        cleaned_reply, removed_reply = harness.remove_repeated_leading_sentences(
+            'She smiles softly. "Good night, sleep well."',
+            ['You say, "Good night, sleep well."'],
+        )
+        self.assertEqual(cleaned_reply, 'She smiles softly. "Good night, sleep well."')
+        self.assertEqual(removed_reply, [])
+        cleaned_reply_direct, removed_reply_direct = harness.remove_repeated_leading_sentences(
+            '"Good night, sleep well." She turns off the lamp.',
+            ['You say, "Good night, sleep well."'],
+        )
+        self.assertEqual(cleaned_reply_direct, '"Good night, sleep well." She turns off the lamp.')
+        self.assertEqual(removed_reply_direct, [])
+
     def test_undo_redo_erase_and_retry_variant_edges(self):
         # 1. undo_story on opening-only returns False; on non-opening without undo_stack pops segment
         opening_only = harness.Story(
