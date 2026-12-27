@@ -32,6 +32,7 @@ DATA_DIR = Path(__file__).parent / "data"
 DB_PATH = DATA_DIR / "ai_dungeon.db"
 STORIES_DIR = DATA_DIR / "stories"
 SCENARIOS_DIR = DATA_DIR / "scenarios"
+STARTER_SCENARIOS_DIR = Path(__file__).parent / "scenarios"
 SCRIPTS_DIR = DATA_DIR / "scripts"
 TAG_LIBRARY_PATH = DATA_DIR / "tag_library.json"
 _TAG_LIBRARY_LOCK = threading.Lock()
@@ -44,10 +45,47 @@ DEFAULT_AI_INSTRUCTIONS = (
     "- Never repeat, summarize, or rephrase the player's last input—jump straight into the world's reaction and consequences.\n"
     "- Never control or decide the player character's future dialogue or choices; let the player act next.\n"
     "- Keep NPCs distinct, consistent, and reactive. Maintain physical continuity, inventory, and scene details.\n"
-    "- Aim for vivid, grounded prose (1 to 3 paragraphs per turn unless the moment calls for brevity).\n"
-    "- Output only the narrative continuation—no out-of-character notes, meta-commentary, or markdown headers."
+    "- Aim for vivid, grounded prose scaled to the Response Budget.\n"
+    "- Output only the narrative continuation—no out-of-character notes, meta-commentary, or markdown headings in your response."
 )
 DEFAULT_SYSTEM_PROMPT = DEFAULT_AI_INSTRUCTIONS
+
+THINKING_HEADROOM: dict[str, int] = {
+    "on": 2048,
+    "minimal": 512,
+    "low": 1024,
+    "medium": 2048,
+    "high": 4096,
+    "xhigh": 8192,
+    "max": 8192,
+}
+
+_MESSAGE_FRAMING_TOKENS = 4
+
+
+def compute_thinking_headroom(
+    max_tokens: int,
+    effort: str,
+    *,
+    thinking_max_tokens: int | None = None,
+    ctx_limit: int | None = None,
+) -> int:
+    """Compute reserved thinking tokens (beyond max_tokens) consistently for planner & upstream."""
+    eff = (effort or "off").strip().lower()
+    if eff == "off":
+        return 0
+    out_toks = max(0, int(max_tokens))
+    if thinking_max_tokens is not None:
+        headroom = max(0, int(thinking_max_tokens))
+    else:
+        headroom = max(THINKING_HEADROOM.get(eff, 2048), out_toks)
+    if ctx_limit is not None:
+        overhead = min(160, max(32, ctx_limit // 8))
+        max_safe = max(0, ctx_limit - out_toks - overhead - 64)
+        if thinking_max_tokens is None:
+            max_safe = min(max_safe, max(0, ctx_limit // 2 - out_toks))
+        headroom = min(headroom, max_safe)
+    return max(0, headroom)
 
 STARTER_SCENARIOS: list[dict[str, str]] = [
     {
@@ -74,6 +112,11 @@ STARTER_SCENARIOS: list[dict[str, str]] = [
 VALID_PLAYER_MODES = ("say", "do", "story")
 
 
+_QUOTED_SPEECH_SPLIT_RE = re.compile(
+    r'("[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)\'(?:[^\'\\]|(?<=\w)\'(?=\w))*\'(?!\w))'
+)
+
+
 def _convert_first_person_to_second(text: str) -> str:
     """Convert first-person pronouns/verbs in `do` mode into second-person (skipping quoted speech)."""
     replacements = [
@@ -90,7 +133,24 @@ def _convert_first_person_to_second(text: str) -> str:
         (r"\bmine\b", "yours"),
         (r"\bmy\b", "your"),
     ]
-    parts = re.split(r'("[^"]*"|“[^”]*”)', text)
+    parts = _QUOTED_SPEECH_SPLIT_RE.split(text)
+    for i in range(0, len(parts), 2):
+        seg = parts[i]
+        for pattern, repl in replacements:
+            seg = re.sub(pattern, repl, seg, flags=re.IGNORECASE)
+        parts[i] = seg
+    return "".join(parts)
+
+
+def _convert_first_person_to_third(text: str) -> str:
+    """Convert first-person object/possessive pronouns in third-person `do` mode (skipping quoted speech)."""
+    replacements = [
+        (r"\bmyself\b", "themselves"),
+        (r"\bmine\b", "theirs"),
+        (r"\bmy\b", "their"),
+        (r"\bme\b", "them"),
+    ]
+    parts = _QUOTED_SPEECH_SPLIT_RE.split(text)
     for i in range(0, len(parts), 2):
         seg = parts[i]
         for pattern, repl in replacements:
@@ -147,6 +207,7 @@ def format_player_text(
             stripped = re.sub(r"^(?:i|you)\b(?!['’])\s*", "", text, flags=re.IGNORECASE).strip()
             if not stripped:
                 stripped = text
+            stripped = _convert_first_person_to_third(stripped)
             if character_name.strip() and re.match(
                 rf"^{re.escape(character_name.strip())}\b", stripped, re.IGNORECASE
             ):
@@ -159,9 +220,7 @@ def format_player_text(
                 elif len(stripped) == 1 and stripped[0].isupper():
                     stripped = stripped.lower()
                 formatted = f"{subject} {stripped}"
-            if formatted and formatted[-1] not in '.!?"\'…':
-                formatted += "."
-            return formatted
+            return _format_do_ending(formatted)
 
         converted = _convert_first_person_to_second(text)
         if re.match(r"^you(?:'|\b)", converted, re.IGNORECASE):
@@ -1126,10 +1185,19 @@ class Story:
 
 
 def _token_quarters(text: str) -> int:
-    """Count ASCII characters as a quarter token and other characters as one."""
+    """Estimate token quarters: ASCII=0.25 tok, Latin-extended=0.5 tok, CJK/other=1.0 tok."""
     if text.isascii():
         return len(text)
-    return sum(1 if ord(c) < 128 else 4 for c in text)
+    total = 0
+    for c in text:
+        cp = ord(c)
+        if cp < 128:
+            total += 1
+        elif cp < 0x0250:
+            total += 2
+        else:
+            total += 4
+    return total
 
 
 def estimate_tokens(text: str) -> int:
@@ -1138,6 +1206,45 @@ def estimate_tokens(text: str) -> int:
 
 def _trim_to_token_budget(text: str, budget_tokens: int) -> str:
     return _trim_to_quarters(text, budget_tokens * 4)
+
+
+def _trim_keep_tail_tokens(text: str, budget_tokens: int) -> str:
+    """Trim from the start of text to fit budget_tokens while preserving the trailing portion."""
+    quarters = budget_tokens * 4
+    if quarters <= 0:
+        return ""
+    if _token_quarters(text) <= quarters:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _token_quarters(text[mid:]) <= quarters:
+            hi = mid
+        else:
+            lo = mid + 1
+    cut = text[lo:]
+    if lo > 0 and cut and not cut[0].isspace() and not text[lo - 1].isspace():
+        first_ws = min(
+            (i for i in (cut.find(" "), cut.find("\n"), cut.find("\t")) if i != -1),
+            default=-1,
+        )
+        if 0 <= first_ws < len(cut) // 2:
+            cut = cut[first_ws:]
+    return cut.lstrip()
+
+
+_HEADING_SPOOF_RE = re.compile(r"(?m)^(#{1,2})([ \t]+)")
+_DIRECTIVE_SPOOF_RE = re.compile(
+    r"(?im)^\[(?=(?:Author's Note|Player Guidance|Retry Instructions|Continue ))"
+)
+
+
+def _sanitize_section_text(text: str) -> str:
+    if not text:
+        return ""
+    out = _HEADING_SPOOF_RE.sub(r"###\2", text)
+    out = _DIRECTIVE_SPOOF_RE.sub("(", out)
+    return out
 
 
 def _trim_to_quarters(text: str, quarters: int) -> str:
@@ -1452,6 +1559,106 @@ def rank_memories(memories: list[MemoryItem], query_text: str) -> list[tuple[Mem
     return scored
 
 
+_NON_SPACED_SCRIPT_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f\u0e80-\u0eff\u1000-\u109f\u1780-\u17ff]"
+)
+
+
+def _format_story_card_entry(card: StoryCard) -> str:
+    entry = _sanitize_section_text(card.entry.strip())
+    title = _sanitize_section_text(card.title.strip())
+    if (
+        title
+        and not title.lower().startswith("configure")
+        and not entry.lower().startswith(title.lower())
+        and not entry.startswith(("[", "{"))
+    ):
+        return f"{title}: {entry}"
+    return entry
+
+
+def _score_triggered_story_cards(
+    story: Story,
+    scan_segments: int = 4,
+) -> list[StoryCard]:
+    if not story.story_cards:
+        return []
+    scan_texts = [seg.text for seg in story.segments[-scan_segments:]] if story.segments else []
+    if not scan_texts and story.world_description.strip():
+        scan_texts = [story.world_description]
+    scan_texts_lower = [t.lower() for t in scan_texts]
+    scored_cards: list[tuple[int, int, int, StoryCard]] = []
+
+    for idx, card in enumerate(story.story_cards):
+        if not card.entry.strip():
+            continue
+        if card.is_pinned:
+            scored_cards.append((2, 10**6, -idx, card))
+            continue
+        if not scan_texts or not card.keys.strip():
+            continue
+        keywords = [k.strip() for k in card.keys.split(",") if k.strip()]
+        latest_seg = -1
+        hit_count = 0
+        for kw in keywords:
+            if len(kw) < 2 and kw.isascii():
+                continue
+            non_spaced = bool(_NON_SPACED_SCRIPT_RE.search(kw))
+            kw_lower = kw.lower()
+            pattern = None if non_spaced else re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE)
+            for seg_pos, txt in enumerate(scan_texts):
+                hits = scan_texts_lower[seg_pos].count(kw_lower) if non_spaced else len(pattern.findall(txt))
+                if hits > 0:
+                    hit_count += hits
+                    latest_seg = max(latest_seg, seg_pos)
+        if hit_count > 0:
+            scored_cards.append((1, latest_seg * 100 + hit_count, -idx, card))
+
+    scored_cards.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    deduped: list[StoryCard] = []
+    seen_entries: set[str] = set()
+    for _, _, _, card in scored_cards:
+        norm = re.sub(r"\s+", " ", card.entry.strip()).lower()
+        if norm in seen_entries:
+            continue
+        seen_entries.add(norm)
+        deduped.append(card)
+    return deduped
+
+
+def _select_story_cards_within_budget(
+    ranked_cards: list[StoryCard],
+    card_budget_tokens: int,
+    *,
+    include_titles: bool = False,
+) -> list[StoryCard]:
+    selected: list[StoryCard] = []
+    remaining = card_budget_tokens * 4 - _token_quarters("World Lore:\n")
+    for card in ranked_cards:
+        available = remaining - (_token_quarters("\n\n") if selected else 0)
+        if available <= 0:
+            break
+        rendered = _format_story_card_entry(card) if include_titles else card.entry.strip()
+        cost = _token_quarters(rendered)
+        if cost > available:
+            if not card.is_pinned:
+                continue
+            if include_titles:
+                prefix = rendered[: len(rendered) - len(_sanitize_section_text(card.entry.strip()))]
+                body_avail = available - _token_quarters(prefix)
+                entry = _trim_to_quarters(card.entry.strip(), body_avail)
+            else:
+                entry = _trim_to_quarters(card.entry.strip(), available)
+            if not entry:
+                continue
+            card = replace(card, entry=entry)
+            rendered = _format_story_card_entry(card) if include_titles else entry
+            cost = _token_quarters(rendered)
+        selected.append(card)
+        remaining = available - cost
+    return selected
+
+
 def find_triggered_story_cards(
     story: Story,
     scan_segments: int = 4,
@@ -1466,55 +1673,10 @@ def find_triggered_story_cards(
     if card_budget_tokens is not None and card_budget_tokens > 500:
         scan_segments = max(scan_segments, card_budget_tokens // 100)
 
-    scan_texts = [seg.text for seg in story.segments[-scan_segments:]] if story.segments else []
-    if not scan_texts and story.world_description.strip():
-        scan_texts = [story.world_description]
-    scored_cards: list[tuple[int, int, int, StoryCard]] = []
-
-    for idx, card in enumerate(story.story_cards):
-        if not card.entry.strip():
-            continue
-        if card.is_pinned:
-            scored_cards.append((2, 10**6, -idx, card))
-            continue
-        if not scan_texts or not card.keys.strip():
-            continue
-        keywords = [k.strip() for k in card.keys.split(",") if k.strip()]
-        latest_seg = -1
-        hit_count = 0
-        for seg_pos, txt in enumerate(scan_texts):
-            for kw in keywords:
-                hits = len(re.findall(rf"(?<!\w){re.escape(kw)}(?!\w)", txt, re.IGNORECASE))
-                if hits > 0:
-                    hit_count += hits
-                    latest_seg = max(latest_seg, seg_pos)
-        if hit_count > 0:
-            scored_cards.append((1, latest_seg * 100 + hit_count, -idx, card))
-
-    scored_cards.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-
+    ranked = _score_triggered_story_cards(story, scan_segments=scan_segments)
     if card_budget_tokens is None:
-        return [card for _, _, _, card in scored_cards]
-
-    selected: list[StoryCard] = []
-    remaining = card_budget_tokens * 4 - _token_quarters("World Lore:\n")
-    for _, _, _, card in scored_cards:
-        available = remaining - (_token_quarters("\n\n") if selected else 0)
-        if available <= 0:
-            break
-        entry = card.entry.strip()
-        cost = _token_quarters(entry)
-        if cost > available:
-            if not card.is_pinned:
-                continue
-            entry = _trim_to_quarters(entry, available)
-            if not entry:
-                continue
-            card = replace(card, entry=entry)
-            cost = _token_quarters(entry)
-        selected.append(card)
-        remaining = available - cost
-    return selected
+        return ranked
+    return _select_story_cards_within_budget(ranked, card_budget_tokens, include_titles=False)
 
 
 def _sync_memory_bounds(story: Story) -> None:
@@ -1936,6 +2098,7 @@ def build_context_plan(
     previous_draft: str = "",
     max_context_limit: int | None = None,
     thinking_active: bool | None = None,
+    reasoning_effort_override: str | None = None,
 ) -> dict[str, Any]:
     """
     Build the prompt messages and full Context Viewer breakdown following
@@ -1944,200 +2107,48 @@ def build_context_plan(
     """
     ctx_limit = resolve_context_limit(story.settings.context_length, max_context_limit)
     reserved_response = max(0, int(story.settings.max_tokens))
-    is_thinking = (
-        bool(thinking_active)
-        if thinking_active is not None
+    eff = (
+        reasoning_effort_override
+        if reasoning_effort_override is not None
         else (
-            (story.settings.reasoning_effort or ("medium" if story.settings.enable_thinking else "off"))
-            .strip()
-            .lower()
-            != "off"
+            story.settings.reasoning_effort
+            or ("medium" if story.settings.enable_thinking else "off")
         )
+    ).strip().lower()
+    is_thinking = bool(thinking_active) if thinking_active is not None else (eff != "off")
+    effective_effort = eff if is_thinking and eff != "off" else ("medium" if is_thinking else "off")
+    thinking_reserve = (
+        compute_thinking_headroom(
+            reserved_response,
+            effective_effort,
+            thinking_max_tokens=story.settings.thinking_max_tokens,
+            ctx_limit=ctx_limit,
+        )
+        if is_thinking
+        else 0
     )
-    thinking_reserve = 0
-    if is_thinking:
-        if story.settings.thinking_max_tokens is not None:
-            thinking_reserve = max(0, int(story.settings.thinking_max_tokens))
-        else:
-            thinking_reserve = min(reserved_response, ctx_limit // 4)
     overhead = min(160, max(32, ctx_limit // 8))
     prompt_budget = max(64, ctx_limit - reserved_response - thinking_reserve - overhead)
     req_cap = int(prompt_budget * 0.70)
 
-    raw_instructions = story.ai_instructions.strip() or DEFAULT_AI_INSTRUCTIONS
-    raw_summary = story.story_summary.strip()
-    raw_world_desc = story.world_description.strip()
-    raw_plot = _effective_plot_essentials(story)
-    raw_authors = _effective_authors_note(story)
-    raw_front = _effective_front_memory(story)
-    last_seg_text = story.segments[-1].text.strip() if story.segments else ""
-    guide_block = (
-        f"[Player Guidance (steer this response accordingly without quoting this instruction): {guide_text.strip()}]"
-        if guide_text.strip()
-        else ""
-    )
-    if retry_instructions.strip():
-        draft_note = (
-            f"\nPrevious response to revise:\n{previous_draft.strip()}"
-            if previous_draft.strip()
-            else ""
-        )
-        retry_block = (
-            f"[Retry Instructions (rewrite/adjust response according to): {retry_instructions.strip()}{draft_note}]"
-        )
-    else:
-        retry_block = ""
+    perspective_block = ""
+    if story.third_person and not story.settings.raw_model_output:
+        char_name = _sanitize_section_text(story.character_name.strip())
+        if char_name:
+            perspective_block = (
+                "## Perspective\nThird-person mode is active. Write in third-person present tense "
+                f'referring to the protagonist as {char_name} (never "You").'
+            )
+        else:
+            perspective_block = (
+                "## Perspective\nThird-person mode is active. Write in third-person present tense "
+                'referring to the protagonist as "they"/by name (never "You").'
+            )
 
-    # Prioritize AI Instructions alongside capped reserved_req so huge frontMemory/retry blocks
-    # cannot starve AI Instructions or overflow ctx_limit.
-    instr_floor = min(estimate_tokens(raw_instructions), max(32, int(req_cap * 0.35)))
-    reserved_cap = max(32, req_cap - instr_floor)
-    reserved_budget_left = reserved_cap
-
-    def alloc_reserved(txt: str) -> str:
-        nonlocal reserved_budget_left
-        if not txt or reserved_budget_left <= 0:
-            return ""
-        toks = estimate_tokens(txt)
-        if toks <= reserved_budget_left:
-            reserved_budget_left -= toks
-            return txt
-        trimmed = _trim_to_token_budget(txt, reserved_budget_left)
-        reserved_budget_left = 0
-        return trimmed
-
-    used_last_seg = alloc_reserved(last_seg_text)
-    used_front = alloc_reserved(raw_front)
-    used_guide = alloc_reserved(guide_block)
-    used_retry = alloc_reserved(retry_block)
-    raw_front = used_front
-    guide_block = used_guide
-    retry_block = used_retry
-
-    reserved_req = (
-        estimate_tokens(used_front)
-        + estimate_tokens(used_last_seg)
-        + estimate_tokens(used_guide)
-        + estimate_tokens(used_retry)
-    )
-    rem_req = max(0, req_cap - reserved_req)
-
-    def alloc_req(txt: str) -> str:
-        nonlocal rem_req
-        if not txt or rem_req <= 0:
-            return ""
-        toks = estimate_tokens(txt)
-        if toks <= rem_req:
-            rem_req -= toks
-            return txt
-        trimmed = _trim_to_token_budget(txt, rem_req)
-        rem_req = 0
-        return trimmed
-
-    used_instructions = alloc_req(raw_instructions)
-    used_authors = alloc_req(raw_authors)
-    used_plot = alloc_req(raw_plot)
-    used_world_desc = alloc_req(raw_world_desc)
-    used_summary = alloc_req(raw_summary)
-
-    req_used_tokens = (
-        reserved_req
-        + estimate_tokens(used_authors)
-        + estimate_tokens(used_plot)
-        + estimate_tokens(used_world_desc)
-        + estimate_tokens(used_instructions)
-        + estimate_tokens(used_summary)
-    )
-    dynamic_budget = max(0, prompt_budget - req_used_tokens)
-
-    # Dynamic allocation: ~25% Story Cards, ~25% Memory Bank (if enabled), remainder + unused budget -> History
-    cards_budget = int(dynamic_budget * 0.25)
-    mem_budget = int(dynamic_budget * 0.25) if story.settings.memory_bank_enabled else 0
-
-    # Dynamically select triggered Story Cards within cards_budget using the same scan window
-    card_scan_segments = max(4, cards_budget // 100) if cards_budget > 500 else 4
-    all_triggered_unbounded = find_triggered_story_cards(
-        story, scan_segments=card_scan_segments, card_budget_tokens=None
-    )
-    triggered_cards = find_triggered_story_cards(
-        story, scan_segments=card_scan_segments, card_budget_tokens=cards_budget
-    )
-    dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
-    cards_text = "\n\n".join(c.entry.strip() for c in triggered_cards)
-    cards_used_toks = estimate_tokens(f"World Lore:\n{cards_text}") if cards_text else 0
-
-    # Memory Bank retrieval
-    used_memories: list[dict[str, Any]] = []
-    used_mem_pairs: list[tuple[MemoryItem, dict[str, Any]]] = []
-    stored_memories: list[dict[str, Any]] = []
-    dropped_memories = 0
-    mem_toks = 0
-    if story.settings.memory_bank_enabled and story.memories:
-        query = "\n".join(s.text for s in story.segments[-3:]) if story.segments else ""
-        ranked = rank_memories(story.memories, query)
-        for mem, score in ranked:
-            t = estimate_tokens(mem.text)
-            entry = {**asdict(mem), "score": score, "used": False}
-            if mem_toks + t <= mem_budget:
-                mem_toks += t
-                entry["used"] = True
-                used_mem_pairs.append((mem, entry))
-                used_memories.append(entry)
-            else:
-                dropped_memories += 1
-            stored_memories.append(entry)
-    elif story.memories:
-        stored_memories = [{**asdict(m), "score": 0.0, "used": False} for m in story.memories]
-
-    history_budget = max(0, dynamic_budget - cards_used_toks - mem_toks)
-
-    # Select History segments from newest backward within history_budget
-    # (Last segment is always kept and already counted in reserved_req)
-    kept_segments: list[Segment] = []
-    hist_toks = 0
-    last_idx = len(story.segments) - 1
-    for idx in range(last_idx, -1, -1):
-        seg = story.segments[idx]
-        if idx == last_idx:
-            kept_segments.append(seg)
-            continue
-        t = estimate_tokens(seg.text)
-        if hist_toks + t > history_budget:
-            break
-        kept_segments.append(seg)
-        hist_toks += t
-    kept_segments.reverse()
-    dropped_segments = max(0, len(story.segments) - len(kept_segments))
-
-    warnings: list[str] = []
-    if raw_summary and len(used_summary) < len(raw_summary):
-        warnings.append("Story Summary truncated to fit Required context limit.")
-    if raw_instructions and len(used_instructions) < len(raw_instructions):
-        warnings.append("AI Instructions truncated to fit Required context limit.")
-    if raw_world_desc and len(used_world_desc) < len(raw_world_desc):
-        warnings.append("World Description truncated to fit Required context limit.")
-    if raw_plot and len(used_plot) < len(raw_plot):
-        warnings.append("Plot Essentials truncated to fit Required context limit.")
-    if raw_authors and len(used_authors) < len(raw_authors):
-        warnings.append("Author's Note truncated to fit Required context limit.")
-    if dropped_cards > 0:
-        warnings.append(f"{dropped_cards} triggered Story Card(s) omitted due to context budget.")
-    if dropped_memories > 0:
-        warnings.append(f"{dropped_memories} Memory Bank item(s) omitted due to context budget.")
-    if dropped_segments > 0:
-        warnings.append(f"{dropped_segments} older story segment(s) trimmed to fit context length.")
-
-    system_parts = []
-    if used_instructions:
-        system_parts.append(used_instructions)
+    response_budget_block = ""
     if not story.settings.raw_model_output:
         out_toks = max(1, int(story.settings.max_tokens))
         out_words = max(1, round(out_toks * 0.75))
-        eff = (
-            story.settings.reasoning_effort
-            or ("medium" if story.settings.enable_thinking else "off")
-        ).strip().lower()
-        is_thinking = thinking_active if thinking_active is not None else (eff != "off")
         if is_thinking:
             budget_lines = [
                 f"Output limit: ~{out_toks} tokens (~{out_words} words). Aim to land cleanly around this length in a single pass—do not count words."
@@ -2156,13 +2167,153 @@ def build_context_plan(
             budget_lines = [
                 f"Output limit: ~{out_toks} tokens (~{out_words} words). Pace your response to finish cleanly before the limit."
             ]
-        system_parts.append("## Response Budget\n" + "\n".join(budget_lines))
-    if used_summary:
-        system_parts.append(f"## Story Summary\n{used_summary}")
-    if used_world_desc:
-        system_parts.append(f"## World Description\n{used_world_desc}")
-    if used_plot:
-        system_parts.append(f"## Plot Essentials\n{used_plot}")
+        response_budget_block = "## Response Budget\n" + "\n".join(budget_lines)
+
+    raw_instructions = story.ai_instructions.strip() or DEFAULT_AI_INSTRUCTIONS
+    raw_summary = _sanitize_section_text(story.story_summary.strip())
+    raw_world_desc = _sanitize_section_text(story.world_description.strip())
+    raw_plot = _sanitize_section_text(_effective_plot_essentials(story))
+    raw_authors = _sanitize_section_text(_effective_authors_note(story))
+    raw_front = _sanitize_section_text(_effective_front_memory(story))
+    last_seg_text = story.segments[-1].text.strip() if story.segments else ""
+    clean_guide = _sanitize_section_text(guide_text.strip())
+    guide_block = (
+        f"[Player Guidance (steer this response accordingly without quoting this instruction): {clean_guide}]"
+        if clean_guide
+        else ""
+    )
+    clean_retry = _sanitize_section_text(retry_instructions.strip())
+    if clean_retry:
+        clean_draft = _sanitize_section_text(previous_draft.strip())
+        draft_note = (
+            f"\nPrevious response to revise:\n{clean_draft}"
+            if clean_draft
+            else ""
+        )
+        retry_block = (
+            f"[Retry Instructions (rewrite/adjust response according to): {clean_retry}{draft_note}]"
+        )
+    else:
+        retry_block = ""
+
+    fixed_sys_overhead = (
+        (estimate_tokens(perspective_block) + 1 if perspective_block else 0)
+        + (estimate_tokens(response_budget_block) + 1 if response_budget_block else 0)
+        + _MESSAGE_FRAMING_TOKENS * 2
+    )
+    effective_req_cap = max(32, min(req_cap, max(32, prompt_budget - fixed_sys_overhead)))
+
+    # Prioritize AI Instructions alongside capped reserved_req so huge frontMemory/retry blocks
+    # cannot starve AI Instructions or overflow ctx_limit.
+    instr_floor = min(estimate_tokens(raw_instructions), max(32, int(effective_req_cap * 0.35)))
+    reserved_cap = max(16, effective_req_cap - instr_floor)
+    reserved_budget_left = reserved_cap
+
+    def alloc_reserved(txt: str, *, keep_tail: bool = False) -> str:
+        nonlocal reserved_budget_left
+        if not txt or reserved_budget_left <= 0:
+            return ""
+        toks = estimate_tokens(txt)
+        if toks <= reserved_budget_left:
+            reserved_budget_left -= toks
+            return txt
+        trimmed = (
+            _trim_keep_tail_tokens(txt, reserved_budget_left)
+            if keep_tail
+            else _trim_to_token_budget(txt, reserved_budget_left)
+        )
+        reserved_budget_left = 0
+        return trimmed
+
+    used_last_seg = alloc_reserved(last_seg_text, keep_tail=True)
+    used_front = alloc_reserved(raw_front)
+    used_guide = alloc_reserved(guide_block)
+    used_retry = alloc_reserved(retry_block)
+    raw_front = used_front
+    guide_block = used_guide
+    retry_block = used_retry
+    last_seg_truncated = bool(last_seg_text and len(used_last_seg) < len(last_seg_text))
+
+    reserved_req = (
+        estimate_tokens(used_front)
+        + estimate_tokens(used_last_seg)
+        + estimate_tokens(used_guide)
+        + estimate_tokens(used_retry)
+    )
+    rem_req = max(0, effective_req_cap - reserved_req)
+
+    def alloc_req(txt: str, header_cost: int = 0) -> str:
+        nonlocal rem_req
+        if not txt or rem_req <= header_cost:
+            return ""
+        avail = rem_req - header_cost
+        toks = estimate_tokens(txt)
+        if toks <= avail:
+            rem_req -= toks + header_cost
+            return txt
+        trimmed = _trim_to_token_budget(txt, avail)
+        rem_req = 0
+        return trimmed
+
+    used_instructions = alloc_req(raw_instructions)
+    used_authors = alloc_req(raw_authors, header_cost=estimate_tokens("[Author's Note: ]"))
+    used_plot = alloc_req(raw_plot, header_cost=estimate_tokens("## Plot Essentials\n"))
+    used_world_desc = alloc_req(raw_world_desc, header_cost=estimate_tokens("## World Description\n"))
+    used_summary = alloc_req(raw_summary, header_cost=estimate_tokens("## Story Summary\n"))
+
+    req_used_tokens = (
+        reserved_req
+        + fixed_sys_overhead
+        + (estimate_tokens(f"[Author's Note: {used_authors}]") if used_authors else 0)
+        + (estimate_tokens(f"## Plot Essentials\n{used_plot}") if used_plot else 0)
+        + (estimate_tokens(f"## World Description\n{used_world_desc}") if used_world_desc else 0)
+        + estimate_tokens(used_instructions)
+        + (estimate_tokens(f"## Story Summary\n{used_summary}") if used_summary else 0)
+    )
+    dynamic_budget = max(0, prompt_budget - req_used_tokens)
+
+    # Dynamic allocation: ~25% Story Cards, ~25% Memory Bank (if enabled), Chronicle slice, remainder -> History
+    cards_budget = int(dynamic_budget * 0.25)
+    mem_budget = int(dynamic_budget * 0.25) if story.settings.memory_bank_enabled else 0
+
+    # Single scan for Story Cards within cards_budget
+    card_scan_segments = max(4, cards_budget // 100) if cards_budget > 500 else 4
+    all_triggered_unbounded = _score_triggered_story_cards(story, scan_segments=card_scan_segments)
+    triggered_cards = _select_story_cards_within_budget(
+        all_triggered_unbounded, cards_budget, include_titles=True
+    )
+    dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
+    cards_text = "\n\n".join(_format_story_card_entry(c) for c in triggered_cards)
+    cards_used_toks = estimate_tokens(f"World Lore:\n{cards_text}") if cards_text else 0
+
+    # Memory Bank retrieval
+    used_memories: list[dict[str, Any]] = []
+    used_mem_pairs: list[tuple[MemoryItem, dict[str, Any]]] = []
+    stored_memories: list[dict[str, Any]] = []
+    dropped_memories = 0
+    mem_toks = 0
+    mem_header_toks = estimate_tokens("## Memories\n")
+    if story.settings.memory_bank_enabled and story.memories:
+        query = "\n".join(s.text for s in story.segments[-3:]) if story.segments else ""
+        ranked = rank_memories(story.memories, query)
+        for mem, score in ranked:
+            clean_mem = _sanitize_section_text(mem.text)
+            line_cost = estimate_tokens(f"- {clean_mem}\n")
+            overhead_cost = mem_header_toks if not used_memories else 0
+            entry = {**asdict(mem), "score": score, "used": False}
+            if mem_toks + overhead_cost + line_cost <= mem_budget:
+                mem_toks += overhead_cost + line_cost
+                entry["used"] = True
+                used_mem_pairs.append((mem, entry))
+                used_memories.append(entry)
+            else:
+                dropped_memories += 1
+            stored_memories.append(entry)
+    elif story.memories:
+        stored_memories = [{**asdict(m), "score": 0.0, "used": False} for m in story.memories]
+
+    # Compute Chronicle before finalizing history_budget and cap it to a proportional budget slice
+    chronicle_trimmed = False
     chronicle_blocks = (
         chronicle.build_prompt_blocks(
             story,
@@ -2172,14 +2323,48 @@ def build_context_plan(
         if chronicle.is_chronicle_active(story)
         else {"static_prefix": "", "volatile_tail": ""}
     )
-    if chronicle_blocks["static_prefix"]:
-        system_parts.append(chronicle_blocks["static_prefix"])
+    chron_static = chronicle_blocks.get("static_prefix") or ""
+    chron_volatile = chronicle_blocks.get("volatile_tail") or ""
+    rem_for_chron_and_hist = max(0, dynamic_budget - cards_used_toks - mem_toks)
+    if chron_static or chron_volatile:
+        chron_cap = min(max(64, int(prompt_budget * 0.35)), rem_for_chron_and_hist)
+        s_toks = estimate_tokens(chron_static)
+        v_toks = estimate_tokens(chron_volatile)
+        if s_toks + v_toks > chron_cap:
+            chronicle_trimmed = True
+            v_budget = min(v_toks, max(32, int(chron_cap * 0.60)))
+            if v_toks > v_budget:
+                chron_volatile = _trim_to_token_budget(chron_volatile, v_budget)
+                v_toks = estimate_tokens(chron_volatile)
+            s_budget = max(0, chron_cap - v_toks)
+            if s_toks > s_budget:
+                chron_static = _trim_to_token_budget(chron_static, s_budget)
+    chronicle_toks = estimate_tokens(chron_static) + estimate_tokens(chron_volatile)
 
-    messages: list[dict[str, str]] = [
-        {"role": "system", "content": "\n\n".join(system_parts)}
-    ]
+    # Reserve wrapper overhead for final turn prompt/continuation anchor
+    turn_wrapper_reserve = 48
+    history_budget = max(0, dynamic_budget - cards_used_toks - mem_toks - chronicle_toks - turn_wrapper_reserve)
 
-    pending_user_blocks: list[str] = []
+    # Select History segments from newest backward within history_budget
+    # (Last segment is always kept using its trimmed text already counted in reserved_req)
+    kept_segments: list[Segment] = []
+    hist_toks = 0
+    last_idx = len(story.segments) - 1
+    for idx in range(last_idx, -1, -1):
+        seg = story.segments[idx]
+        if idx == last_idx:
+            if last_seg_truncated:
+                kept_segments.append(replace(seg, text=used_last_seg))
+            else:
+                kept_segments.append(seg)
+            continue
+        t = estimate_tokens(seg.text) + _MESSAGE_FRAMING_TOKENS
+        if hist_toks + t > history_budget:
+            break
+        kept_segments.append(seg)
+        hist_toks += t
+    kept_segments.reverse()
+    dropped_segments = max(0, len(story.segments) - len(kept_segments))
 
     def format_pending(
         blocks: list[str],
@@ -2207,32 +2392,61 @@ def build_context_plan(
             )
         return joined
 
+    # Build structured turn entries (keeping raw_content separate from harness wrappers)
+    turn_entries: list[dict[str, Any]] = []
+    pending_user_blocks: list[str] = []
+    pending_seg_count = 0
     pending_has_opening = False
     pending_only_story = True
 
     for seg in kept_segments:
-        text = seg.text.strip()
+        text = _sanitize_section_text(seg.text.strip()) if seg.kind != "ai" else seg.text.strip()
         if not text:
             continue
 
         if seg.kind == "ai":
             if pending_user_blocks:
-                messages.append({
+                raw_joined = "\n\n".join(pending_user_blocks)
+                turn_entries.append({
                     "role": "user",
+                    "raw_content": raw_joined,
                     "content": format_pending(
                         pending_user_blocks, pending_has_opening, pending_only_story
                     ),
+                    "seg_count": pending_seg_count,
+                    "had_opening": pending_has_opening,
+                    "only_story": pending_only_story,
+                    "is_final_turn": False,
+                    "synthetic": False,
                 })
                 pending_user_blocks = []
+                pending_seg_count = 0
                 pending_has_opening = False
                 pending_only_story = True
-            elif messages[-1]["role"] == "assistant":
-                messages.append({
+            elif turn_entries and turn_entries[-1]["role"] == "assistant":
+                cont_prompt = "Continue the story seamlessly from where it left off."
+                turn_entries.append({
                     "role": "user",
-                    "content": "Continue the story seamlessly from where it left off.",
+                    "raw_content": cont_prompt,
+                    "content": cont_prompt,
+                    "seg_count": 0,
+                    "had_opening": False,
+                    "only_story": False,
+                    "is_final_turn": False,
+                    "synthetic": True,
                 })
-            messages.append({"role": "assistant", "content": text})
+            turn_entries.append({
+                "role": "assistant",
+                "raw_content": text,
+                "content": text,
+                "seg_count": 1,
+                "had_opening": False,
+                "only_story": False,
+                "is_final_turn": False,
+                "synthetic": False,
+            })
         else:
+            pending_seg_count += 1
             if seg.kind == "opening":
                 pending_has_opening = True
                 pending_user_blocks.append(text)
@@ -2244,16 +2458,23 @@ def build_context_plan(
                 pending_user_blocks.append(ai_line)
 
     if pending_user_blocks:
-        messages.append({
+        raw_joined = "\n\n".join(pending_user_blocks)
+        turn_entries.append({
             "role": "user",
+            "raw_content": raw_joined,
             "content": format_pending(
                 pending_user_blocks,
                 pending_has_opening,
                 pending_only_story,
                 is_final_turn=True,
             ),
+            "seg_count": pending_seg_count,
+            "had_opening": pending_has_opening,
+            "only_story": pending_only_story,
+            "is_final_turn": True,
+            "synthetic": False,
         })
-    elif messages[-1]["role"] != "user":
+    elif not turn_entries or turn_entries[-1]["role"] != "user":
         if not any(s.text.strip() for s in kept_segments):
             prompt_msg = (
                 "Write a vivid opening scene for this adventure introducing the protagonist and setting based on Plot Essentials and World Info."
@@ -2266,7 +2487,7 @@ def build_context_plan(
                 t = s.text.strip()
                 if t:
                     trailing_ai = join_ai_continuation(t, trailing_ai) if trailing_ai else t
-            anchor_tail = _extract_continuation_tail(trailing_ai or messages[-1]["content"])
+            anchor_tail = _extract_continuation_tail(trailing_ai or (turn_entries[-1]["content"] if turn_entries else ""))
             if anchor_tail:
                 prompt_msg = (
                     "Continue seamlessly from the exact trailing text below. Output ONLY the next words "
@@ -2276,47 +2497,103 @@ def build_context_plan(
                 )
             else:
                 prompt_msg = "Continue the story seamlessly from where it left off."
-        messages.append({
+        turn_entries.append({
             "role": "user",
+            "raw_content": prompt_msg,
             "content": prompt_msg,
+            "seg_count": 0,
+            "had_opening": False,
+            "only_story": False,
+            "is_final_turn": True,
+            "synthetic": True,
         })
 
-    memories_text = "\n".join(f"- {m['text']}" for m in used_memories)
+    memories_text = "\n".join(f"- {_sanitize_section_text(m['text'])}" for m in used_memories)
 
-    tail_additions: list[str] = []
-    if cards_text:
-        tail_additions.append(f"World Lore:\n{cards_text}")
-    if memories_text:
-        tail_additions.append(f"## Memories\n{memories_text}")
-    if used_authors:
-        tail_additions.append(f"[Author's Note: {used_authors}]")
-    if chronicle_blocks["volatile_tail"]:
-        tail_additions.append(chronicle_blocks["volatile_tail"])
-    if guide_block:
-        tail_additions.append(guide_block)
-    if retry_block:
-        tail_additions.append(retry_block)
-    if raw_front:
-        tail_additions.append(raw_front)
+    # Structured prompt slots (eliminates fragile .replace(..., 1) mutations on flat strings)
+    sys_slots: dict[str, str] = {
+        "instructions": used_instructions,
+        "perspective": perspective_block,
+        "response_budget": response_budget_block,
+        "summary": used_summary,
+        "world_desc": used_world_desc,
+        "plot": used_plot,
+        "chronicle_static": chron_static,
+    }
+    tail_slots: dict[str, str] = {
+        "world_lore": f"World Lore:\n{cards_text}" if cards_text else "",
+        "memories": f"## Memories\n{memories_text}" if memories_text else "",
+        "authors_note": f"[Author's Note: {used_authors}]" if used_authors else "",
+        "chronicle_volatile": chron_volatile,
+        "guide": guide_block,
+        "retry": retry_block,
+        "front_memory": raw_front,
+    }
+    script_prefix_added = ""
+    script_suffix_added = ""
 
-    if tail_additions:
-        # Place reference context before the active turn/continuation anchor so
-        # the model sees the exact latest dialogue/action immediately prior to generating.
-        context_block = "\n\n".join(tail_additions)
-        messages[-1]["content"] = f"{context_block}\n\n{messages[-1]['content']}"
+    def _build_system_content() -> str:
+        parts: list[str] = []
+        if sys_slots["instructions"]:
+            parts.append(sys_slots["instructions"])
+        if sys_slots["perspective"]:
+            parts.append(sys_slots["perspective"])
+        if sys_slots["response_budget"]:
+            parts.append(sys_slots["response_budget"])
+        if sys_slots["summary"]:
+            parts.append(f"## Story Summary\n{sys_slots['summary']}")
+        if sys_slots["world_desc"]:
+            parts.append(f"## World Description\n{sys_slots['world_desc']}")
+        if sys_slots["plot"]:
+            parts.append(f"## Plot Essentials\n{sys_slots['plot']}")
+        if sys_slots["chronicle_static"]:
+            parts.append(sys_slots["chronicle_static"])
+        return "\n\n".join(parts)
+
+    def _build_tail_context() -> str:
+        ordered = [
+            tail_slots["world_lore"],
+            tail_slots["memories"],
+            tail_slots["authors_note"],
+            tail_slots["chronicle_volatile"],
+            tail_slots["guide"],
+            tail_slots["retry"],
+            tail_slots["front_memory"],
+        ]
+        return "\n\n".join(p for p in ordered if p)
+
+    def _assemble_messages() -> list[dict[str, str]]:
+        assembled: list[dict[str, str]] = [
+            {"role": "system", "content": _build_system_content()}
+        ]
+        for idx_t, t in enumerate(turn_entries):
+            content = t["content"]
+            if idx_t == 0 and script_prefix_added:
+                content = script_prefix_added + content
+            if idx_t == len(turn_entries) - 1:
+                if script_suffix_added:
+                    content = content + script_suffix_added
+                tail_ctx = _build_tail_context()
+                if tail_ctx:
+                    content = f"{tail_ctx}\n\n{content}"
+            assembled.append({"role": t["role"], "content": content})
+        return assembled
 
     script_stop = False
     replaced_wholesale = False
     has_inline_script_prefix = False
+    messages: list[dict[str, str]] = []
+
     if apply_context_scripts and any(s.get("context", "").strip() for s in _active_scripts_for_story(story)):
         pre_plot = _effective_plot_essentials(story)
         pre_authors = _effective_authors_note(story)
         pre_front = _effective_front_memory(story)
         pre_cards_sig = [(c.id, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
 
-        mem_prefix = (used_plot + "\n\n") if used_plot else ""
+        mem_prefix = (sys_slots["plot"] + "\n\n") if sys_slots["plot"] else ""
         story_marker = "Recent Story:\n"
-        body_text = "\n\n".join(m["content"] for m in messages[1:])
+        # Pass clean story body (without harness wrappers, World Lore, Memories, Chronicle, etc.)
+        body_text = "\n\n".join(t["raw_content"] for t in turn_entries)
         full_ctx = mem_prefix + story_marker + body_text
         res = run_story_scripts(
             story,
@@ -2330,52 +2607,35 @@ def build_context_plan(
         script_stop = bool(res.get("stop"))
         modified_ctx = res.get("text")
 
-        # Re-read script_state.memory and story_cards mutations for the current turn (#24)
+        # Re-read script_state.memory and story_cards mutations into structured slots (#24, #80)
         post_plot = _effective_plot_essentials(story)
         post_authors = _effective_authors_note(story)
         post_front = _effective_front_memory(story)
         post_cards_sig = [(c.id, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
 
         if post_plot != pre_plot:
-            old_section = f"## Plot Essentials\n{used_plot}" if used_plot else ""
-            if old_section and old_section in messages[0]["content"]:
-                rep = f"## Plot Essentials\n{post_plot}" if post_plot else ""
-                messages[0]["content"] = messages[0]["content"].replace(old_section, rep, 1).strip()
-            elif post_plot:
-                messages[0]["content"] = messages[0]["content"] + f"\n\n## Plot Essentials\n{post_plot}"
-            used_plot = post_plot
+            used_plot = _sanitize_section_text(post_plot)
+            sys_slots["plot"] = used_plot
 
         if post_authors != pre_authors:
-            old_an = f"[Author's Note: {used_authors}]" if used_authors else ""
-            new_an = f"[Author's Note: {post_authors}]" if post_authors else ""
-            if old_an and old_an in messages[-1]["content"]:
-                messages[-1]["content"] = messages[-1]["content"].replace(old_an, new_an, 1).strip()
-            elif new_an:
-                messages[-1]["content"] = f"{new_an}\n\n{messages[-1]['content']}"
-            used_authors = post_authors
+            used_authors = _sanitize_section_text(post_authors)
+            tail_slots["authors_note"] = f"[Author's Note: {used_authors}]" if used_authors else ""
 
         if post_front != pre_front:
             if post_front.strip():
                 has_inline_script_prefix = True
-            if raw_front and raw_front in messages[-1]["content"]:
-                messages[-1]["content"] = messages[-1]["content"].replace(raw_front, post_front, 1).strip()
-            elif post_front:
-                messages[-1]["content"] = f"{post_front}\n\n{messages[-1]['content']}"
-            raw_front = post_front
+            raw_front = _sanitize_section_text(post_front)
+            tail_slots["front_memory"] = raw_front
 
         if post_cards_sig != pre_cards_sig:
-            new_triggered = find_triggered_story_cards(
-                story, scan_segments=card_scan_segments, card_budget_tokens=cards_budget
+            all_triggered_unbounded = _score_triggered_story_cards(story, scan_segments=card_scan_segments)
+            triggered_cards = _select_story_cards_within_budget(
+                all_triggered_unbounded, cards_budget, include_titles=True
             )
-            old_lore = f"World Lore:\n{cards_text}" if cards_text else ""
-            new_cards_text = "\n\n".join(c.entry.strip() for c in new_triggered)
-            new_lore = f"World Lore:\n{new_cards_text}" if new_cards_text else ""
-            if old_lore and old_lore in messages[-1]["content"]:
-                messages[-1]["content"] = messages[-1]["content"].replace(old_lore, new_lore, 1).strip()
-            elif new_lore:
-                messages[-1]["content"] = f"{new_lore}\n\n{messages[-1]['content']}"
-            triggered_cards = new_triggered
-            cards_text = new_cards_text
+            dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
+            cards_text = "\n\n".join(_format_story_card_entry(c) for c in triggered_cards)
+            cards_used_toks = estimate_tokens(f"World Lore:\n{cards_text}") if cards_text else 0
+            tail_slots["world_lore"] = f"World Lore:\n{cards_text}" if cards_text else ""
 
         if isinstance(modified_ctx, str) and modified_ctx != full_ctx:
             tail_probe = body_text[-40:] if len(body_text) >= 40 else body_text
@@ -2406,87 +2666,244 @@ def build_context_plan(
                         elif body_text and body_text in modified_ctx:
                             sep_idx = modified_ctx.find(body_text)
                         if sep_idx >= 0:
-                            new_plot = modified_ctx[:sep_idx].strip()
+                            new_plot = _sanitize_section_text(modified_ctx[:sep_idx].strip())
                             modified_body = modified_ctx[sep_idx:]
-                            old_section = f"## Plot Essentials\n{used_plot}"
-                            if old_section in messages[0]["content"]:
-                                replacement_sec = f"## Plot Essentials\n{new_plot}" if new_plot else ""
-                                messages[0]["content"] = (
-                                    messages[0]["content"].replace(old_section, replacement_sec, 1).strip()
-                                )
-                            elif new_plot:
-                                messages[0]["content"] = (
-                                    messages[0]["content"] + f"\n\n## Plot Essentials\n{new_plot}"
-                                )
+                            if post_plot == pre_plot:
+                                used_plot = new_plot
+                                sys_slots["plot"] = new_plot
                 elif story_marker in modified_body:
                     before_marker, after_marker = modified_body.split(story_marker, 1)
                     before_clean = before_marker.strip()
                     modified_body = f"{before_clean}\n\n{after_marker}" if before_clean else after_marker
                 if modified_body.startswith(story_marker):
                     modified_body = modified_body[len(story_marker):]
-                if len(messages) > 2:
+
+                def _set_turn_raw(entry: dict[str, Any], new_raw: str) -> None:
+                    entry["raw_content"] = new_raw
+                    if entry["role"] == "assistant" or entry["synthetic"]:
+                        entry["content"] = new_raw
+                    else:
+                        blocks = [b for b in new_raw.split("\n\n") if b] or [new_raw]
+                        entry["content"] = format_pending(
+                            blocks,
+                            entry["had_opening"],
+                            entry["only_story"],
+                            is_final_turn=entry["is_final_turn"],
+                        )
+
+                if len(turn_entries) > 1:
                     if body_text and body_text in modified_body:
                         pos = modified_body.find(body_text)
                         prefix_added = modified_body[:pos]
                         suffix_added = modified_body[pos + len(body_text):]
                         if prefix_added == story_marker:
                             prefix_added = ""
-                        if prefix_added:
-                            messages[1]["content"] = prefix_added + messages[1]["content"]
-                        if suffix_added:
-                            messages[-1]["content"] = messages[-1]["content"] + suffix_added
+                        script_prefix_added = prefix_added
+                        script_suffix_added = suffix_added
                     else:
-                        earlier_body = "\n\n".join(m["content"] for m in messages[1:-1])
+                        earlier_body = "\n\n".join(t["raw_content"] for t in turn_entries[:-1])
                         if earlier_body and modified_body.startswith(earlier_body + "\n\n"):
-                            messages[-1]["content"] = modified_body[len(earlier_body) + 2:]
+                            _set_turn_raw(turn_entries[-1], modified_body[len(earlier_body) + 2:])
                         else:
-                            # Match unchanged turns from front and back to preserve user/assistant boundaries
-                            orig_turns = messages[1:]
                             rem_body = modified_body
                             front_idx = 0
-                            while front_idx < len(orig_turns) - 1:
-                                c = orig_turns[front_idx]["content"]
+                            while front_idx < len(turn_entries) - 1:
+                                c = turn_entries[front_idx]["raw_content"]
                                 if c and rem_body.startswith(c + "\n\n"):
                                     rem_body = rem_body[len(c) + 2:]
                                     front_idx += 1
                                 else:
                                     break
-                            back_idx = len(orig_turns)
+                            back_idx = len(turn_entries)
                             while back_idx > front_idx + 1:
-                                c = orig_turns[back_idx - 1]["content"]
+                                c = turn_entries[back_idx - 1]["raw_content"]
                                 if c and rem_body.endswith("\n\n" + c):
                                     rem_body = rem_body[: len(rem_body) - len(c) - 2]
                                     back_idx -= 1
                                 else:
                                     break
                             if back_idx - front_idx == 1:
-                                orig_turns[front_idx]["content"] = rem_body
+                                _set_turn_raw(turn_entries[front_idx], rem_body)
                             else:
-                                middle_turns = orig_turns[front_idx:back_idx]
+                                middle_turns = turn_entries[front_idx:back_idx]
                                 parts_mod = rem_body.split("\n\n")
                                 if len(parts_mod) == len(middle_turns):
                                     for m_turn, new_part in zip(middle_turns, parts_mod):
-                                        m_turn["content"] = new_part
+                                        _set_turn_raw(m_turn, new_part)
                                 else:
-                                    messages = (
-                                        [messages[0]]
-                                        + orig_turns[:front_idx]
-                                        + [{"role": "user", "content": rem_body}]
-                                        + orig_turns[back_idx:]
+                                    merged_segs = sum(t["seg_count"] for t in middle_turns)
+                                    is_last = back_idx == len(turn_entries)
+                                    turn_entries = (
+                                        turn_entries[:front_idx]
+                                        + [{
+                                            "role": "user",
+                                            "raw_content": rem_body,
+                                            "content": rem_body,
+                                            "seg_count": merged_segs,
+                                            "had_opening": False,
+                                            "only_story": False,
+                                            "is_final_turn": is_last,
+                                            "synthetic": True,
+                                        }]
+                                        + turn_entries[back_idx:]
                                     )
-                else:
-                    messages[-1]["content"] = modified_body
+                elif turn_entries:
+                    if body_text and body_text in modified_body:
+                        pos = modified_body.find(body_text)
+                        prefix_added = modified_body[:pos]
+                        suffix_added = modified_body[pos + len(body_text):]
+                        if prefix_added == story_marker:
+                            prefix_added = ""
+                        script_prefix_added = prefix_added
+                        script_suffix_added = suffix_added
+                    else:
+                        _set_turn_raw(turn_entries[-1], modified_body)
 
-        # Final token budget enforcement after context scripts (#25)
-        total_msg_tokens = sum(estimate_tokens(m.get("content", "")) for m in messages)
-        if total_msg_tokens > prompt_budget:
-            while len(messages) > 2 and total_msg_tokens > prompt_budget:
-                dropped = messages.pop(1)
-                total_msg_tokens -= estimate_tokens(dropped.get("content", ""))
-            if total_msg_tokens > prompt_budget and messages:
-                other_tokens = sum(estimate_tokens(m.get("content", "")) for m in messages[:-1])
-                avail_last = max(32, prompt_budget - other_tokens)
-                messages[-1]["content"] = _trim_to_token_budget(messages[-1]["content"], avail_last)
+    if not replaced_wholesale:
+        messages = _assemble_messages()
+
+    # Unconditional final token budget enforcement (includes +4 tokens/message chat framing) (#78)
+    def _prompt_total_tokens(msgs: list[dict[str, str]]) -> int:
+        return sum(estimate_tokens(m.get("content", "")) + _MESSAGE_FRAMING_TOKENS for m in msgs)
+
+    if _prompt_total_tokens(messages) > prompt_budget:
+        if not replaced_wholesale:
+            # 1. Drop oldest history turns while keeping kept_segments & dropped_segments in sync
+            while len(turn_entries) > 1 and _prompt_total_tokens(messages) > prompt_budget:
+                dropped_turn = turn_entries.pop(0)
+                if dropped_turn["seg_count"] > 0 and kept_segments:
+                    drop_n = min(dropped_turn["seg_count"], max(0, len(kept_segments) - 1))
+                    if drop_n > 0:
+                        kept_segments = kept_segments[drop_n:]
+                        dropped_segments += drop_n
+                messages = _assemble_messages()
+
+            # 2. Trim optional tail context blocks before ever touching the active player turn/anchor
+            if _prompt_total_tokens(messages) > prompt_budget:
+                for slot_key in ("chronicle_volatile", "memories", "world_lore", "front_memory", "authors_note"):
+                    excess = _prompt_total_tokens(messages) - prompt_budget
+                    if excess <= 0:
+                        break
+                    val = tail_slots.get(slot_key, "")
+                    if not val:
+                        continue
+                    cur_toks = estimate_tokens(val)
+                    if cur_toks <= excess + 2:
+                        tail_slots[slot_key] = ""
+                        if slot_key == "chronicle_volatile":
+                            chron_volatile = ""
+                            chronicle_trimmed = True
+                        elif slot_key == "world_lore":
+                            dropped_cards += len(triggered_cards)
+                            triggered_cards = []
+                            cards_text = ""
+                        elif slot_key == "memories":
+                            dropped_memories += len(used_memories)
+                            used_memories = []
+                            used_mem_pairs = []
+                            memories_text = ""
+                        elif slot_key == "front_memory":
+                            raw_front = ""
+                        elif slot_key == "authors_note":
+                            used_authors = ""
+                    else:
+                        new_val = _trim_to_token_budget(val, cur_toks - excess - 2)
+                        tail_slots[slot_key] = new_val
+                        if slot_key == "chronicle_volatile":
+                            chron_volatile = new_val
+                            chronicle_trimmed = True
+                        elif slot_key == "front_memory":
+                            raw_front = new_val
+                    messages = _assemble_messages()
+
+            # 3. Trim optional system slots if still over budget (preserving AI Instructions floor)
+            if _prompt_total_tokens(messages) > prompt_budget:
+                for slot_key in ("chronicle_static", "summary", "world_desc", "plot"):
+                    excess = _prompt_total_tokens(messages) - prompt_budget
+                    if excess <= 0:
+                        break
+                    val = sys_slots.get(slot_key, "")
+                    if not val:
+                        continue
+                    cur_toks = estimate_tokens(val)
+                    if cur_toks <= excess + 2:
+                        sys_slots[slot_key] = ""
+                        if slot_key == "chronicle_static":
+                            chron_static = ""
+                            chronicle_trimmed = True
+                        elif slot_key == "summary":
+                            used_summary = ""
+                        elif slot_key == "world_desc":
+                            used_world_desc = ""
+                        elif slot_key == "plot":
+                            used_plot = ""
+                    else:
+                        new_val = _trim_to_token_budget(val, cur_toks - excess - 2)
+                        sys_slots[slot_key] = new_val
+                        if slot_key == "chronicle_static":
+                            chron_static = new_val
+                            chronicle_trimmed = True
+                        elif slot_key == "summary":
+                            used_summary = new_val
+                        elif slot_key == "world_desc":
+                            used_world_desc = new_val
+                        elif slot_key == "plot":
+                            used_plot = new_val
+                    messages = _assemble_messages()
+
+            # 4. If script_suffix_added bloated the last message, trim it first so active turn stays intact
+            if _prompt_total_tokens(messages) > prompt_budget and script_suffix_added:
+                excess = _prompt_total_tokens(messages) - prompt_budget
+                cur_suf = estimate_tokens(script_suffix_added)
+                if cur_suf <= excess + 2:
+                    script_suffix_added = ""
+                else:
+                    script_suffix_added = _trim_to_token_budget(script_suffix_added, cur_suf - excess - 2)
+                messages = _assemble_messages()
+
+            # 5. Last resort: trim messages[-1] from the START (keep trailing active player action/anchor)
+            if _prompt_total_tokens(messages) > prompt_budget and len(messages) >= 2:
+                other_tokens = sum(
+                    estimate_tokens(m.get("content", "")) + _MESSAGE_FRAMING_TOKENS
+                    for m in messages[:-1]
+                )
+                avail_last = max(16, prompt_budget - other_tokens - _MESSAGE_FRAMING_TOKENS)
+                messages[-1]["content"] = _trim_keep_tail_tokens(messages[-1]["content"], avail_last)
+
+            # 6. Extreme tiny budget fallback: trim system prompt while preserving instructions floor
+            if _prompt_total_tokens(messages) > prompt_budget and messages:
+                other_tokens = sum(
+                    estimate_tokens(m.get("content", "")) + _MESSAGE_FRAMING_TOKENS
+                    for m in messages[1:]
+                )
+                avail_sys = max(16, prompt_budget - other_tokens - _MESSAGE_FRAMING_TOKENS)
+                messages[0]["content"] = _trim_to_token_budget(messages[0]["content"], avail_sys)
+        else:
+            # Wholesale script replacement still respects prompt_budget
+            avail = max(16, prompt_budget - _MESSAGE_FRAMING_TOKENS)
+            messages[0]["content"] = _trim_to_token_budget(messages[0]["content"], avail)
+
+    warnings: list[str] = []
+    if last_seg_truncated:
+        warnings.append("Latest story segment truncated to fit context length.")
+    if raw_summary and len(used_summary) < len(raw_summary):
+        warnings.append("Story Summary truncated to fit Required context limit.")
+    if raw_instructions and len(used_instructions) < len(raw_instructions):
+        warnings.append("AI Instructions truncated to fit Required context limit.")
+    if raw_world_desc and len(used_world_desc) < len(raw_world_desc):
+        warnings.append("World Description truncated to fit Required context limit.")
+    if raw_plot and len(used_plot) < len(raw_plot):
+        warnings.append("Plot Essentials truncated to fit Required context limit.")
+    if raw_authors and len(used_authors) < len(raw_authors):
+        warnings.append("Author's Note truncated to fit Required context limit.")
+    if dropped_cards > 0:
+        warnings.append(f"{dropped_cards} triggered Story Card(s) omitted due to context budget.")
+    if dropped_memories > 0:
+        warnings.append(f"{dropped_memories} Memory Bank item(s) omitted due to context budget.")
+    if chronicle_trimmed:
+        warnings.append("Chronicle context trimmed to fit context budget.")
+    if dropped_segments > 0:
+        warnings.append(f"{dropped_segments} older story segment(s) trimmed to fit context length.")
 
     if bump_memory_uses and not script_stop and used_mem_pairs:
         for mem, entry in used_mem_pairs:
@@ -2504,6 +2921,8 @@ def build_context_plan(
     history_text = "\n\n".join(history_parts)
     return {
         "context_limit": ctx_limit,
+        "prompt_budget": prompt_budget,
+        "thinking_reserve_tokens": thinking_reserve,
         "sections": [
             {
                 "key": "ai_instructions",
@@ -2546,28 +2965,38 @@ def build_context_plan(
                 "text": used_authors,
             },
             *(
+                [{"key": "perspective", "label": "Perspective", "text": perspective_block}]
+                if perspective_block
+                else []
+            ),
+            *(
+                [{"key": "response_budget", "label": "Response Budget", "text": response_budget_block}]
+                if response_budget_block
+                else []
+            ),
+            *(
                 [{"key": "front_memory", "label": "Front Memory", "text": raw_front}]
                 if raw_front
                 else []
             ),
             *(
-                [{"key": "chronicle_static", "label": "Chronicle (Facts & Timeline)", "text": chronicle_blocks["static_prefix"]}]
-                if chronicle_blocks["static_prefix"]
+                [{"key": "chronicle_static", "label": "Chronicle (Facts & Timeline)", "text": chron_static}]
+                if chron_static
                 else []
             ),
             *(
-                [{"key": "chronicle_state", "label": "Chronicle (Clock, NPCs & Cues)", "text": chronicle_blocks["volatile_tail"]}]
-                if chronicle_blocks["volatile_tail"]
+                [{"key": "chronicle_state", "label": "Chronicle (Clock, NPCs & Cues)", "text": chron_volatile}]
+                if chron_volatile
                 else []
             ),
             *(
-                [{"key": "guide_text", "label": "Guide Steering", "text": guide_text.strip()}]
-                if guide_text.strip()
+                [{"key": "guide_text", "label": "Guide Steering", "text": clean_guide}]
+                if clean_guide
                 else []
             ),
             *(
-                [{"key": "retry_instructions", "label": "Retry Instructions", "text": retry_instructions.strip()}]
-                if retry_instructions.strip()
+                [{"key": "retry_instructions", "label": "Retry Instructions", "text": clean_retry}]
+                if clean_retry
                 else []
             ),
         ],
@@ -3046,13 +3475,26 @@ def ensure_scenarios_dir() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if db.get_kv(DB_PATH, "scenarios_seeded") is None:
         for item in STARTER_SCENARIOS:
-            if db.load_scenario_row(DB_PATH, item["id"]) is None:
+            sid = item["id"]
+            if db.load_scenario_row(DB_PATH, sid) is not None:
+                continue
+            sc: Scenario | None = None
+            json_path = STARTER_SCENARIOS_DIR / f"{sid}.json"
+            if json_path.is_file():
+                try:
+                    raw = json.loads(json_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        raw.setdefault("id", sid)
+                        sc = Scenario.from_dict(raw)
+                except Exception:
+                    sc = None
+            if sc is None:
                 sc = Scenario(
-                    id=item["id"],
+                    id=sid,
                     name=item["name"],
                     opening=item["opening"],
                 )
-                save_scenario(sc)
+            save_scenario(sc)
         db.set_kv(DB_PATH, "scenarios_seeded", "1")
 
 

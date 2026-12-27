@@ -26,6 +26,7 @@ from typing import Any
 
 from harness import (
     DEFAULT_AI_INSTRUCTIONS,
+    THINKING_HEADROOM,
     MemoryItem,
     Scenario,
     Script,
@@ -33,12 +34,16 @@ from harness import (
     Story,
     StoryCard,
     StorySettings,
+    _MESSAGE_FRAMING_TOKENS,
     _SETTINGS_LOCK,
+    _effective_plot_essentials,
     _normalize_attached_scripts,
     _normalize_builtin_script,
     _normalize_choices_tree,
+    _token_quarters,
     build_chat_messages,
     build_context_plan,
+    compute_thinking_headroom,
     create_scenario,
     create_script,
     create_story_from_scenario,
@@ -343,15 +348,7 @@ _DEFAULT_EFFORT_LEVELS: list[str] = ["off", "low", "medium", "high", "xhigh"]
 _CANONICAL_EFFORT_ORDER: list[str] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 _VALID_EFFORT_LEVELS: set[str] = set(_CANONICAL_EFFORT_ORDER) | {"on"}
 
-_THINKING_HEADROOM: dict[str, int] = {
-    "on": 2048,
-    "minimal": 512,
-    "low": 1024,
-    "medium": 2048,
-    "high": 4096,
-    "xhigh": 8192,
-    "max": 8192,
-}
+_THINKING_HEADROOM: dict[str, int] = THINKING_HEADROOM
 
 
 def _resolve_supported_effort(
@@ -383,11 +380,19 @@ def _effective_upstream_max_tokens(
     effort: str,
     *,
     available_context_tokens: int | None = None,
+    thinking_max_tokens: int | None = None,
+    ctx_limit: int | None = None,
 ) -> int:
     """Reserve extra upstream max_tokens for thinking so reasoning does not eat output budget."""
-    if effort == "off":
+    eff = (effort or "off").strip().lower()
+    if eff == "off":
         return max_tokens
-    headroom = max(_THINKING_HEADROOM.get(effort, 2048), max_tokens)
+    headroom = compute_thinking_headroom(
+        max_tokens,
+        eff,
+        thinking_max_tokens=thinking_max_tokens,
+        ctx_limit=ctx_limit,
+    )
     upstream = max_tokens + headroom
     if available_context_tokens is not None:
         upstream = min(upstream, max(max_tokens, available_context_tokens))
@@ -2127,12 +2132,12 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         self._send_error_json(404, "Unknown endpoint")
 
-    def _count_tokens(self, text: str) -> tuple[int, bool]:
+    def _count_tokens(self, text: str, *, allow_remote: bool = True) -> tuple[int, bool]:
         if not text:
             return 0, True
         cfg = _active_endpoint()
-        if not _is_llama_cpp(cfg):
-            return max(1, (len(text) + 3) // 4), False
+        if not allow_remote or not _is_llama_cpp(cfg):
+            return estimate_tokens(text), False
         active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
         try:
             req = urllib.request.Request(
@@ -2146,23 +2151,46 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return len(data.get("tokens") or []), True
         except urllib.error.HTTPError as e:
             e.close()
-            return max(1, (len(text) + 3) // 4), False
+            return estimate_tokens(text), False
         except Exception:
-            return max(1, (len(text) + 3) // 4), False
+            return estimate_tokens(text), False
 
     def _build_context_report(self, story: Story) -> dict[str, Any]:
         max_ctx = get_effective_max_context()
         report = inspect_story_context(story, max_context_limit=max_ctx)
         if max_ctx is not None:
             report["max_context"] = max_ctx
+        remote_ok = True
         exact = True
-        total_tokens = 0
+        section_sum = 0
         for sec in report["sections"]:
-            toks, is_exact = self._count_tokens(sec["text"])
+            toks, is_exact = self._count_tokens(sec["text"], allow_remote=remote_ok)
             sec["tokens"] = toks
-            exact = exact and is_exact
-            total_tokens += toks
-        report["total_tokens"] = total_tokens
+            if sec["text"] and not is_exact:
+                remote_ok = False
+                exact = False
+            section_sum += toks
+
+        messages = report.get("messages") or []
+        actual_prompt_tokens = 0
+        for msg in messages:
+            content = str(msg.get("content") or "")
+            m_toks, is_exact = self._count_tokens(content, allow_remote=remote_ok)
+            if content and not is_exact:
+                remote_ok = False
+                exact = False
+            actual_prompt_tokens += m_toks + _MESSAGE_FRAMING_TOKENS
+
+        framing_delta = max(0, actual_prompt_tokens - section_sum)
+        if framing_delta > 0:
+            report["sections"].append({
+                "key": "prompt_framing",
+                "label": "Prompt Framing & Wrappers",
+                "text": "",
+                "tokens": framing_delta,
+            })
+        report["framing_tokens"] = framing_delta
+        report["total_tokens"] = max(actual_prompt_tokens, section_sum)
         report["exact_tokens"] = exact
         return report
 
@@ -2394,8 +2422,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         context_bits = []
         if story.world_description.strip():
             context_bits.append(f"World Description:\n{story.world_description.strip()}")
-        if story.plot_essentials.strip():
-            context_bits.append(f"Plot Essentials:\n{story.plot_essentials.strip()}")
+        effective_plot = _effective_plot_essentials(story)
+        if effective_plot:
+            context_bits.append(f"Plot Essentials:\n{effective_plot}")
         recent = "\n\n".join(s.text for s in story.segments[-6:] if s.text.strip())
         if recent:
             context_bits.append(f"Recent Story:\n{recent}")
@@ -2484,6 +2513,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if mode is not None and mode not in ("say", "do", "story", "guide"):
                     self._send_error_json(400, "Mode must be one of: say, do, story, guide")
                     return
+                if mode == "guide" and not raw_text.strip():
+                    self._send_error_json(400, "Guide text cannot be empty")
+                    return
                 if mode is not None and raw_text.strip():
                     if mode == "guide":
                         hook_res = run_story_scripts(story, "input", raw_text.strip())
@@ -2558,6 +2590,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         previous_draft=previous_draft,
                         max_context_limit=max_ctx,
                         thinking_active=(eff_for_plan != "off"),
+                        reasoning_effort_override=eff_for_plan,
                     )
                     context_stopped = bool(plan.get("script_stop"))
                     replaced_wholesale = bool(plan.get("replaced_wholesale", False))
@@ -2729,12 +2762,14 @@ def _run_generation_job(
             """Stream one /chat/completions turn, returning (ok, finish_reason, cancelled)."""
             nonlocal collected_chars
             turn_finish_reason: str | None = None
-            content_chars_seen = 0
+            content_quarters_seen = 0
             usage_content_tokens = 0
             prefix_mode_decided = not defer_count_until_prefix_closed
             in_script_prefix = False
             prefix_paren_depth = 0
             prefix_chars_skipped = 0
+            _SCRIPT_PREFIX_RE = re.compile(r"^\(\s*(?:\(|[a-zA-Z_][\w-]*\s*[=:])")
+            _SCRIPT_PREFIX_PENDING_RE = re.compile(r"^\(\s*(?:[a-zA-Z_][\w-]*)?\s*$")
             _thread_generation_job.job = job
             try:
                 req = urllib.request.Request(
@@ -2831,22 +2866,33 @@ def _run_generation_job(
                             if not prefix_mode_decided:
                                 stripped_so_far = "".join(collected_tokens).lstrip()
                                 if stripped_so_far:
-                                    prefix_mode_decided = True
                                     if stripped_so_far.startswith("("):
-                                        in_script_prefix = True
-                                        for idx_ch, ch in enumerate(stripped_so_far):
-                                            if ch == "(":
-                                                prefix_paren_depth += 1
-                                            elif ch == ")":
-                                                prefix_paren_depth -= 1
-                                                if prefix_paren_depth <= 0:
-                                                    in_script_prefix = False
-                                                    content_chars_seen += len(stripped_so_far) - (idx_ch + 1)
-                                                    break
-                                        if in_script_prefix:
-                                            prefix_chars_skipped = len(stripped_so_far)
+                                        if _SCRIPT_PREFIX_RE.match(stripped_so_far):
+                                            prefix_mode_decided = True
+                                            in_script_prefix = True
+                                            for idx_ch, ch in enumerate(stripped_so_far):
+                                                if ch == "(":
+                                                    prefix_paren_depth += 1
+                                                elif ch == ")":
+                                                    prefix_paren_depth -= 1
+                                                    if prefix_paren_depth <= 0:
+                                                        in_script_prefix = False
+                                                        content_quarters_seen += _token_quarters(
+                                                            stripped_so_far[idx_ch + 1:]
+                                                        )
+                                                        break
+                                            if in_script_prefix:
+                                                prefix_chars_skipped = len(stripped_so_far)
+                                        elif (
+                                            len(stripped_so_far) >= 24
+                                            or ")" in stripped_so_far
+                                            or not _SCRIPT_PREFIX_PENDING_RE.match(stripped_so_far)
+                                        ):
+                                            prefix_mode_decided = True
+                                            content_quarters_seen += _token_quarters(stripped_so_far)
                                     else:
-                                        content_chars_seen += len(stripped_so_far)
+                                        prefix_mode_decided = True
+                                        content_quarters_seen += _token_quarters(stripped_so_far)
                             elif in_script_prefix:
                                 for idx_ch, ch in enumerate(tok):
                                     prefix_chars_skipped += 1
@@ -2856,22 +2902,27 @@ def _run_generation_job(
                                         prefix_paren_depth -= 1
                                         if prefix_paren_depth <= 0:
                                             in_script_prefix = False
-                                            content_chars_seen += len(tok) - (idx_ch + 1)
+                                            content_quarters_seen += _token_quarters(tok[idx_ch + 1:])
                                             break
                                     elif prefix_chars_skipped >= 2048:
                                         in_script_prefix = False
-                                        content_chars_seen += len(tok) - (idx_ch + 1)
+                                        content_quarters_seen += _token_quarters(tok[idx_ch + 1:])
                                         break
                             else:
-                                content_chars_seen += len(tok)
+                                content_quarters_seen += _token_quarters(tok)
                             if not prefix_flushed:
                                 if collected_chars >= 100:
                                     _flush_continue_prefix()
                             else:
                                 streamed_parts.append(tok)
                                 job.emit("token", {"token": tok})
-                            if max_content_tokens is not None and max_content_tokens > 0 and not in_script_prefix:
-                                est_tokens = max(1, (content_chars_seen + 3) // 4) if content_chars_seen > 0 else 0
+                            if (
+                                max_content_tokens is not None
+                                and max_content_tokens > 0
+                                and prefix_mode_decided
+                                and not in_script_prefix
+                            ):
+                                est_tokens = (content_quarters_seen + 3) // 4 if content_quarters_seen > 0 else 0
                                 eff_usage = 0 if defer_count_until_prefix_closed else usage_content_tokens
                                 if max(est_tokens, eff_usage) >= max_content_tokens:
                                     turn_finish_reason = "length"
@@ -2926,19 +2977,15 @@ def _run_generation_job(
             # Single-turn generation keeps token-0 reasoning_effort constant for KV prompt caching
             # while enforcing Thinking Limit (reasoning_budget_tokens) and Response Length independently.
             ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
-            prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
+            prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + _MESSAGE_FRAMING_TOKENS for m in messages)
             available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
-            if settings.thinking_max_tokens is not None:
-                upstream_max_tokens = min(
-                    settings.thinking_max_tokens + settings.max_tokens,
-                    available_ctx,
-                )
-            else:
-                upstream_max_tokens = _effective_upstream_max_tokens(
-                    settings.max_tokens,
-                    effort,
-                    available_context_tokens=available_ctx,
-                )
+            upstream_max_tokens = _effective_upstream_max_tokens(
+                settings.max_tokens,
+                effort,
+                available_context_tokens=available_ctx,
+                thinking_max_tokens=settings.thinking_max_tokens,
+                ctx_limit=ctx_limit,
+            )
             payload = _build_chat_payload(
                 cfg,
                 messages,
@@ -2962,15 +3009,17 @@ def _run_generation_job(
             )
         elif has_inline_script_prefix:
             # Inline script prefix turns (e.g., Inner Self thought prefix) keep prose budget uncapped by prefix overhead (#11)
+            # while still enforcing a bounded upstream safety cap even on llama.cpp (#81).
             upstream_prefix_max = settings.script_max_tokens
-            if upstream_prefix_max is None and not _is_llama_cpp(cfg):
+            if upstream_prefix_max is None:
                 ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
-                prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + 4 for m in messages)
+                prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + _MESSAGE_FRAMING_TOKENS for m in messages)
                 available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
                 upstream_prefix_max = _effective_upstream_max_tokens(
                     settings.max_tokens,
                     "medium",
                     available_context_tokens=available_ctx,
+                    ctx_limit=ctx_limit,
                 )
             payload = _build_chat_payload(
                 cfg,
@@ -3009,82 +3058,47 @@ def _run_generation_job(
             )
             ok, finish_reason, cancelled = _stream_llm_turn(payload)
 
-        if not ok and not cancelled:
-            if not prefix_flushed and collected_tokens:
-                _flush_continue_prefix()
-            partial_text = "".join(collected_tokens).strip()
-            if partial_text:
-                ai_seg = None
-                with get_story_lock(story_id):
-                    latest = load_story(story_id)
-                    if latest is not None:
-                        if user_seg is None and popped_retry_seg is None:
-                            push_undo_snapshot(latest)
-                        variants = (prior_variants + [partial_text]) if prior_variants else [partial_text]
-                        reasoning_text = "".join(collected_reasoning).strip()[:24000]
-                        ai_seg = Segment(
-                            id=uuid.uuid4().hex[:10],
-                            kind="ai",
-                            text=partial_text,
-                            variants=variants,
-                            variant_idx=len(variants) - 1,
-                            reasoning=reasoning_text,
-                        )
-                        latest.segments.append(ai_seg)
-                        if isinstance(latest.last_generation_context, dict):
-                            latest.last_generation_context["reasoning"] = reasoning_text
-                            latest.last_generation_context["reasoning_tokens_est"] = estimate_tokens(reasoning_text) if reasoning_text else 0
-                            latest.last_generation_context["finish_reason"] = finish_reason or "partial"
-                        save_story(latest)
-                        story = latest
-                job.emit(
-                    "done",
-                    {
-                        "segment": ai_seg.__dict__ if ai_seg else None,
-                        "reasoning": "".join(collected_reasoning).strip(),
-                        "story": story.to_client_dict(),
-                        "partial": True,
-                    },
-                )
-            else:
-                _restore_popped_retry()
-            return
-
         if not prefix_flushed and collected_tokens:
             _flush_continue_prefix()
 
-        full_text = "".join(collected_tokens).strip()
-        if full_text and finish_reason == "length" and not settings.raw_model_output and not replaced_wholesale:
-            full_text = trim_incomplete_sentence(full_text)
         removed_sentences: list[str] = list(pre_removed_sentences)
-        ai_seg: Segment | None = None
-        persisted_text = full_text
-        if not cancelled:
-            should_restore_retry = False
+
+        def _finalize_ai_segment(
+            raw_output_text: str,
+            *,
+            finish_label: str,
+            allow_trim_incomplete: bool,
+        ) -> tuple[Segment | None, str, bool, bool]:
+            """Run output scripts, post-processing, memory accounting, and persist AI segment."""
+            nonlocal story
             with get_story_lock(story_id):
                 latest = load_story(story_id)
                 if latest is None:
-                    job.emit("error", {"message": "Story was deleted during generation"})
-                    return
-                if full_text and not latest.settings.raw_model_output and not replaced_wholesale:
-                    recent_texts = [s.text for s in latest.segments[-4:] if s.text.strip()]
-                    full_text, post_removed = remove_repeated_leading_sentences(
-                        full_text, recent_texts
-                    )
-                    if post_removed:
-                        removed_sentences.extend(post_removed)
-                    if removed_sentences and isinstance(latest.last_generation_context, dict):
-                        latest.last_generation_context["removed_context"] = removed_sentences
-                out_res = run_story_scripts(latest, "output", full_text)
+                    return None, "", False, True
+                # Run output scripts first on raw model output so directives/prefixes are intact (#81)
+                out_res = run_story_scripts(latest, "output", raw_output_text)
                 final_out = out_res.get("text")
                 final_text = str(final_out).strip() if final_out is not None else ""
-                persisted_text = "" if out_res.get("stop") else final_text
-                if final_text and not out_res.get("stop"):
+                if out_res.get("stop"):
+                    final_text = ""
+                if final_text and not latest.settings.raw_model_output and not replaced_wholesale:
+                    if allow_trim_incomplete:
+                        final_text = trim_incomplete_sentence(final_text)
+                    if final_text:
+                        recent_texts = [s.text for s in latest.segments[-4:] if s.text.strip()]
+                        final_text, post_removed = remove_repeated_leading_sentences(
+                            final_text, recent_texts
+                        )
+                        if post_removed:
+                            removed_sentences.extend(post_removed)
+                        if removed_sentences and isinstance(latest.last_generation_context, dict):
+                            latest.last_generation_context["removed_context"] = removed_sentences
+                if final_text:
                     if user_seg is None and popped_retry_seg is None:
                         push_undo_snapshot(latest)
                     variants = (prior_variants + [final_text]) if prior_variants else [final_text]
                     reasoning_text = "".join(collected_reasoning).strip()[:24000]
-                    ai_seg = Segment(
+                    saved_seg = Segment(
                         id=uuid.uuid4().hex[:10],
                         kind="ai",
                         text=final_text,
@@ -3092,56 +3106,87 @@ def _run_generation_job(
                         variant_idx=len(variants) - 1,
                         reasoning=reasoning_text,
                     )
-                    latest.segments.append(ai_seg)
+                    latest.segments.append(saved_seg)
                     if isinstance(latest.last_generation_context, dict):
                         latest.last_generation_context["reasoning"] = reasoning_text
-                        latest.last_generation_context["reasoning_tokens_est"] = estimate_tokens(reasoning_text) if reasoning_text else 0
-                        latest.last_generation_context["finish_reason"] = finish_reason or ""
+                        latest.last_generation_context["reasoning_tokens_est"] = (
+                            estimate_tokens(reasoning_text) if reasoning_text else 0
+                        )
+                        latest.last_generation_context["finish_reason"] = finish_label
                     if used_memory_ids:
                         for mem in latest.memories:
                             if mem.id in used_memory_ids:
                                 mem.uses += 1
                     save_story(latest)
                     story = latest
-                elif popped_retry_seg is not None:
-                    should_restore_retry = True
-                else:
-                    save_story(latest)
-                    story = latest
-            if should_restore_retry:
+                    return saved_seg, final_text, False, False
+                if popped_retry_seg is not None:
+                    return None, "", True, False
+                save_story(latest)
+                story = latest
+                return None, "", False, False
+
+        full_text = "".join(collected_tokens).strip()
+        streamed_text = "".join(streamed_parts).strip()
+
+        if not ok and not cancelled:
+            if full_text:
+                ai_seg, persisted_text, should_restore, story_deleted = _finalize_ai_segment(
+                    full_text,
+                    finish_label=finish_reason or "partial",
+                    allow_trim_incomplete=False,
+                )
+                if story_deleted:
+                    job.emit("error", {"message": "Story was deleted during generation"})
+                    return
+                if should_restore:
+                    _restore_popped_retry()
+                if persisted_text != streamed_text:
+                    job.emit("text_replace", {"text": persisted_text})
+                job.emit(
+                    "done",
+                    {
+                        "segment": ai_seg.__dict__ if ai_seg else None,
+                        "reasoning": "".join(collected_reasoning).strip(),
+                        "story": story.to_client_dict(),
+                        "partial": True,
+                        "chronicle_updating": False,
+                    },
+                )
+            else:
+                _restore_popped_retry()
+            return
+
+        ai_seg: Segment | None = None
+        persisted_text = ""
+        if not cancelled:
+            ai_seg, persisted_text, should_restore, story_deleted = _finalize_ai_segment(
+                full_text,
+                finish_label=finish_reason or "",
+                allow_trim_incomplete=(finish_reason == "length"),
+            )
+            if story_deleted:
+                job.emit("error", {"message": "Story was deleted during generation"})
+                return
+            if should_restore:
                 _restore_popped_retry()
             if story.settings.auto_summarize or story.settings.memory_bank_enabled:
                 _schedule_memory_maintenance(story_id)
         elif full_text:
-            with get_story_lock(story_id):
-                latest = load_story(story_id)
-                if latest is None:
-                    job.emit("error", {"message": "Story was deleted during generation"})
-                    return
-                if user_seg is None and popped_retry_seg is None:
-                    push_undo_snapshot(latest)
-                variants = (prior_variants + [full_text]) if prior_variants else [full_text]
-                reasoning_text = "".join(collected_reasoning).strip()[:24000]
-                ai_seg = Segment(
-                    id=uuid.uuid4().hex[:10],
-                    kind="ai",
-                    text=full_text,
-                    variants=variants,
-                    variant_idx=len(variants) - 1,
-                    reasoning=reasoning_text,
-                )
-                latest.segments.append(ai_seg)
-                if isinstance(latest.last_generation_context, dict):
-                    latest.last_generation_context["reasoning"] = reasoning_text
-                    latest.last_generation_context["reasoning_tokens_est"] = estimate_tokens(reasoning_text) if reasoning_text else 0
-                    latest.last_generation_context["finish_reason"] = finish_reason or "cancelled"
-                save_story(latest)
-                story = latest
+            ai_seg, persisted_text, should_restore, story_deleted = _finalize_ai_segment(
+                full_text,
+                finish_label=finish_reason or "cancelled",
+                allow_trim_incomplete=False,
+            )
+            if story_deleted:
+                job.emit("error", {"message": "Story was deleted during generation"})
+                return
+            if should_restore:
+                _restore_popped_retry()
         else:
             persisted_text = ""
             _restore_popped_retry()
 
-        streamed_text = "".join(streamed_parts).strip()
         if persisted_text != streamed_text:
             job.emit("text_replace", {"text": persisted_text})
 

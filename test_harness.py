@@ -984,14 +984,13 @@ class TestServerAPI(_IsolatedStateMixin):
         self.assertEqual(len(patched["story"]["story_cards"]), 2)
 
         # The Rusty Lantern opening mentions "bucket" -> c1 triggers, c2 does not
-        # AI only sees the entry description, not the player-facing title.
+        # World Lore prefixes card title when entry does not already start with it (#83).
         st, ctx = self._req("GET", f"/api/stories/{story_id}/context")
         self.assertEqual(st, 200)
         triggered_titles = [c["title"] for c in ctx["triggered_cards"]]
         self.assertEqual(triggered_titles, ["Wooden Bucket"])
         self.assertGreater(ctx["total_tokens"], 0)
-        self.assertIn("A sturdy oak bucket bound with iron hoops.", ctx["messages"][-1]["content"])
-        self.assertNotIn("Wooden Bucket", ctx["messages"][-1]["content"])
+        self.assertIn("Wooden Bucket: A sturdy oak bucket bound with iron hoops.", ctx["messages"][-1]["content"])
         self.assertIn("Keep prose tense and atmospheric.", ctx["messages"][-1]["content"])
 
     def test_placeholders_multiple_choice_and_character_creator(self):
@@ -5698,6 +5697,352 @@ class TestMediumBatch3(unittest.TestCase):
         self.assertIn(":focus-visible", css)
         self.assertIn(".toggle-switch input:focus-visible + .toggle-slider", css)
         self.assertIn("function setupModalFocusManagement()", js)
+
+    def test_78_untrimmed_last_segment_and_chronicle_budget_enforcement(self):
+        # 1. Oversized single last segment is trimmed (tail preserved) and never overflows prompt_budget
+        big_prefix = "Old preamble words " * 600
+        active_tail = "LATEST_PLAYER_ACTION_MARKER: You pull the bronze lever."
+        st = harness.Story(
+            id="t78_last",
+            title="Oversized Last",
+            settings=harness.StorySettings(context_length=1024, max_tokens=200),
+            segments=[harness.Segment(id="s1", kind="do", text=big_prefix + active_tail)],
+        )
+        plan = harness.build_context_plan(st, apply_context_scripts=False)
+        total = sum(harness.estimate_tokens(m["content"]) + harness._MESSAGE_FRAMING_TOKENS for m in plan["messages"])
+        self.assertLessEqual(total, plan["prompt_budget"])
+        self.assertIn("LATEST_PLAYER_ACTION_MARKER", plan["messages"][-1]["content"])
+        self.assertTrue(any("Latest story segment truncated" in w for w in plan["warnings"]))
+
+        # 2. Active Chronicle on tight 2048-token context fits strictly within prompt_budget
+        st_c = harness.Story(
+            id="t78_chron",
+            title="Tight Chronicle",
+            settings=harness.StorySettings(context_length=2048, max_tokens=256),
+            attached_scripts=[{"script_id": harness.chronicle.NATIVE_CHRONICLE_ID, "enabled": True}],
+            segments=[
+                harness.Segment(id="c1", kind="opening", text="Rain falls on the alley."),
+                harness.Segment(id="c2", kind="ai", text="Shadows gather near the door. " * 80),
+                harness.Segment(id="c3", kind="do", text="You open the iron gate."),
+            ],
+        )
+        ch = harness.chronicle.ensure_chronicle_state(st_c)
+        ch["initialized"] = True
+        ch["facts"] = [f"Important world fact number {i} with extra details about the realm." for i in range(40)]
+        ch["timeline"] = [
+            {"day": 1, "minutes": i * 10, "stamp": f"D1 {i // 6:02d}:{(i % 6) * 10:02d}", "summary": f"Major event {i} unfolded across the harbor."}
+            for i in range(30)
+        ]
+        for idx_n in range(6):
+            ch["characters"][f"npc_{idx_n}"] = {
+                "name": f"NPC_{idx_n}",
+                "role": "Guard",
+                "present": idx_n < 4,
+                "location": "Gate",
+                "knows": [f"Secret {k} about the vault" for k in range(8)],
+                "does_not_know": [f"Hidden plot {k}" for k in range(8)],
+                "memories": [f"Memory {k} of a past fight" for k in range(6)],
+            }
+        # Verify _compute_prompt_limits scales below 0.75 on tight prompt_budget
+        tight_limits = harness.chronicle._compute_prompt_limits(1500)
+        self.assertLess(tight_limits["facts"], 20)
+        self.assertLess(tight_limits["timeline"], 10)
+        plan_c = harness.build_context_plan(st_c, apply_context_scripts=False)
+        total_c = sum(harness.estimate_tokens(m["content"]) + harness._MESSAGE_FRAMING_TOKENS for m in plan_c["messages"])
+        self.assertLessEqual(total_c, plan_c["prompt_budget"])
+        self.assertIn("You open the iron gate.", plan_c["messages"][-1]["content"])
+
+    def test_79_thinking_budget_alignment_across_efforts(self):
+        for ctx_limit in (2048, 4096, 8192):
+            for effort in ("low", "medium", "high", "xhigh"):
+                with self.subTest(ctx_limit=ctx_limit, effort=effort):
+                    st = harness.Story(
+                        id=f"t79_{ctx_limit}_{effort}",
+                        title="Thinking Align",
+                        settings=harness.StorySettings(
+                            context_length=ctx_limit,
+                            max_tokens=320,
+                            enable_thinking=True,
+                            reasoning_effort=effort,
+                            thinking_max_tokens=None,
+                        ),
+                        segments=[harness.Segment(id="s1", kind="opening", text="A quiet hall.")],
+                    )
+                    plan = harness.build_context_plan(
+                        st,
+                        thinking_active=True,
+                        reasoning_effort_override=effort,
+                    )
+                    upstream = server._effective_upstream_max_tokens(
+                        320,
+                        effort,
+                        thinking_max_tokens=None,
+                        ctx_limit=ctx_limit,
+                    )
+                    self.assertLessEqual(plan["prompt_budget"] + upstream, ctx_limit)
+
+    def test_80_context_script_structured_slots_and_clean_body(self):
+        # 1. Script modifies truncated plot_essentials, clears plot_essentials, sets short front_memory matching World Lore,
+        #    and inspects clean body without harness wrappers
+        seen_texts: list[str] = []
+        st = harness.Story(
+            id="t80_slots",
+            title="Slots",
+            plot_essentials="Rune " * 400,
+            settings=harness.StorySettings(context_length=1024, max_tokens=128),
+            story_cards=[
+                harness.StoryCard(id="c1", title="Rune Stone", keys="rune", entry="Rune glows softly in the dark."),
+            ],
+            script_state={"memory": {"frontMemory": "Rune"}},
+            segments=[
+                harness.Segment(id="s1", kind="opening", text="You inspect the ancient rune."),
+                harness.Segment(id="s2", kind="do", text="You touch the rune."),
+            ],
+            builtin_script={
+                "enabled": True,
+                "context": (
+                    "state.memory.context = 'UPDATED_SHORT_PLOT'; "
+                    "state.memory.frontMemory = 'CHANGED_FRONT'; "
+                    "text;"
+                ),
+            },
+        )
+        orig_run = harness.run_story_scripts
+        def _spy_run(story, hook, text, *args, **kwargs):
+            if hook == "context":
+                seen_texts.append(text)
+            return orig_run(story, hook, text, *args, **kwargs)
+
+        with mock.patch("harness.run_story_scripts", side_effect=_spy_run):
+            plan = harness.build_context_plan(st, apply_context_scripts=True)
+        # Clean story body passed to context script must NOT contain World Lore or harness wrappers
+        self.assertEqual(len(seen_texts), 1)
+        self.assertNotIn("World Lore:", seen_texts[0])
+        self.assertNotIn("Continue immediately after", seen_texts[0])
+        # Truncated plot_essentials updated cleanly in system message
+        self.assertIn("## Plot Essentials\nUPDATED_SHORT_PLOT", plan["messages"][0]["content"])
+        self.assertNotIn("Rune Rune Rune", plan["messages"][0]["content"])
+        # Short front_memory ("Rune") changed to CHANGED_FRONT without clobbering World Lore ("Rune Stone: Rune glows...")
+        self.assertIn("Rune Stone: Rune glows softly in the dark.", plan["messages"][-1]["content"])
+        self.assertIn("CHANGED_FRONT", plan["messages"][-1]["content"])
+
+        # 2. Clearing plot_essentials via context hook removes section cleanly without blank-line gaps
+        st.plot_essentials = ""
+        st.builtin_script["context"] = "state.memory.context = ''; text;"
+        plan_cleared = harness.build_context_plan(st, apply_context_scripts=True)
+        self.assertNotIn("## Plot Essentials", plan_cleared["messages"][0]["content"])
+        self.assertNotIn("\n\n\n", plan_cleared["messages"][0]["content"])
+
+        # 3. Stripping mem_prefix from text also removes Plot Essentials cleanly without blank-line gaps
+        st.plot_essentials = "Temporary plot note."
+        st.builtin_script["context"] = "const idx = text.indexOf('Recent Story:\\n'); text = idx >= 0 ? text.slice(idx) : text;"
+        plan_stripped = harness.build_context_plan(st, apply_context_scripts=True)
+        self.assertNotIn("## Plot Essentials", plan_stripped["messages"][0]["content"])
+        self.assertNotIn("\n\n\n", plan_stripped["messages"][0]["content"])
+
+    def test_81_partial_and_cancelled_stream_finalize_and_prefix_guards(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        orig_data_dir, orig_db_path = harness.DATA_DIR, harness.DB_PATH
+        orig_stories = harness.STORIES_DIR
+        try:
+            harness.DATA_DIR = Path(tmp.name)
+            harness.DB_PATH = harness.DATA_DIR / "test.db"
+            harness.STORIES_DIR = harness.DATA_DIR / "stories"
+            harness.db.reset_init_cache(harness.DB_PATH)
+
+            # 1. Partial-error and cancelled saves run output scripts, dedup, memory tracking, and include chronicle_updating
+            for mode_name in ("partial", "cancelled"):
+                with self.subTest(mode=mode_name):
+                    st = harness.Story(
+                        id=f"t81_{mode_name}",
+                        title=f"T81 {mode_name}",
+                        segments=[harness.Segment(id="s1", kind="ai", text="The lantern flickers in the cold wind.")],
+                        memories=[harness.MemoryItem(id="m1", text="Brass key in pocket.", uses=0)],
+                        builtin_script={
+                            "enabled": True,
+                            "output": "text = text.replace('(key = `thought`) ', '');",
+                        },
+                    )
+                    harness.save_story(st)
+                    job = server._GenerationJob(st.id)
+
+                    class _ErrOrCancelResp:
+                        status = 200
+                        def __init__(self, kind):
+                            self.kind = kind
+                            self.step = 0
+                        def __enter__(self): return self
+                        def __exit__(self, *a): pass
+                        def readline(self):
+                            self.step += 1
+                            if self.step == 1:
+                                return f'data: {json.dumps({"choices": [{"delta": {"content": "(key = `thought`) The lantern flickers in the cold wind. A shadow steps forward."}}]})}\n\n'.encode()
+                            if self.kind == "cancelled":
+                                job.cancel_event.set()
+                                return b""
+                            raise ConnectionResetError("stream dropped")
+
+                    with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+                         mock.patch.object(server, "_safe_urlopen", return_value=_ErrOrCancelResp(mode_name)):
+                        server._run_generation_job(
+                            job=job,
+                            story=st,
+                            messages=[{"role": "user", "content": "Continue"}],
+                            settings=st.settings,
+                            user_seg=None,
+                            retry=False,
+                            guide_text="",
+                            prior_variants=[],
+                            used_memory_ids={"m1"},
+                        )
+                    loaded = harness.load_story(st.id)
+                    # Output script stripped prefix AND dedup removed repeated leading sentence
+                    self.assertEqual(loaded.segments[-1].text, "A shadow steps forward.")
+                    # Memory usage incremented on both partial and cancelled saves
+                    self.assertEqual(loaded.memories[0].uses, 1)
+                    done_ev = [e for e in job.events if e[0] == "done"][-1][1]
+                    self.assertIn("chronicle_updating", done_ev)
+                    self.assertFalse(done_ev["chronicle_updating"])
+
+            # 2. Normal parenthetical "(Silence.)" is NOT deferred as a script prefix, and llama.cpp gets a safety max_tokens cap
+            st_p = harness.Story(
+                id="t81_paren",
+                title="Paren Cap",
+                segments=[harness.Segment(id="s1", kind="ai", text="Start.")],
+                settings=harness.StorySettings(max_tokens=5),
+            )
+            harness.save_story(st_p)
+            captured_payloads = []
+            chunks_p = [
+                f'data: {json.dumps({"choices": [{"delta": {"content": "(Silence.) "}}]})}\n\n'.encode(),
+                f'data: {json.dumps({"choices": [{"delta": {"content": "One two three four five six seven eight."}}]})}\n\n'.encode(),
+                f'data: {json.dumps({"choices": [{"delta": {"content": " SHOULD_NOT_BE_REACHED."}}]})}\n\n'.encode(),
+                b"data: [DONE]\n\n",
+            ]
+            class _CapResp:
+                status = 200
+                def __init__(self): self._it = iter(chunks_p)
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def readline(self): return next(self._it, b"")
+
+            def _cap_open(req, timeout=180):
+                captured_payloads.append(json.loads(req.data.decode()))
+                return _CapResp()
+
+            job_p = server._GenerationJob("t81_paren")
+            with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+                 mock.patch.object(server, "_is_llama_cpp", return_value=True), \
+                 mock.patch.object(server, "_safe_urlopen", side_effect=_cap_open):
+                server._run_generation_job(
+                    job=job_p,
+                    story=st_p,
+                    messages=[{"role": "user", "content": "Continue"}],
+                    settings=st_p.settings,
+                    user_seg=None,
+                    retry=False,
+                    guide_text="",
+                    prior_variants=[],
+                    used_memory_ids=set(),
+                    has_inline_script_prefix=True,
+                )
+            self.assertIsInstance(captured_payloads[0].get("max_tokens"), int)
+            self.assertGreater(captured_payloads[0]["max_tokens"], 0)
+            self.assertNotIn("SHOULD_NOT_BE_REACHED", harness.load_story("t81_paren").segments[-1].text)
+        finally:
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.DATA_DIR, harness.DB_PATH = orig_data_dir, orig_db_path
+            harness.STORIES_DIR = orig_stories
+            tmp.cleanup()
+
+    def test_82_83_84_106_prompts_cards_report_and_starters(self):
+        # #82: Third-person Perspective system prompt, single-quoted dialogue preservation, third-person _format_do_ending & pronouns, delimiter sanitization
+        self.assertEqual(
+            harness.format_player_text("do", "I whisper 'I am here' and check my coat"),
+            "You whisper 'I am here' and check your coat.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "I'm saying 'don't touch my blade'"),
+            "You're saying 'don't touch my blade'",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "grab my sword,", third_person=True, character_name="Elena"),
+            "Elena grab their sword.",
+        )
+        st = harness.Story(
+            id="t82_tp",
+            title="TP",
+            third_person=True,
+            character_name="Elena",
+            plot_essentials="## Fake Header\nElena carries a compass.",
+            segments=[harness.Segment(id="s1", kind="opening", text="霧の東京で魔法剣を見つけた。")],
+            story_cards=[
+                # #83: CJK unspaced matching, 1-char ASCII ignored, title prefixing, deduplication
+                harness.StoryCard(id="cjk", title="Magic Blade", keys="魔法剣", entry="An ancient blade forged in Kyoto."),
+                harness.StoryCard(id="dup", title="Duplicate Blade", keys="魔法剣", entry="An ancient blade   forged in Kyoto."),
+                harness.StoryCard(id="onechar", title="Noisy", keys="a", entry="Should not trigger on single char."),
+                harness.StoryCard(id="named", title="Tokyo", keys="東京", entry="Tokyo is shrouded in mist."),
+            ],
+        )
+        plan = harness.build_context_plan(st, apply_context_scripts=False)
+        sys_prompt = plan["messages"][0]["content"]
+        self.assertIn("## Perspective", sys_prompt)
+        self.assertIn("Elena", sys_prompt)
+        self.assertNotIn("\n## Fake Header\n", sys_prompt)
+        self.assertIn("### Fake Header", sys_prompt)
+        # #83 assertions
+        trig_ids = [c["id"] for c in plan["triggered_cards"]]
+        self.assertEqual(trig_ids, ["cjk", "named"])
+        last_user = plan["messages"][-1]["content"]
+        self.assertIn("Magic Blade: An ancient blade forged in Kyoto.", last_user)
+        # Entry already starting with title ("Tokyo ...") is not double-prefixed
+        self.assertIn("Tokyo is shrouded in mist.", last_user)
+        self.assertNotIn("Tokyo: Tokyo is shrouded", last_user)
+
+        # #84: Accented Latin uses 2 quarters (0.5 tok/char) not 4; _build_context_report short-circuits /tokenize and matches messages
+        self.assertEqual(harness._token_quarters("éé"), 4)
+        self.assertEqual(harness.estimate_tokens("éé"), 1)
+        call_count = 0
+        def _fail_tokenize(req, timeout=1.5):
+            nonlocal call_count
+            call_count += 1
+            raise urllib.error.URLError("offline")
+        dummy_handler = object.__new__(server.RPGRequestHandler)
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+             mock.patch.object(server, "_is_llama_cpp", return_value=True), \
+             mock.patch.object(server, "get_effective_max_context", return_value=4096), \
+             mock.patch.object(server, "_safe_urlopen", side_effect=_fail_tokenize):
+            report = dummy_handler._build_context_report(st)
+        self.assertEqual(call_count, 1)
+        expected_msg_toks = sum(
+            harness.estimate_tokens(m["content"]) + harness._MESSAGE_FRAMING_TOKENS
+            for m in report["messages"]
+        )
+        self.assertGreaterEqual(report["total_tokens"], expected_msg_toks)
+        self.assertIn("response_budget", {s["key"] for s in report["sections"]})
+        self.assertEqual(sum(s["tokens"] for s in report["sections"]), report["total_tokens"])
+
+        # #106: ensure_scenarios_dir seeds from tracked scenarios/*.json with tags & no "Multiple Choice" on tavern
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        orig_data_dir, orig_db_path = harness.DATA_DIR, harness.DB_PATH
+        try:
+            harness.DATA_DIR = Path(tmp.name)
+            harness.DB_PATH = harness.DATA_DIR / "test106.db"
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.ensure_scenarios_dir()
+            tavern = harness.load_scenario("tavern")
+            station = harness.load_scenario("station")
+            self.assertIsNotNone(tavern)
+            self.assertIsNotNone(station)
+            self.assertIn("Fantasy", tavern.tags)
+            self.assertNotIn("Multiple Choice", tavern.tags)
+            self.assertIn("Sci-Fi", station.tags)
+        finally:
+            harness.db.reset_init_cache(harness.DB_PATH)
+            harness.DATA_DIR, harness.DB_PATH = orig_data_dir, orig_db_path
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

@@ -718,18 +718,18 @@ def _compute_prompt_limits(prompt_budget: int | None) -> dict[str, int]:
             "card_memories": 6,
             "carrying": 8,
         }
-    ratio = max(0.75, min(4.0, float(prompt_budget) / 8192.0))
+    ratio = max(0.15, min(4.0, float(prompt_budget) / 8192.0))
     return {
-        "facts": max(20, min(_MAX_HARD_FACTS, int(round(40 * ratio)))),
-        "timeline": max(10, min(_MAX_TIMELINE_ENTRIES, int(round(16 * ratio)))),
-        "obligations": max(8, min(_MAX_OBLIGATIONS, int(round(10 * ratio)))),
-        "present": max(4, min(16, int(round(6 * ratio)))),
-        "offscreen": max(6, min(24, int(round(8 * ratio)))),
-        "knows": max(4, min(16, int(round(6 * ratio)))),
-        "does_not_know": max(4, min(16, int(round(6 * ratio)))),
-        "memories": max(3, min(_MAX_CHARACTER_MEMORIES, int(round(4 * ratio)))),
-        "card_memories": max(4, min(24, int(round(6 * ratio)))),
-        "carrying": max(6, min(20, int(round(8 * ratio)))),
+        "facts": max(4, min(_MAX_HARD_FACTS, int(round(40 * ratio)))),
+        "timeline": max(2, min(_MAX_TIMELINE_ENTRIES, int(round(16 * ratio)))),
+        "obligations": max(2, min(_MAX_OBLIGATIONS, int(round(10 * ratio)))),
+        "present": max(1, min(16, int(round(6 * ratio)))),
+        "offscreen": max(1, min(24, int(round(8 * ratio)))),
+        "knows": max(1, min(16, int(round(6 * ratio)))),
+        "does_not_know": max(1, min(16, int(round(6 * ratio)))),
+        "memories": max(1, min(_MAX_CHARACTER_MEMORIES, int(round(4 * ratio)))),
+        "card_memories": max(1, min(24, int(round(6 * ratio)))),
+        "carrying": max(2, min(20, int(round(8 * ratio)))),
     }
 
 
