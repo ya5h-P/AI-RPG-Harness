@@ -50,7 +50,6 @@ Local self-hosted interactive RPG engine (Python stdlib HTTP server + SQLite + v
 | `scenarios/` | — | Tracked defaults only: `tavern.json`, `station.json` (others gitignored) |
 | `CHRONICLE.md` | — | Detailed technical reference for Chronicle |
 | `README.md` | — | User-facing setup & overview |
-| `future fixes.md` | — | Backlog / planned improvements |
 | `.github/workflows/ci.yml` | — | Runs `unittest discover` + `node --check` on push/PR to `main` |
 | `.github/workflows/release-reminder.yml` | — | Weekly Monday `09:00 IST` hex-release reminder issue |
 

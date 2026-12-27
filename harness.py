@@ -32,11 +32,8 @@ import db
 
 DATA_DIR = Path(__file__).parent / "data"
 DB_PATH = DATA_DIR / "ai_dungeon.db"
-STORIES_DIR = DATA_DIR / "stories"
-SCENARIOS_DIR = DATA_DIR / "scenarios"
 STARTER_SCENARIOS_DIR = Path(__file__).parent / "scenarios"
 SCRIPTS_DIR = DATA_DIR / "scripts"
-TAG_LIBRARY_PATH = DATA_DIR / "tag_library.json"
 _TAG_LIBRARY_LOCK = threading.Lock()
 
 DEFAULT_AI_INSTRUCTIONS = (
@@ -50,7 +47,6 @@ DEFAULT_AI_INSTRUCTIONS = (
     "- Aim for vivid, grounded prose scaled to the Response Budget.\n"
     "- Output only the narrative continuation—no out-of-character notes, meta-commentary, or markdown headings in your response."
 )
-DEFAULT_SYSTEM_PROMPT = DEFAULT_AI_INSTRUCTIONS
 
 THINKING_HEADROOM: dict[str, int] = {
     "on": 2048,
@@ -110,8 +106,6 @@ STARTER_SCENARIOS: list[dict[str, str]] = [
         ),
     },
 ]
-
-VALID_PLAYER_MODES = ("say", "do", "story")
 
 
 _QUOTED_SPEECH_SPLIT_RE = re.compile(
@@ -187,6 +181,14 @@ _DO_HAS_SUBJECT_RE = re.compile(
 )
 
 
+def _lowercase_initial(s: str) -> str:
+    if len(s) > 1 and s[0].isupper() and s[1].islower():
+        return s[0].lower() + s[1:]
+    if len(s) == 1 and s[0].isupper():
+        return s.lower()
+    return s
+
+
 def _format_do_ending(formatted: str) -> str:
     if not formatted:
         return formatted
@@ -253,11 +255,7 @@ def format_player_text(
             elif not has_name and re.match(r"^they\b", stripped, re.IGNORECASE):
                 formatted = "They" + stripped[4:]
             else:
-                if len(stripped) > 1 and stripped[0].isupper() and stripped[1].islower():
-                    stripped = stripped[0].lower() + stripped[1:]
-                elif len(stripped) == 1 and stripped[0].isupper():
-                    stripped = stripped.lower()
-                formatted = f"{subject} {stripped}"
+                formatted = f"{subject} {_lowercase_initial(stripped)}"
             return _format_do_ending(formatted)
 
         converted = _convert_first_person_to_second(text)
@@ -272,11 +270,7 @@ def format_player_text(
         elif _DO_HAS_SUBJECT_RE.match(converted):
             formatted = converted[0].upper() + converted[1:]
         else:
-            if len(converted) > 1 and converted[0].isupper() and converted[1].islower():
-                converted = converted[0].lower() + converted[1:]
-            elif len(converted) == 1 and converted[0].isupper():
-                converted = converted.lower()
-            formatted = f"You {converted}"
+            formatted = f"You {_lowercase_initial(converted)}"
 
         return _format_do_ending(formatted)
 
@@ -352,7 +346,7 @@ def resolve_context_limit(
 ) -> int:
     ctx = max(1, _safe_int(configured, 16384))
     parsed_limit = _safe_int(max_context_limit, 0)
-    if max_context_limit is not None and parsed_limit > 0:
+    if parsed_limit > 0:
         if parsed_limit < 1024:
             return min(parsed_limit, ctx)
         return max(1024, min(parsed_limit, ctx))
@@ -463,25 +457,24 @@ _SCRIPT_LOCKS: dict[str, threading.RLock] = {}
 _SCENARIO_LOCKS: dict[str, threading.RLock] = {}
 
 
-def get_script_lock(script_id: str) -> threading.RLock:
+def _get_keyed_lock(store: dict[str, threading.RLock], key: str) -> threading.RLock:
     with _ENTITY_LOCK_GUARD:
-        lock = _SCRIPT_LOCKS.get(script_id)
+        lock = store.get(key)
         if lock is None:
             lock = threading.RLock()
-            _SCRIPT_LOCKS[script_id] = lock
+            store[key] = lock
         return lock
+
+
+def get_script_lock(script_id: str) -> threading.RLock:
+    return _get_keyed_lock(_SCRIPT_LOCKS, script_id)
 
 
 def get_scenario_lock(scenario_id: str) -> threading.RLock:
-    with _ENTITY_LOCK_GUARD:
-        lock = _SCENARIO_LOCKS.get(scenario_id)
-        if lock is None:
-            lock = threading.RLock()
-            _SCENARIO_LOCKS[scenario_id] = lock
-        return lock
+    return _get_keyed_lock(_SCENARIO_LOCKS, scenario_id)
 
 
-def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
+def _atomic_write_text(path: Path, text: str) -> None:
     """Atomically write UTF-8 text via a unique temp file in the target directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name: str | None = None
@@ -498,8 +491,6 @@ def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
             tf.write(text)
             tf.flush()
             os.fsync(tf.fileno())
-        if mode is not None:
-            os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
     except Exception:
         if tmp_name:
@@ -508,10 +499,6 @@ def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
             except OSError:
                 pass
         raise
-
-
-def _settings_file() -> Path:
-    return DATA_DIR / "settings.json"
 
 
 def _read_settings_doc() -> dict[str, Any]:
@@ -645,8 +632,6 @@ def validate_llm_url(url: str, *, require_dns: bool = False) -> str:
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError("LLM URL must include a valid host")
-    if host in _METADATA_HOSTNAMES:
-        raise ValueError("Blocked cloud metadata host in LLM URL")
 
     try:
         resolved = resolve_safe_llm_ips(host)
@@ -685,7 +670,7 @@ def _normalize_presets(raw_presets: Any) -> list[dict[str, str]]:
             url = validate_llm_url(raw_url)
         except ValueError:
             continue
-        name = str(p.get("name") or url or "Custom Endpoint").strip()
+        name = str(p.get("name") or url).strip()
         pid = str(p.get("id") or uuid.uuid4().hex[:8])
         if pid in seen_ids:
             pid = uuid.uuid4().hex[:8]
@@ -1108,7 +1093,6 @@ class Story:
     authors_note: str = ""
     third_person: bool = False
     character_name: str = ""
-    tags: list[str] = field(default_factory=list)
     story_cards: list[StoryCard] = field(default_factory=list)
     memories: list[MemoryItem] = field(default_factory=list)
     last_summarized_count: int = 0
@@ -1764,22 +1748,24 @@ def _restore_story_snapshot(story: Story, snap: Any) -> None:
         _sync_memory_bounds(story)
 
 
+def _push_bounded_snapshot(stack: list[dict[str, Any]], story: Story, limit: int = 25) -> list[dict[str, Any]]:
+    stack.append(_capture_story_snapshot(story))
+    return stack[-limit:]
+
+
 def push_undo_snapshot(story: Story) -> None:
-    story.undo_stack.append(_capture_story_snapshot(story))
-    story.undo_stack = story.undo_stack[-25:]
+    story.undo_stack = _push_bounded_snapshot(story.undo_stack, story)
     story.redo_stack = []
 
 
 def undo_story(story: Story) -> bool:
     if story.undo_stack:
-        story.redo_stack.append(_capture_story_snapshot(story))
-        story.redo_stack = story.redo_stack[-25:]
+        story.redo_stack = _push_bounded_snapshot(story.redo_stack, story)
         prev = story.undo_stack.pop()
         _restore_story_snapshot(story, prev)
         return True
     if story.segments and not (len(story.segments) == 1 and story.segments[0].kind == "opening"):
-        story.redo_stack.append(_capture_story_snapshot(story))
-        story.redo_stack = story.redo_stack[-25:]
+        story.redo_stack = _push_bounded_snapshot(story.redo_stack, story)
         removed = story.segments.pop()
         chronicle.rewind_for_removed_segments(story, [removed.id])
         _sync_memory_bounds(story)
@@ -1790,8 +1776,7 @@ def undo_story(story: Story) -> bool:
 def redo_story(story: Story) -> bool:
     if not story.redo_stack:
         return False
-    story.undo_stack.append(_capture_story_snapshot(story))
-    story.undo_stack = story.undo_stack[-25:]
+    story.undo_stack = _push_bounded_snapshot(story.undo_stack, story)
     nxt = story.redo_stack.pop()
     _restore_story_snapshot(story, nxt)
     return True
@@ -1957,25 +1942,43 @@ def export_adventure_zip(story: Story) -> bytes:
     return buf.getvalue()
 
 
-def _effective_plot_essentials(story: Story) -> str:
+def _effective_memory_field(story: Story, key: str, fallback: str = "") -> str:
     mem_obj = story.script_state.get("memory")
-    if isinstance(mem_obj, dict) and isinstance(mem_obj.get("context"), str) and mem_obj["context"].strip():
-        return mem_obj["context"].strip()
-    return story.plot_essentials.strip()
+    if isinstance(mem_obj, dict) and isinstance(mem_obj.get(key), str) and mem_obj[key].strip():
+        return mem_obj[key].strip()
+    return fallback.strip()
+
+
+def _effective_plot_essentials(story: Story) -> str:
+    return _effective_memory_field(story, "context", story.plot_essentials)
 
 
 def _effective_authors_note(story: Story) -> str:
-    mem_obj = story.script_state.get("memory")
-    if isinstance(mem_obj, dict) and isinstance(mem_obj.get("authorsNote"), str) and mem_obj["authorsNote"].strip():
-        return mem_obj["authorsNote"].strip()
-    return story.authors_note.strip()
+    return _effective_memory_field(story, "authorsNote", story.authors_note)
 
 
 def _effective_front_memory(story: Story) -> str:
-    mem_obj = story.script_state.get("memory")
-    if isinstance(mem_obj, dict) and isinstance(mem_obj.get("frontMemory"), str) and mem_obj["frontMemory"].strip():
-        return mem_obj["frontMemory"].strip()
-    return ""
+    return _effective_memory_field(story, "frontMemory")
+
+
+def _serialize_cards_for_script(cards: list[StoryCard]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": c.id,
+            "title": c.title,
+            "type": c.card_type,
+            "card_type": c.card_type,
+            "keys": c.keys,
+            "entry": c.entry,
+            "value": c.entry,
+            "description": c.description,
+            "is_pinned": c.is_pinned,
+            "isPinned": c.is_pinned,
+            "use_for_character_creation": c.use_for_character_creation,
+            "useForCharacterCreation": c.use_for_character_creation,
+        }
+        for c in cards
+    ]
 
 
 def _active_scripts_for_story(story: Story) -> list[dict[str, str]]:
@@ -2036,23 +2039,7 @@ def run_story_scripts(
         }
         for seg in story.segments
     ]
-    cards_payload = [
-        {
-            "id": c.id,
-            "title": c.title,
-            "type": c.card_type,
-            "card_type": c.card_type,
-            "keys": c.keys,
-            "entry": c.entry,
-            "value": c.entry,
-            "description": c.description,
-            "is_pinned": c.is_pinned,
-            "isPinned": c.is_pinned,
-            "use_for_character_creation": c.use_for_character_creation,
-            "useForCharacterCreation": c.use_for_character_creation,
-        }
-        for c in story.story_cards
-    ]
+    cards_payload = _serialize_cards_for_script(story.story_cards)
     ctx_limit = resolve_context_limit(story.settings.context_length, max_context_limit)
     info_payload: dict[str, Any] = {
         "actionCount": len(story.segments),
@@ -2103,23 +2090,7 @@ def run_story_scripts(
                 cards_payload = [c for c in res["storyCards"] if isinstance(c, dict)]
                 story.story_cards = [StoryCard.from_dict(c) for c in cards_payload]
                 if _seed_inner_self_config_card(story):
-                    cards_payload = [
-                        {
-                            "id": c.id,
-                            "title": c.title,
-                            "type": c.card_type,
-                            "card_type": c.card_type,
-                            "keys": c.keys,
-                            "entry": c.entry,
-                            "value": c.entry,
-                            "description": c.description,
-                            "is_pinned": c.is_pinned,
-                            "isPinned": c.is_pinned,
-                            "use_for_character_creation": c.use_for_character_creation,
-                            "useForCharacterCreation": c.use_for_character_creation,
-                        }
-                        for c in story.story_cards
-                    ]
+                    cards_payload = _serialize_cards_for_script(story.story_cards)
             current_text = res.get("text")
             if res.get("stop"):
                 stopped = True
@@ -3199,6 +3170,20 @@ def _tune_auto_cards_defaults(lib: str) -> str:
     return lib
 
 
+def _load_and_tune_cached_script(script_id: str) -> Script | None:
+    existing = load_script(script_id)
+    if existing is None:
+        return None
+    tuned = _tune_auto_cards_defaults(existing.library)
+    if tuned != existing.library:
+        existing.library = tuned
+        return save_script(existing)
+    return existing
+
+
+_COMMUNITY_IS_AC_IDS = frozenset({"community-inner-self", "community-inner-self-ac", "community-auto-cards"})
+
+
 def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
     """Return (and cache locally from GitHub on first use) a community AI Dungeon script."""
     norm_kind = kind.strip().lower().replace("-", "_")
@@ -3207,13 +3192,9 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
 
     if norm_kind == "inner_self" and include_ac:
         combo_id = "community-inner-self-ac"
-        existing_combo = load_script(combo_id)
-        if existing_combo is not None:
-            tuned = _tune_auto_cards_defaults(existing_combo.library)
-            if tuned != existing_combo.library:
-                existing_combo.library = tuned
-                return save_script(existing_combo)
-            return existing_combo
+        cached_combo = _load_and_tune_cached_script(combo_id)
+        if cached_combo is not None:
+            return cached_combo
         base_is = ensure_community_script("inner_self", include_ac=False)
         lib = _tune_auto_cards_defaults(base_is.library)
         if "IS_AC_ENABLED_BY_DEFAULT: false" in lib:
@@ -3237,13 +3218,9 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
         return save_script(combo)
 
     meta = COMMUNITY_SCRIPTS[norm_kind]
-    existing = load_script(meta["id"])
-    if existing is not None:
-        tuned = _tune_auto_cards_defaults(existing.library)
-        if tuned != existing.library:
-            existing.library = tuned
-            return save_script(existing)
-        return existing
+    cached = _load_and_tune_cached_script(meta["id"])
+    if cached is not None:
+        return cached
 
     raw_base = meta["raw_base"]
     hashes = meta.get("sha256") or {}
@@ -3340,18 +3317,17 @@ def reconcile_community_scripts(attached: list[dict[str, Any]]) -> list[dict[str
     if not ((has_is and has_ac) or (has_combo and (has_is or has_ac))):
         return items
 
-    community_ids = {"community-inner-self", "community-inner-self-ac", "community-auto-cards"}
     if not has_combo:
         try:
             ensure_community_script("inner_self", include_ac=True)
         except Exception:
             return items
 
-    any_enabled = any(s.get("enabled", True) for s in items if s["script_id"] in community_ids)
+    any_enabled = any(s.get("enabled", True) for s in items if s["script_id"] in _COMMUNITY_IS_AC_IDS)
     result: list[dict[str, Any]] = []
     inserted = False
     for s in items:
-        if s["script_id"] in community_ids:
+        if s["script_id"] in _COMMUNITY_IS_AC_IDS:
             if not inserted:
                 result.append({"script_id": "community-inner-self-ac", "enabled": any_enabled})
                 inserted = True
@@ -3728,18 +3704,26 @@ TAG_SYNONYMS: dict[str, str] = {
 }
 
 
+def _read_tag_library_locked() -> list[str] | None:
+    raw_text = db.get_kv(DB_PATH, "tag_library")
+    if raw_text is None:
+        return None
+    try:
+        data = json.loads(raw_text)
+        raw = data.get("tags") if isinstance(data, dict) else data
+        if isinstance(raw, list) and raw:
+            return raw
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return None
+
+
 def load_tag_library() -> list[str]:
     """Load the persistent canonical tag library, seeding from DEFAULT_TAG_LIBRARY if absent."""
     with _TAG_LIBRARY_LOCK:
-        raw_text = db.get_kv(DB_PATH, "tag_library")
-        if raw_text is not None:
-            try:
-                data = json.loads(raw_text)
-                raw = data.get("tags") if isinstance(data, dict) else data
-                if isinstance(raw, list) and raw:
-                    return normalize_scenario_tags(raw, max_tags=500)
-            except (json.JSONDecodeError, ValueError):
-                pass
+        existing = _read_tag_library_locked()
+        if existing is not None:
+            return normalize_scenario_tags(existing, max_tags=500)
         seeded = normalize_scenario_tags(DEFAULT_TAG_LIBRARY, max_tags=500)
         db.set_kv(DB_PATH, "tag_library", json.dumps({"tags": seeded}, indent=2))
         return seeded
@@ -3750,18 +3734,7 @@ def register_tags_in_library(new_tags: list[str]) -> list[str]:
     if not new_tags:
         return load_tag_library()
     with _TAG_LIBRARY_LOCK:
-        existing: list[str] = []
-        raw_text = db.get_kv(DB_PATH, "tag_library")
-        if raw_text is not None:
-            try:
-                data = json.loads(raw_text)
-                raw = data.get("tags") if isinstance(data, dict) else data
-                if isinstance(raw, list):
-                    existing = raw
-            except (json.JSONDecodeError, ValueError):
-                existing = []
-        if not existing:
-            existing = list(DEFAULT_TAG_LIBRARY)
+        existing = _read_tag_library_locked() or list(DEFAULT_TAG_LIBRARY)
         merged = normalize_scenario_tags([*existing, *new_tags], max_tags=500)
         db.set_kv(DB_PATH, "tag_library", json.dumps({"tags": merged}, indent=2))
         return merged
@@ -4257,26 +4230,20 @@ def create_story_from_scenario(
         raw_opening = ""
 
     if enable_inner_self or enable_auto_cards:
-        target_script = (
-            ensure_community_script("inner_self", include_ac=bool(enable_auto_cards))
-            if enable_inner_self
-            else ensure_community_script("auto_cards")
-        )
-        community_ids = {"community-inner-self", "community-inner-self-ac", "community-auto-cards"}
-        if enable_inner_self:
-            # Replace standalone auto-cards or base inner-self with the coordinated script
-            story_attached_scripts = [
-                s for s in story_attached_scripts if s.get("script_id") not in community_ids
-            ]
-        elif any(
+        has_enabled_is = any(
             s.get("script_id") in ("community-inner-self", "community-inner-self-ac")
             and s.get("enabled", True)
             for s in story_attached_scripts
-        ):
-            # Upgrade an already-attached Inner Self to include Auto-Cards
-            target_script = ensure_community_script("inner_self", include_ac=True)
+        )
+        want_is = enable_inner_self or (enable_auto_cards and has_enabled_is)
+        target_script = (
+            ensure_community_script("inner_self", include_ac=bool(enable_auto_cards))
+            if want_is
+            else ensure_community_script("auto_cards")
+        )
+        if want_is:
             story_attached_scripts = [
-                s for s in story_attached_scripts if s.get("script_id") not in community_ids
+                s for s in story_attached_scripts if s.get("script_id") not in _COMMUNITY_IS_AC_IDS
             ]
         if not any(s.get("script_id") == target_script.id for s in story_attached_scripts):
             if len(story_attached_scripts) < 10:
@@ -4381,12 +4348,3 @@ def create_story_from_scenario(
     )
     _seed_inner_self_config_card(story)
     return save_story(story)
-
-
-def ensure_default_story() -> Story:
-    existing = list_stories()
-    if existing:
-        loaded = load_story(existing[0]["id"])
-        if loaded is not None:
-            return loaded
-    return create_story_from_scenario("tavern")

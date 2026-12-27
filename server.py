@@ -32,7 +32,6 @@ from harness import (
     THINKING_HEADROOM,
     MemoryItem,
     Scenario,
-    Script,
     Segment,
     Story,
     StoryCard,
@@ -40,12 +39,10 @@ from harness import (
     _MESSAGE_FRAMING_TOKENS,
     _SETTINGS_LOCK,
     _effective_plot_essentials,
-    _normalize_attached_scripts,
     _normalize_builtin_script,
     _normalize_choices_tree,
     _restore_story_snapshot,
     _token_quarters,
-    build_chat_messages,
     build_context_plan,
     compute_thinking_headroom,
     CorruptStoryError,
@@ -54,7 +51,6 @@ from harness import (
     create_story_from_scenario,
     cycle_retry_variant,
     delete_scenario,
-    delete_script,
     delete_segment_by_id,
     delete_story,
     detect_attached_scripts,
@@ -139,7 +135,6 @@ _detected_llama_urls: set[str] = set()
 _discovered_models_cache: dict[str, list[str]] = {}
 _discovered_max_ctx_cache: dict[str, int] = {}
 _discovered_model_max_ctx: dict[str, dict[str, int]] = {}
-_discovered_thinking_mode_cache: dict[str, str] = {}
 _discovered_thinking_levels_cache: dict[str, list[str]] = {}
 _discovered_model_thinking_cache: dict[str, dict[str, str]] = {}
 
@@ -152,7 +147,6 @@ def _clear_llm_caches(url: str | None = None) -> None:
             _discovered_models_cache.clear()
             _discovered_max_ctx_cache.clear()
             _discovered_model_max_ctx.clear()
-            _discovered_thinking_mode_cache.clear()
             _discovered_thinking_levels_cache.clear()
             _discovered_model_thinking_cache.clear()
         else:
@@ -161,7 +155,6 @@ def _clear_llm_caches(url: str | None = None) -> None:
             _discovered_models_cache.pop(base, None)
             _discovered_max_ctx_cache.pop(base, None)
             _discovered_model_max_ctx.pop(base, None)
-            _discovered_thinking_mode_cache.pop(base, None)
             _discovered_thinking_levels_cache.pop(base, None)
             _discovered_model_thinking_cache.pop(base, None)
 
@@ -339,8 +332,15 @@ def _is_openai_reasoning_model(cfg: dict[str, Any], model_id: str) -> bool:
     return any(m in mid for m in ("o1", "o3", "o4", "gpt-5"))
 
 
-def _uses_max_completion_tokens(cfg: dict[str, Any], model_id: str) -> bool:
-    return _is_openai_reasoning_model(cfg, model_id)
+def _fetch_and_cache_models(active_url: str, api_key: str, *, timeout: float = 3.0) -> list[str]:
+    req = urllib.request.Request(
+        _v1_url(active_url, "/models"),
+        headers=_llm_headers(api_key),
+        method="GET",
+    )
+    with _safe_urlopen(req, timeout=timeout) as resp:
+        mdata = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
+    return _cache_models_payload(active_url, mdata)
 
 
 def _resolve_model_name(cfg: dict[str, Any]) -> str:
@@ -353,21 +353,28 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
     if cached:
         return cached[0]
     try:
-        req = urllib.request.Request(
-            _v1_url(url, "/models"),
-            headers=_llm_headers(str(cfg.get("api_key") or "")),
-            method="GET",
-        )
-        with _safe_urlopen(req, timeout=2.0) as resp:
-            mdata = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
-            ids = _cache_models_payload(url, mdata)
-            if ids:
-                return ids[0]
+        ids = _fetch_and_cache_models(url, str(cfg.get("api_key") or ""), timeout=2.0)
+        if ids:
+            return ids[0]
     except urllib.error.HTTPError as e:
         e.close()
     except Exception:
         pass
     return "default"
+
+
+def _normalize_effort(effort: Any, enable_thinking: bool) -> str:
+    norm = (str(effort or "") or ("medium" if enable_thinking else "off")).strip().lower()
+    if norm not in _VALID_EFFORT_LEVELS:
+        norm = "medium" if enable_thinking else "off"
+    return norm
+
+
+def _resolve_story_reasoning_effort(settings: StorySettings, cfg: dict[str, Any]) -> tuple[str, bool]:
+    active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
+    eff = _normalize_effort(settings.reasoning_effort, settings.enable_thinking)
+    eff = _resolve_supported_effort(eff, active_url, model_id=_resolve_model_name(cfg))
+    return eff, eff != "off"
 
 
 _DEFAULT_EFFORT_LEVELS: list[str] = ["off", "low", "medium", "high", "xhigh"]
@@ -443,9 +450,7 @@ def _build_chat_payload(
     exact_max_tokens: bool = False,
     reasoning_budget_tokens: int | None = None,
 ) -> dict[str, Any]:
-    effort = (reasoning_effort or ("medium" if enable_thinking else "off")).strip().lower()
-    if effort not in _VALID_EFFORT_LEVELS:
-        effort = "medium" if enable_thinking else "off"
+    effort = _normalize_effort(reasoning_effort, enable_thinking)
     thinking_on = effort != "off"
     model_id = _resolve_model_name(cfg)
     openai_reasoning = _is_openai_reasoning_model(cfg, model_id)
@@ -466,7 +471,7 @@ def _build_chat_payload(
                 available_context_tokens=available_context_tokens,
             )
         )
-        if _uses_max_completion_tokens(cfg, model_id):
+        if openai_reasoning:
             payload["max_completion_tokens"] = effective_max
         else:
             payload["max_tokens"] = effective_max
@@ -545,7 +550,6 @@ class _GenerationJob:
         self.cancel_event = threading.Event()
         self._active_sock_lock = threading.Lock()
         self._active_sock: Any = None
-        self.created_at = time.time()
         self.finished_at: float | None = None
 
     def register_socket(self, sock: Any) -> None:
@@ -812,7 +816,6 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
             break
     if found_thinking is not None:
         with _llm_cache_lock:
-            _discovered_thinking_mode_cache[base] = found_thinking
             if found_thinking == "effort" and found_levels is not None:
                 _discovered_thinking_levels_cache[base] = list(found_levels)
             else:
@@ -820,10 +823,8 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
     return found_ctx, found_thinking, found_levels
 
 
-def _probe_llama_max_context(active_url: str, api_key: str) -> int | None:
-    """Query llama.cpp /props (and fallback /slots) for the active slot context limit."""
-    ctx, _, _ = _probe_llama_props(active_url, api_key)
-    return ctx
+def _should_probe_health(parsed: urllib.parse.ParseResult, cfg: dict[str, Any]) -> bool:
+    return parsed.scheme != "https" and str(cfg.get("provider_type") or "auto") != "openai_compat"
 
 
 def _extract_model_max_context(model_obj: dict[str, Any]) -> int | None:
@@ -892,9 +893,8 @@ def get_effective_max_context() -> int | None:
     if cached is not None:
         return cached
     parsed = urllib.parse.urlparse(active_url)
-    probe_health = parsed.scheme != "https" and str(cfg.get("provider_type") or "auto") != "openai_compat"
-    if probe_health:
-        llama_ctx = _probe_llama_max_context(active_url, str(cfg.get("api_key") or ""))
+    if _should_probe_health(parsed, cfg):
+        llama_ctx = _probe_llama_props(active_url, str(cfg.get("api_key") or ""))[0]
         if llama_ctx is not None:
             return llama_ctx
     # Fallback to per-model context length discovered from /v1/models (OpenRouter, vLLM, etc.)
@@ -933,7 +933,7 @@ def check_llm_status() -> dict[str, Any]:
     }
 
     # Skip llama-server-specific /health probe for remote/explicit OpenAI-compat URLs
-    probe_health = parsed.scheme != "https" and str(cfg.get("provider_type") or "auto") != "openai_compat"
+    probe_health = _should_probe_health(parsed, cfg)
     if probe_health:
         try:
             req = urllib.request.Request(f"{active_url}/health", method="GET")
@@ -977,20 +977,13 @@ def check_llm_status() -> dict[str, Any]:
 
     # Query /v1/models (works for llama-server, Ollama, LM Studio, vLLM, OpenRouter, OpenAI, etc.)
     try:
-        req = urllib.request.Request(
-            _v1_url(active_url, "/models"),
-            headers=_llm_headers(api_key),
-            method="GET",
-        )
-        with _safe_urlopen(req, timeout=3.0) as resp:
-            mdata = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
-            models = _cache_models_payload(active_url, mdata)
-            status_info["available_models"] = models[:100]
-            if status_info["state"] == "offline":
-                status_info["state"] = "ready"
-                status_info["detail"] = "Endpoint connected"
-            if not status_info["model"] and models:
-                status_info["model"] = models[0]
+        models = _fetch_and_cache_models(active_url, api_key, timeout=3.0)
+        status_info["available_models"] = models[:100]
+        if status_info["state"] == "offline":
+            status_info["state"] = "ready"
+            status_info["detail"] = "Endpoint connected"
+        if not status_info["model"] and models:
+            status_info["model"] = models[0]
     except urllib.error.HTTPError as e:
         with e:
             if status_info["state"] == "offline":
@@ -1413,13 +1406,30 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return parsed
 
+    def _read_json_or_error(self, *, allow_list: bool = False, context: str = "_read_json_body") -> tuple[Any, bool]:
+        try:
+            return self._read_json_body(allow_list=allow_list), True
+        except _UnsupportedTransferEncodingError as e:
+            self._send_error_json(501, str(e))
+        except _PayloadTooLargeError as e:
+            self._send_error_json(413, str(e))
+        except _RequestTimeoutError:
+            self._send_error_json(408, "Request body read timed out")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send_error_json(400, "Invalid JSON body")
+        except ValueError as e:
+            self._send_error_json(400, str(e))
+        except Exception as e:
+            _log_server_error(context, e)
+            self._send_error_json(400, "Invalid JSON body")
+        return None, False
+
     def _validate_api_resource_id(self, path: str) -> bool:
         parts = [p for p in path.split("/") if p]
         if len(parts) >= 3 and parts[0] == "api" and parts[1] in ("stories", "scenarios", "scripts"):
-            if parts[2] not in ("import", "import-url", "community"):
-                if not re.fullmatch(r"[A-Za-z0-9_-]+", parts[2]):
-                    self._send_error_json(400, "Invalid id")
-                    return False
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", parts[2]):
+                self._send_error_json(400, "Invalid id")
+                return False
         return True
 
     def _send_security_headers(self, *, include_csp: bool = True) -> None:
@@ -1501,25 +1511,28 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _send_sse_headers(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self._send_security_headers()
+        self.end_headers()
+
     def _send_sse_event(self, event_name: str, data: dict[str, Any]) -> None:
         msg = f"event: {event_name}\ndata: {json.dumps(data)}\n\n".encode("utf-8")
         self.wfile.write(msg)
         self.wfile.flush()
 
-    def _stream_job_sse(self, job: _GenerationJob, after_index: int = 0) -> None:
+    def _stream_job_sse(self, job: _GenerationJob) -> None:
         sse_sem = getattr(self.server, "_sse_sem", None)
         if sse_sem is not None and not sse_sem.acquire(blocking=False):
             self._send_error_json(503, "Too many active stream connections")
             return
         try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self._send_security_headers()
-            self.end_headers()
+            self._send_sse_headers()
 
-            idx = max(0, int(after_index))
+            idx = 0
             while True:
                 batch: list[tuple[str, dict[str, Any]]] = []
                 send_keepalive = False
@@ -1666,18 +1679,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 story_id = rest[0]
                 job = _get_generation_job(story_id, include_recent_finished=True)
                 if job is not None:
-                    self._stream_job_sse(job, after_index=0)
+                    self._stream_job_sse(job)
                     return
                 story = load_story(story_id)
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self._send_security_headers()
-                self.end_headers()
+                self._send_sse_headers()
                 self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_client_dict()})
                 return
             if len(rest) == 2 and rest[1] == "chronicle":
@@ -1750,26 +1758,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             and post_parts[3] == "cards"
             and post_parts[4] == "import"
         )
-        try:
-            body = self._read_json_body(allow_list=allow_list_body)
-        except _UnsupportedTransferEncodingError as e:
-            self._send_error_json(501, str(e))
-            return
-        except _PayloadTooLargeError as e:
-            self._send_error_json(413, str(e))
-            return
-        except _RequestTimeoutError:
-            self._send_error_json(408, "Request body read timed out")
-            return
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            self._send_error_json(400, "Invalid JSON body")
-            return
-        except ValueError as e:
-            self._send_error_json(400, str(e))
-            return
-        except Exception as e:
-            _log_server_error("POST _read_json_body", e)
-            self._send_error_json(400, "Invalid JSON body")
+        body, ok_body = self._read_json_or_error(allow_list=allow_list_body, context="POST _read_json_body")
+        if not ok_body:
             return
 
         if path == "/api/llm/start":
@@ -1809,15 +1799,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             else:
                 use_key = ""
             try:
-                req = urllib.request.Request(
-                    _v1_url(probe_url, "/models"),
-                    headers=_llm_headers(use_key),
-                    method="GET",
-                )
-                with _safe_urlopen(req, timeout=4.0) as resp:
-                    mdata = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
-                    models = _cache_models_payload(probe_url, mdata)
-                    self._send_json(200, {"models": models[:100]})
+                models = _fetch_and_cache_models(probe_url, use_key, timeout=4.0)
+                self._send_json(200, {"models": models[:100]})
             except urllib.error.HTTPError as e:
                 e.close()
                 self._send_error_json(502, f"Could not fetch models from {probe_url}: HTTP {e.code}")
@@ -2168,26 +2151,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if not self._validate_api_resource_id(parsed.path):
             return
 
-        try:
-            body = self._read_json_body()
-        except _UnsupportedTransferEncodingError as e:
-            self._send_error_json(501, str(e))
-            return
-        except _PayloadTooLargeError as e:
-            self._send_error_json(413, str(e))
-            return
-        except _RequestTimeoutError:
-            self._send_error_json(408, "Request body read timed out")
-            return
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            self._send_error_json(400, "Invalid JSON body")
-            return
-        except ValueError as e:
-            self._send_error_json(400, str(e))
-            return
-        except Exception as e:
-            _log_server_error("PATCH _read_json_body", e)
-            self._send_error_json(400, "Invalid JSON body")
+        body, ok_body = self._read_json_or_error(context="PATCH _read_json_body")
+        if not ok_body:
             return
 
         if parts == ["api", "settings"]:
@@ -2302,14 +2267,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     story.tags = [str(t).strip() for t in body["tags"] if str(t).strip()]
                 if "ai_instructions" in body:
                     story.ai_instructions = str(body["ai_instructions"])
-                elif "system_prompt" in body:
-                    story.ai_instructions = str(body["system_prompt"])
                 if "story_summary" in body:
                     story.story_summary = str(body["story_summary"])
                 if "plot_essentials" in body:
                     story.plot_essentials = str(body["plot_essentials"])
-                elif "memory" in body:
-                    story.plot_essentials = str(body["memory"])
                 if "authors_note" in body:
                     story.authors_note = str(body["authors_note"])
                 if "third_person" in body:
@@ -2343,7 +2304,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         "character_name",
                         "third_person",
                         "plot_essentials",
-                        "memory",
                     )
                 ):
                     _bump_chronicle_epoch(story_id)
@@ -2407,16 +2367,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if not self._validate_api_resource_id(parsed.path):
             return
 
-        if len(parts) == 3 and parts[0] == "api" and parts[1] == "scripts":
-            script_id = parts[2]
-            with get_script_lock(script_id):
-                deleted = delete_script(script_id)
-            if not deleted:
-                self._send_error_json(404, "Script not found")
-                return
-            self._send_json(200, {"deleted": True})
-            return
-
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scenarios":
             scenario_id = parts[2]
             with get_scenario_lock(scenario_id):
@@ -2450,18 +2400,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if lock is not None and not lock.locked():
                     _story_locks.pop(story_id, None)
             self._send_json(200, {"deleted": True})
-            return
-
-        if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "memories":
-            story_id, mem_id = parts[2], parts[4]
-            with get_story_lock(story_id):
-                story = load_story(story_id)
-                if story is None:
-                    self._send_error_json(404, "Story not found")
-                    return
-                story.memories = [m for m in story.memories if m.id != mem_id]
-                save_story(story)
-            self._send_json(200, {"story": story.to_client_dict()})
             return
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "segments":
@@ -2571,32 +2509,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             "Write a concise, factual 3-5 sentence Story Summary capturing the key events, character goals, current location, and unresolved threads. Output only the summary."
         )
 
-        cfg = _active_endpoint()
-        active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
-        api_key = str(cfg.get("api_key") or "")
-        payload = _build_chat_payload(
-            cfg,
-            [
-                {"role": "system", "content": "You summarize RPG adventures concisely and accurately."},
-                {"role": "user", "content": "\n\n".join(prompt_parts)},
-            ],
-            stream=False,
-            temperature=0.3,
-            max_tokens=220,
-            enable_thinking=False,
-        )
         try:
-            req = urllib.request.Request(
-                _v1_url(active_url, "/chat/completions"),
-                data=json.dumps(payload).encode("utf-8"),
-                headers=_llm_headers(api_key),
-                method="POST",
+            summary = _call_llm_oneshot(
+                "You summarize RPG adventures concisely and accurately.",
+                "\n\n".join(prompt_parts),
+                max_tokens=220,
+                timeout=60,
             )
-            with _safe_urlopen(req, timeout=60) as resp:
-                data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
-                summary = _extract_chat_content(data)
         except urllib.error.HTTPError as e:
-            e.close()
             _log_server_error("POST summarize", e)
             self._send_error_json(503, f"Could not summarize via LLM endpoint (HTTP {e.code})")
             return
@@ -2640,6 +2560,55 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return True
         return False
 
+    @staticmethod
+    def _apply_player_input_to_story(
+        story: Story,
+        mode: str,
+        raw_text: str,
+    ) -> tuple[Segment | None, bool]:
+        formatted = format_player_text(
+            mode,
+            raw_text,
+            third_person=story.third_person,
+            character_name=story.character_name,
+        )
+        hook_res = run_story_scripts(story, "input", formatted)
+        mod_text = hook_res.get("text")
+        if hook_res.get("stop") or mod_text is None or not str(mod_text).strip():
+            save_story(story)
+            return None, bool(hook_res.get("stop"))
+        push_undo_snapshot(story)
+        seg = Segment(
+            id=uuid.uuid4().hex[:10],
+            kind=mode,
+            text=str(mod_text).strip(),
+            raw_input=raw_text.strip(),
+        )
+        story.segments.append(seg)
+        save_story(story)
+        return seg, False
+
+    def _run_story_mutator(
+        self,
+        story_id: str,
+        mutate_fn: Any,
+        result_key: str,
+    ) -> None:
+        if self._reject_if_generating(story_id):
+            return
+        with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
+            story = load_story(story_id)
+            if story is None:
+                self._send_error_json(404, "Story not found")
+                return
+            result = mutate_fn(story)
+            if result:
+                _bump_chronicle_epoch(story_id)
+                save_story(story)
+        self._send_json(200, {result_key: result, "story": story.to_client_dict()})
+
     def _handle_append(self, story_id: str, body: dict[str, Any]) -> None:
         if self._reject_if_generating(story_id):
             return
@@ -2660,85 +2629,28 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(404, "Story not found")
                 return
             self._dismiss_prior_script_message(story)
-            formatted = format_player_text(
-                mode,
-                raw_text,
-                third_person=story.third_person,
-                character_name=story.character_name,
-            )
-            hook_res = run_story_scripts(story, "input", formatted)
-            mod_text = hook_res.get("text")
-            if hook_res.get("stop") or mod_text is None or not str(mod_text).strip():
-                save_story(story)
+            seg, was_stopped = self._apply_player_input_to_story(story, mode, raw_text)
+            if seg is None:
                 self._send_json(
                     200,
                     {
-                        "stopped": bool(hook_res.get("stop")),
+                        "stopped": was_stopped,
                         "segment": None,
                         "story": story.to_client_dict(),
                     },
                 )
                 return
 
-            seg = Segment(
-                id=uuid.uuid4().hex[:10],
-                kind=mode,
-                text=str(mod_text).strip(),
-                raw_input=raw_text.strip(),
-            )
-            push_undo_snapshot(story)
-            story.segments.append(seg)
-            save_story(story)
-
         self._send_json(200, {"segment": seg.__dict__, "story": story.to_client_dict()})
 
     def _handle_undo(self, story_id: str) -> None:
-        if self._reject_if_generating(story_id):
-            return
-        with get_story_lock(story_id):
-            if self._reject_if_generating(story_id):
-                return
-            story = load_story(story_id)
-            if story is None:
-                self._send_error_json(404, "Story not found")
-                return
-            changed = undo_story(story)
-            if changed:
-                _bump_chronicle_epoch(story_id)
-                save_story(story)
-        self._send_json(200, {"undone": changed, "story": story.to_client_dict()})
+        self._run_story_mutator(story_id, undo_story, "undone")
 
     def _handle_redo(self, story_id: str) -> None:
-        if self._reject_if_generating(story_id):
-            return
-        with get_story_lock(story_id):
-            if self._reject_if_generating(story_id):
-                return
-            story = load_story(story_id)
-            if story is None:
-                self._send_error_json(404, "Story not found")
-                return
-            changed = redo_story(story)
-            if changed:
-                _bump_chronicle_epoch(story_id)
-                save_story(story)
-        self._send_json(200, {"redone": changed, "story": story.to_client_dict()})
+        self._run_story_mutator(story_id, redo_story, "redone")
 
     def _handle_erase_last(self, story_id: str) -> None:
-        if self._reject_if_generating(story_id):
-            return
-        with get_story_lock(story_id):
-            if self._reject_if_generating(story_id):
-                return
-            story = load_story(story_id)
-            if story is None:
-                self._send_error_json(404, "Story not found")
-                return
-            erased = erase_last_segment(story)
-            if erased:
-                _bump_chronicle_epoch(story_id)
-                save_story(story)
-        self._send_json(200, {"erased": erased, "story": story.to_client_dict()})
+        self._run_story_mutator(story_id, erase_last_segment, "erased")
 
     def _handle_retry_cycle(
         self,
@@ -2746,20 +2658,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         direction: int = 1,
         variant_idx: int | None = None,
     ) -> None:
-        if self._reject_if_generating(story_id):
-            return
-        with get_story_lock(story_id):
-            if self._reject_if_generating(story_id):
-                return
-            story = load_story(story_id)
-            if story is None:
-                self._send_error_json(404, "Story not found")
-                return
-            changed = cycle_retry_variant(story, direction, variant_idx=variant_idx)
-            if changed:
-                _bump_chronicle_epoch(story_id)
-                save_story(story)
-        self._send_json(200, {"changed": changed, "story": story.to_client_dict()})
+        self._run_story_mutator(
+            story_id,
+            lambda s: cycle_retry_variant(s, direction, variant_idx=variant_idx),
+            "changed",
+        )
 
     def _handle_generate_story_card(self, story_id: str, body: dict[str, Any]) -> None:
         story = load_story(story_id)
@@ -2809,36 +2712,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"entry": entry})
 
     def _handle_erase_to_here(self, story_id: str, seg_id: str) -> None:
-        if self._reject_if_generating(story_id):
-            return
-        with get_story_lock(story_id):
-            if self._reject_if_generating(story_id):
-                return
-            story = load_story(story_id)
-            if story is None:
-                self._send_error_json(404, "Story not found")
-                return
-            erased = erase_to_here(story, seg_id)
-            if erased > 0:
-                _bump_chronicle_epoch(story_id)
-                save_story(story)
-        self._send_json(200, {"erased": erased, "story": story.to_client_dict()})
+        self._run_story_mutator(story_id, lambda s: erase_to_here(s, seg_id), "erased")
 
     def _handle_rewind_to_cursor(self, story_id: str, seg_id: str, text_before: str) -> None:
-        if self._reject_if_generating(story_id):
-            return
-        with get_story_lock(story_id):
-            if self._reject_if_generating(story_id):
-                return
-            story = load_story(story_id)
-            if story is None:
-                self._send_error_json(404, "Story not found")
-                return
-            rewound = rewind_to_cursor(story, seg_id, text_before)
-            if rewound > 0:
-                _bump_chronicle_epoch(story_id)
-                save_story(story)
-        self._send_json(200, {"rewound": rewound, "story": story.to_client_dict()})
+        self._run_story_mutator(
+            story_id,
+            lambda s: rewind_to_cursor(s, seg_id, text_before),
+            "rewound",
+        )
 
     def _handle_generate_stream(self, story_id: str, body: dict[str, Any]) -> None:
         job, conflict = _reserve_generation_job_for_stream(story_id)
@@ -2885,27 +2766,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                             mod_guide = hook_res.get("text")
                             guide_text = (raw_text if mod_guide is None else str(mod_guide)).strip()
                     else:
-                        formatted = format_player_text(
-                            str(mode),
-                            raw_text,
-                            third_person=story.third_person,
-                            character_name=story.character_name,
-                        )
-                        hook_res = run_story_scripts(story, "input", formatted)
-                        mod_text = hook_res.get("text")
-                        if hook_res.get("stop") or mod_text is None or not str(mod_text).strip():
+                        user_seg, _ = self._apply_player_input_to_story(story, str(mode), raw_text)
+                        if user_seg is None:
                             input_stopped = True
-                            save_story(story)
-                        else:
-                            push_undo_snapshot(story)
-                            user_seg = Segment(
-                                id=uuid.uuid4().hex[:10],
-                                kind=str(mode),
-                                text=str(mod_text).strip(),
-                                raw_input=raw_text.strip(),
-                            )
-                            story.segments.append(user_seg)
-                            save_story(story)
                 elif retry and story.segments and story.segments[-1].kind == "ai":
                     push_undo_snapshot(story)
                     _bump_chronicle_epoch(story_id)
@@ -2927,18 +2790,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 settings = story.settings
                 if not input_stopped:
                     max_ctx = get_effective_max_context()
-                    cfg_for_plan = _active_endpoint()
-                    active_url_for_plan = str(cfg_for_plan.get("llm_url") or LLM_URL).rstrip("/")
-                    eff_for_plan = (
-                        story.settings.reasoning_effort
-                        or ("medium" if story.settings.enable_thinking else "off")
-                    ).strip().lower()
-                    if eff_for_plan not in _VALID_EFFORT_LEVELS:
-                        eff_for_plan = "medium" if story.settings.enable_thinking else "off"
-                    eff_for_plan = _resolve_supported_effort(
-                        eff_for_plan,
-                        active_url_for_plan,
-                        model_id=_resolve_model_name(cfg_for_plan),
+                    eff_for_plan, thinking_for_plan = _resolve_story_reasoning_effort(
+                        story.settings, _active_endpoint()
                     )
                     plan = build_context_plan(
                         story,
@@ -2948,7 +2801,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         retry_instructions=retry_instructions,
                         previous_draft=previous_draft,
                         max_context_limit=max_ctx,
-                        thinking_active=(eff_for_plan != "off"),
+                        thinking_active=thinking_for_plan,
                         reasoning_effort_override=eff_for_plan,
                     )
                     context_stopped = bool(plan.get("script_stop"))
@@ -2977,11 +2830,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
             if input_stopped or context_stopped:
                 _release_generation_job(story_id, job)
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
+                self._send_sse_headers()
                 if user_seg is not None:
                     self._send_sse_event("user_segment", {"segment": user_seg.__dict__})
                 self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_client_dict()})
@@ -3016,7 +2865,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not started:
                 _release_generation_job(story_id, job)
 
-        self._stream_job_sse(job, after_index=0)
+        self._stream_job_sse(job)
 
 
 def _run_generation_job(
@@ -3063,11 +2912,7 @@ def _run_generation_job(
         api_key = str(cfg.get("api_key") or "")
         chat_url = _v1_url(active_url, "/chat/completions")
 
-        effort = (settings.reasoning_effort or ("medium" if settings.enable_thinking else "off")).strip().lower()
-        if effort not in _VALID_EFFORT_LEVELS:
-            effort = "medium" if settings.enable_thinking else "off"
-        effort = _resolve_supported_effort(effort, active_url, model_id=_resolve_model_name(cfg))
-        thinking_on = effort != "off"
+        effort, thinking_on = _resolve_story_reasoning_effort(settings, cfg)
 
         is_continue = (
             user_seg is None
@@ -3317,6 +3162,11 @@ def _run_generation_job(
                 job.clear_socket()
                 _thread_generation_job.job = None
 
+        def _available_ctx() -> tuple[int, int]:
+            c_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
+            p_est = sum(estimate_tokens(str(m.get("content") or "")) + _MESSAGE_FRAMING_TOKENS for m in messages)
+            return c_limit, max(settings.max_tokens, c_limit - p_est)
+
         if replaced_wholesale:
             # Wholesale script turns (e.g., Auto-Cards card/memory generation) use a separate/unlimited budget (#11)
             payload = _build_chat_payload(
@@ -3342,9 +3192,7 @@ def _run_generation_job(
         elif thinking_on:
             # Single-turn generation keeps token-0 reasoning_effort constant for KV prompt caching
             # while enforcing Thinking Limit (reasoning_budget_tokens) and Response Length independently.
-            ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
-            prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + _MESSAGE_FRAMING_TOKENS for m in messages)
-            available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
+            ctx_limit, available_ctx = _available_ctx()
             upstream_max_tokens = _effective_upstream_max_tokens(
                 settings.max_tokens,
                 effort,
@@ -3378,9 +3226,7 @@ def _run_generation_job(
             # while still enforcing a bounded upstream safety cap even on llama.cpp (#81).
             upstream_prefix_max = settings.script_max_tokens
             if upstream_prefix_max is None:
-                ctx_limit = resolve_context_limit(settings.context_length, get_effective_max_context())
-                prompt_tokens_est = sum(estimate_tokens(str(m.get("content") or "")) + _MESSAGE_FRAMING_TOKENS for m in messages)
-                available_ctx = max(settings.max_tokens, ctx_limit - prompt_tokens_est)
+                ctx_limit, available_ctx = _available_ctx()
                 upstream_prefix_max = _effective_upstream_max_tokens(
                     settings.max_tokens,
                     "medium",
@@ -3690,8 +3536,7 @@ def _format_scenario_cards_text(cards: list[Any]) -> list[str]:
         if keys:
             header += f" (keys: {keys})"
         body_parts = [p for p in (entry.strip(), desc.strip()) if p]
-        if header or body_parts:
-            lines.append(f"- {header}" + (f": {' | '.join(body_parts)}" if body_parts else ""))
+        lines.append(f"- {header}" + (f": {' | '.join(body_parts)}" if body_parts else ""))
     return lines
 
 
@@ -4380,7 +4225,6 @@ def main() -> None:
         server_allowed_hosts.add(ts_dns.strip().lower().rstrip("."))
 
     servers: list[ThreadingHTTPServer] = []
-    threads: list[threading.Thread] = []
     for host in bind_hosts:
         srv = RPGHTTPServer((host, APP_PORT), RPGRequestHandler)
         srv.allowed_hosts = set(server_allowed_hosts)
@@ -4399,9 +4243,7 @@ def main() -> None:
     print(f"Expecting llama-server at {LLM_URL}", flush=True)
 
     for srv in servers[1:]:
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        threads.append(t)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
 
     def _handle_sigterm(_signum, _frame) -> None:
         raise KeyboardInterrupt()

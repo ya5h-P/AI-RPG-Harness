@@ -1101,11 +1101,8 @@ class TestChronicleServerIntegration(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = TemporaryDirectory()
         self.orig_data_dir, self.orig_db_path = harness.DATA_DIR, harness.DB_PATH
-        self.orig_scenarios, self.orig_stories = harness.SCENARIOS_DIR, harness.STORIES_DIR
         harness.DATA_DIR = Path(self.tmp.name)
         harness.DB_PATH = harness.DATA_DIR / "ai_dungeon.db"
-        harness.SCENARIOS_DIR = harness.DATA_DIR / "scenarios"
-        harness.STORIES_DIR = harness.DATA_DIR / "stories"
         harness.db.reset_init_cache(harness.DB_PATH)
         self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
         self.port = self.httpd.server_address[1]
@@ -1130,7 +1127,6 @@ class TestChronicleServerIntegration(unittest.TestCase):
             server._story_locks.clear()
         harness.db.reset_init_cache(harness.DB_PATH)
         harness.DATA_DIR, harness.DB_PATH = self.orig_data_dir, self.orig_db_path
-        harness.SCENARIOS_DIR, harness.STORIES_DIR = self.orig_scenarios, self.orig_stories
         self.tmp.cleanup()
 
     def _req(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:

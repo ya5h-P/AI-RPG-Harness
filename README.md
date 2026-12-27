@@ -239,7 +239,7 @@ Everything runs on **Python's standard library** (`ThreadingHTTPServer` + `sqlit
 | **URL Importer** | `aidungeon_importer.mjs` | Optional headless-Firefox Playwright GraphQL interceptor for `play.aidungeon.com` (`65s` default budget). |
 | **Frontend SPA** | `static/index.html`, `static/style.css`, `static/app.js` | Zero-build UI with SSE streaming, inline editor + `↶ Rewind`, Chronicle drawer, swipe retry carousel, and debounced auto-save. |
 
-**Bundled & local data:** `scenarios/` (`tavern.json`, `station.json`) and `tag_library.json` seed fresh installs. Runtime data stays gitignored under `data/` (`ai_dungeon.db`, `scripts/`, `logs/`).
+**Bundled & local data:** `scenarios/` (`tavern.json`, `station.json`) seeds fresh installs (default tags are built into `harness.py`). Runtime data stays gitignored under `data/` (`ai_dungeon.db`, `scripts/`, `logs/`).
 
 </details>
 
