@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ CREATE INDEX IF NOT EXISTS idx_scenarios_name_lower ON scenarios(LOWER(name));
 
 CREATE TABLE IF NOT EXISTS stories (
     id TEXT PRIMARY KEY,
+    scenario_id TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT 'Untitled Adventure',
     segment_count INTEGER NOT NULL DEFAULT 0,
     preview TEXT NOT NULL DEFAULT '',
@@ -100,6 +102,26 @@ def _migrate_db(conn: sqlite3.Connection) -> None:
     if sc_updates:
         conn.executemany("UPDATE scenarios SET summary = ? WHERE id = ?", sc_updates)
 
+    st_cols = {r[1] for r in conn.execute("PRAGMA table_info(stories)").fetchall()}
+    if "scenario_id" not in st_cols:
+        conn.execute("ALTER TABLE stories ADD COLUMN scenario_id TEXT NOT NULL DEFAULT ''")
+        all_st = conn.execute("SELECT id, data FROM stories").fetchall()
+        sc_id_updates: list[tuple[str, str]] = []
+        for row in all_st:
+            try:
+                parsed = json.loads(row["data"])
+                if isinstance(parsed, dict):
+                    sid = str(parsed.get("scenario_id") or "")
+                    if sid:
+                        sc_id_updates.append((sid, row["id"]))
+            except (json.JSONDecodeError, TypeError, ValueError):
+                continue
+        if sc_id_updates:
+            conn.executemany("UPDATE stories SET scenario_id = ? WHERE id = ?", sc_id_updates)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_stories_scenario_updated ON stories(scenario_id, updated_at DESC)"
+    )
+
     pending_st = conn.execute(
         "SELECT s.id, s.data FROM stories s "
         "LEFT JOIN story_history h ON h.story_id = s.id "
@@ -153,25 +175,25 @@ def _harden_db_permissions(db_path: Path) -> None:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        try:
-            os.chmod(db_path.parent, 0o700)
-        except OSError:
-            pass
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = str(db_path.resolve())
     conn = sqlite3.connect(key, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA journal_mode = WAL")
-    if key not in _INITIALIZED or not db_path.exists():
-        with _INIT_LOCK:
-            conn.executescript(_SCHEMA_SQL)
-            _migrate_db(conn)
-            conn.commit()
-            _harden_db_permissions(db_path)
-            _INITIALIZED.add(key)
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 10000")
+        if key not in _INITIALIZED or not db_path.exists():
+            with _INIT_LOCK:
+                if key not in _INITIALIZED or not db_path.exists():
+                    conn.execute("PRAGMA journal_mode = WAL")
+                    conn.executescript(_SCHEMA_SQL)
+                    _migrate_db(conn)
+                    conn.commit()
+                    _harden_db_permissions(db_path)
+                    _INITIALIZED.add(key)
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def reset_init_cache(db_path: Path | None = None) -> None:
@@ -244,8 +266,12 @@ def load_scenario_row(db_path: Path, scenario_id: str) -> dict[str, Any] | None:
             return None
         parsed = json.loads(row["data"])
         return parsed if isinstance(parsed, dict) else None
-    except (sqlite3.Error, json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError) as e:
+        print(f"[db] corrupt scenario JSON for {scenario_id}: {e}", file=sys.stderr)
         return None
+    except sqlite3.Error as e:
+        print(f"[db] sqlite error loading scenario {scenario_id}: {e}", file=sys.stderr)
+        raise
     finally:
         conn.close()
 
@@ -290,7 +316,7 @@ def list_scenario_summaries(db_path: Path) -> list[dict[str, Any]]:
                 CASE WHEN s.summary = '' THEN s.data ELSE NULL END AS raw_data,
                 MAX(st.updated_at) AS last_played_at
             FROM scenarios s
-            LEFT JOIN stories st ON json_extract(st.data, '$.scenario_id') = s.id
+            LEFT JOIN stories st ON st.scenario_id = s.id AND st.scenario_id != ''
             GROUP BY s.id
             ORDER BY s.updated_at DESC
             """
@@ -342,12 +368,14 @@ def save_story_row(db_path: Path, data: dict[str, Any]) -> None:
     undo_list = undo_stack if isinstance(undo_stack, list) else []
     redo_list = redo_stack if isinstance(redo_stack, list) else []
     story_id = str(payload["id"])
+    scenario_id = str(payload.get("scenario_id") or "")
     conn = _connect(db_path)
     try:
         conn.execute(
-            "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) "
-            "VALUES (?, ?, ?, ?, ?, ?) "
+            "INSERT INTO stories (id, scenario_id, title, segment_count, preview, updated_at, data) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET "
+            "scenario_id = excluded.scenario_id, "
             "title = excluded.title, "
             "segment_count = excluded.segment_count, "
             "preview = excluded.preview, "
@@ -355,6 +383,7 @@ def save_story_row(db_path: Path, data: dict[str, Any]) -> None:
             "data = excluded.data",
             (
                 story_id,
+                scenario_id,
                 str(payload.get("title") or "Untitled Adventure"),
                 len(segments),
                 preview,
@@ -405,8 +434,12 @@ def load_story_row(db_path: Path, story_id: str) -> dict[str, Any] | None:
             except (json.JSONDecodeError, TypeError):
                 parsed["redo_stack"] = []
         return parsed
-    except (sqlite3.Error, json.JSONDecodeError, TypeError):
+    except (json.JSONDecodeError, TypeError) as e:
+        print(f"[db] corrupt story JSON for {story_id}: {e}", file=sys.stderr)
         return None
+    except sqlite3.Error as e:
+        print(f"[db] sqlite error loading story {story_id}: {e}", file=sys.stderr)
+        raise
     finally:
         conn.close()
 

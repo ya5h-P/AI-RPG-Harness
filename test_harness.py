@@ -6045,5 +6045,369 @@ class TestMediumBatch3(unittest.TestCase):
             tmp.cleanup()
 
 
+class TestBackendIssues93To98(_IsolatedStateMixin):
+    def setUp(self):
+        super().setUp()
+        self.orig_auto_tag = server._auto_tag_imported_scenario
+        server._auto_tag_imported_scenario = lambda sc: sc
+        self.httpd, self.port, self.thread = _start_http_server(server.RPGRequestHandler)
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2.0)
+        server._auto_tag_imported_scenario = self.orig_auto_tag
+        super().tearDown()
+
+    def _req(self, method: str, path: str, body=None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=data,
+            headers=headers,
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_93_memory_maintenance_discards_stale_writes_on_epoch_or_toggle(self):
+        # 1. Epoch bump (undo/erase) during in-flight Memory Bank compression discards write
+        segs = [
+            harness.Segment(id=f"s{i}", kind="ai" if i % 2 else "do", text=f"Event number {i}.")
+            for i in range(15)
+        ]
+        st = harness.Story(
+            id="mem_race_1",
+            title="Race 1",
+            segments=segs,
+            story_summary="Original summary",
+            settings=harness.StorySettings(memory_bank_enabled=True, auto_summarize=True),
+        )
+        harness.save_story(st)
+
+        def _fake_oneshot_epoch(sys_p, user_p, max_tokens=200, timeout=60):
+            # Simulate user erasing/undoing segments mid-flight
+            with server.get_story_lock(st.id):
+                cur = harness.load_story(st.id)
+                cur.segments = cur.segments[:4]
+                harness.save_story(cur)
+                server._bump_chronicle_epoch(st.id)
+            return "Stale memory from erased branch"
+
+        with mock.patch.object(server, "_call_llm_oneshot", side_effect=_fake_oneshot_epoch):
+            server._run_memory_maintenance_once(st.id)
+
+        after = harness.load_story(st.id)
+        self.assertEqual(len(after.memories), 0)
+        self.assertEqual(after.last_memory_bank_count, 0)
+        self.assertEqual(after.story_summary, "Original summary")
+
+        # 2. Disabling auto_summarize or editing story_summary mid-flight discards summary overwrite
+        st2 = harness.Story(
+            id="mem_race_2",
+            title="Race 2",
+            segments=[
+                harness.Segment(id=f"t{i}", kind="ai", text=f"Turn {i} happened.")
+                for i in range(15)
+            ],
+            story_summary="User initial summary",
+            settings=harness.StorySettings(memory_bank_enabled=False, auto_summarize=True),
+        )
+        harness.save_story(st2)
+
+        def _fake_oneshot_disable(sys_p, user_p, max_tokens=200, timeout=60):
+            with server.get_story_lock(st2.id):
+                cur = harness.load_story(st2.id)
+                cur.settings.auto_summarize = False
+                harness.save_story(cur)
+            return "Stale auto summary"
+
+        with mock.patch.object(server, "_call_llm_oneshot", side_effect=_fake_oneshot_disable):
+            server._run_memory_maintenance_once(st2.id)
+
+        after2 = harness.load_story(st2.id)
+        self.assertEqual(after2.story_summary, "User initial summary")
+        self.assertEqual(after2.last_summarized_count, 0)
+
+        # 3. Manual edit to story_summary mid-flight is preserved
+        st2.settings.auto_summarize = True
+        harness.save_story(st2)
+
+        def _fake_oneshot_manual_edit(sys_p, user_p, max_tokens=200, timeout=60):
+            with server.get_story_lock(st2.id):
+                cur = harness.load_story(st2.id)
+                cur.story_summary = "User hand-edited summary"
+                harness.save_story(cur)
+            return "Stale overwrite summary"
+
+        with mock.patch.object(server, "_call_llm_oneshot", side_effect=_fake_oneshot_manual_edit):
+            server._run_memory_maintenance_once(st2.id)
+
+        after3 = harness.load_story(st2.id)
+        self.assertEqual(after3.story_summary, "User hand-edited summary")
+        self.assertEqual(after3.last_summarized_count, 0)
+
+    def test_94_aidungeon_importer_validation_and_cleanup(self):
+        script_path = Path(__file__).resolve().parent / "aidungeon_importer.mjs"
+        src = script_path.read_text(encoding="utf-8")
+        # Ensure process.exit(1) is not called inside the try block after browser launch
+        try_body = src.split("try {", 1)[1].split("} finally {", 1)[0]
+        self.assertNotIn("process.exit(", try_body)
+
+        node_code = (
+            f"import {{ extractShortId, isAidungeonGraphqlUrl, isBlockedRequestUrl }} from {json.dumps(script_path.as_uri())};\n"
+            "const out = {\n"
+            "  goodId: extractShortId('AbCd1234'),\n"
+            "  goodUrl: extractShortId('https://play.aidungeon.com/scenario/AbCd1234/test-title'),\n"
+            "  badSubdomain: extractShortId('https://evil.aidungeon.com/scenario/AbCd1234/test'),\n"
+            "  badShortId: extractShortId('https://play.aidungeon.com/scenario/abc/test'),\n"
+            "  gqlHttps: isAidungeonGraphqlUrl('https://api.aidungeon.com/graphql'),\n"
+            "  gqlHttp: isAidungeonGraphqlUrl('http://api.aidungeon.com/graphql'),\n"
+            "  blkLoop: isBlockedRequestUrl('http://127.0.0.1:7860/api/stories'),\n"
+            "  blkMeta: isBlockedRequestUrl('http://169.254.169.254/latest/meta-data'),\n"
+            "  blkRfc1918: isBlockedRequestUrl('http://10.0.0.5/internal'),\n"
+            "  blkIpv6: isBlockedRequestUrl('http://[::1]:8080/'),\n"
+            "  blkFile: isBlockedRequestUrl('file:///etc/passwd'),\n"
+            "  allowPub: isBlockedRequestUrl('https://play.aidungeon.com/scenario/AbCd1234/play'),\n"
+            "  allowData: isBlockedRequestUrl('data:text/plain,ok'),\n"
+            "};\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_code],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        res = json.loads(proc.stdout)
+        self.assertEqual(res["goodId"], "AbCd1234")
+        self.assertEqual(res["goodUrl"], "AbCd1234")
+        self.assertEqual(res["badSubdomain"], "")
+        self.assertEqual(res["badShortId"], "")
+        self.assertTrue(res["gqlHttps"])
+        self.assertFalse(res["gqlHttp"])
+        self.assertTrue(res["blkLoop"])
+        self.assertTrue(res["blkMeta"])
+        self.assertTrue(res["blkRfc1918"])
+        self.assertTrue(res["blkIpv6"])
+        self.assertTrue(res["blkFile"])
+        self.assertFalse(res["allowPub"])
+        self.assertFalse(res["allowData"])
+
+    def test_95_raw_json_array_story_card_import(self):
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+        story_id = created["story"]["id"]
+        raw_cards = [
+            {"title": "Lyra", "keys": "Lyra, bard", "entry": "Lyra plays a silver lute.", "type": "character"}
+        ]
+        status, data = self._req("POST", f"/api/stories/{story_id}/cards/import", raw_cards)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["stats"]["imported"], 1)
+        titles = [c["title"] for c in data["story"]["story_cards"]]
+        self.assertIn("Lyra", titles)
+
+        # Other POST endpoints still reject raw JSON arrays with 400
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._req("POST", "/api/scenarios", [{"name": "NotAnObject"}])
+        self.assertEqual(cm.exception.code, 400)
+        cm.exception.close()
+
+    def test_96_db_corrupt_json_resilience_migration_wal_and_errors(self):
+        import sqlite3
+        import db as db_mod
+
+        db_path = Path(self.tmp.name) / "test96" / "legacy.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Create a legacy DB without stories.scenario_id, containing 1 valid story + 1 corrupt story
+        raw_conn = sqlite3.connect(str(db_path))
+        raw_conn.executescript(
+            """
+            CREATE TABLE scenarios (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                scenario_type TEXT NOT NULL DEFAULT 'story',
+                created_at REAL NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                data TEXT NOT NULL
+            );
+            CREATE TABLE stories (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT 'Untitled Adventure',
+                segment_count INTEGER NOT NULL DEFAULT 0,
+                preview TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL DEFAULT 0,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE story_history (
+                story_id TEXT PRIMARY KEY,
+                undo_stack TEXT NOT NULL DEFAULT '[]',
+                redo_stack TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            """
+        )
+        sc_data = {"id": "sc1", "name": "Legacy Quest", "opening": "Start", "created_at": 1.0, "updated_at": 10.0}
+        raw_conn.execute(
+            "INSERT INTO scenarios (id, name, scenario_type, created_at, updated_at, summary, data) VALUES (?, ?, 'story', 1, 10, '', ?)",
+            ("sc1", "Legacy Quest", json.dumps(sc_data)),
+        )
+        raw_conn.execute(
+            "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, 1, 'hi', 55.0, ?)",
+            ("st_ok", "Valid", json.dumps({"id": "st_ok", "scenario_id": "sc1", "title": "Valid", "updated_at": 55.0})),
+        )
+        raw_conn.execute(
+            "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, 1, 'bad', 99.0, ?)",
+            ("st_bad", "Corrupt", "{not valid json"),
+        )
+        raw_conn.commit()
+        raw_conn.close()
+
+        db_mod.reset_init_cache(db_path)
+        summaries = db_mod.list_scenario_summaries(db_path)
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["id"], "sc1")
+        self.assertEqual(summaries[0]["last_played_at"], 55.0)
+
+        # 2. Verify busy_timeout == 10000 and WAL mode + single init cache
+        conn = db_mod._connect(db_path)
+        try:
+            self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 10000)
+            self.assertEqual(str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(stories)").fetchall()}
+            self.assertIn("scenario_id", cols)
+        finally:
+            conn.close()
+
+        # Corrupt JSON returns None, while sqlite3.OperationalError propagates (does not fake 404)
+        self.assertIsNone(db_mod.load_story_row(db_path, "st_bad"))
+
+        class _BrokenConn:
+            def execute(self, *a, **kw):
+                raise sqlite3.OperationalError("database is locked")
+            def close(self):
+                pass
+
+        with mock.patch.object(db_mod, "_connect", return_value=_BrokenConn()):
+            with self.assertRaises(sqlite3.OperationalError):
+                db_mod.load_story_row(db_path, "st_ok")
+            with self.assertRaises(sqlite3.OperationalError):
+                db_mod.load_scenario_row(db_path, "sc1")
+
+        # 3. Concurrent read/write stress under busy_timeout
+        errors: list[Exception] = []
+
+        def _writer(idx: int):
+            try:
+                for j in range(10):
+                    db_mod.save_story_row(
+                        db_path,
+                        {"id": f"w_{idx}_{j}", "scenario_id": "sc1", "title": f"T{idx}-{j}", "updated_at": float(100 + idx * 10 + j), "segments": []},
+                    )
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        db_mod.reset_init_cache(db_path)
+
+    def test_97_server_reliability_fixes(self):
+        # 1. Non-ASCII title export produces valid ASCII Content-Disposition without UnicodeEncodeError
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern"})
+        story_id = created["story"]["id"]
+        self._req("PATCH", f"/api/stories/{story_id}", {"title": "東京の冒険 — Café"})
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/stories/{story_id}/export", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            cd = resp.headers.get("Content-Disposition", "")
+            cd.encode("latin-1")
+            self.assertIn("filename=", cd)
+            self.assertIn("filename*=UTF-8''", cd)
+            self.assertTrue(resp.read().startswith(b"PK"))
+
+        # 2. Blank /summarize response returns 502 and does NOT clobber existing story_summary
+        self._req("PATCH", f"/api/stories/{story_id}", {"story_summary": "Keep this summary."})
+        with MockLLMServer(chat_responder=lambda body, headers, idx: (200, {"choices": [{"message": {"content": "   "}}]})) as llm:
+            orig_url = server.LLM_URL
+            server.LLM_URL = llm.url
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    self._req("POST", f"/api/stories/{story_id}/summarize", {})
+                self.assertEqual(cm.exception.code, 502)
+                cm.exception.close()
+            finally:
+                server.LLM_URL = orig_url
+        _, st_after = self._req("GET", f"/api/stories/{story_id}")
+        self.assertEqual(st_after["story"]["story_summary"], "Keep this summary.")
+
+        # 3. _extract_chat_content handles malformed upstream JSON shapes safely
+        self.assertEqual(server._extract_chat_content(["not", "a", "dict"]), "")
+        self.assertEqual(server._extract_chat_content({"choices": [None]}), "")
+        self.assertEqual(server._extract_chat_content({"choices": [{"message": None}]}), "")
+        self.assertEqual(server._extract_chat_content({"choices": [{"message": {"content": 123}}]}), "")
+        self.assertEqual(server._extract_chat_content({"choices": [{"message": {"content": " ok "}}]}), "ok")
+
+        # 4. Static path with %00 returns 404 (not 500)
+        with self.assertRaises(urllib.error.HTTPError) as cm_null:
+            urllib.request.urlopen(f"http://127.0.0.1:{self.port}/index.html%00.txt", timeout=5)
+        self.assertEqual(cm_null.exception.code, 404)
+        cm_null.exception.close()
+
+        # 5. Scenario import catching ValueError returns 400 (not 500)
+        with mock.patch.object(server, "import_aidungeon_json", side_effect=ValueError("bad scenario payload")):
+            with self.assertRaises(urllib.error.HTTPError) as cm_imp:
+                self._req("POST", "/api/scenarios/import", {"title": "Broken"})
+            self.assertEqual(cm_imp.exception.code, 400)
+            cm_imp.exception.close()
+
+        # 6. Thinking levels cache cleared when switching from effort to toggle/none
+        with server._llm_cache_lock:
+            server._discovered_thinking_levels_cache["http://127.0.0.1:8080"] = ["low", "high"]
+        with MockLLMServer(models=["plain-model"]) as llm:
+            orig_url = server.LLM_URL
+            server.LLM_URL = llm.url
+            with server._llm_cache_lock:
+                server._discovered_thinking_levels_cache[llm.url.rstrip("/")] = ["low", "high"]
+            try:
+                info = server.check_llm_status()
+                self.assertEqual(info["thinking_mode"], "none")
+                with server._llm_cache_lock:
+                    self.assertNotIn(llm.url.rstrip("/"), server._discovered_thinking_levels_cache)
+            finally:
+                server.LLM_URL = orig_url
+
+        # 7. DELETE /api/stories/<id> cleans up _chronicle_epochs[story_id]
+        server._bump_chronicle_epoch(story_id)
+        with server._chronicle_lock:
+            self.assertIn(story_id, server._chronicle_epochs)
+        self._req("DELETE", f"/api/stories/{story_id}")
+        with server._chronicle_lock:
+            self.assertNotIn(story_id, server._chronicle_epochs)
+
+    def test_98_start_sh_syntax_and_pid_guard(self):
+        script_path = Path(__file__).resolve().parent / "start.sh"
+        subprocess.run(["bash", "-n", str(script_path)], check=True, timeout=10)
+        # Verify _is_our_server_pid rejects a non-server process (sleep)
+        sleeper = subprocess.Popen(["sleep", "30"])
+        try:
+            check_cmd = (
+                f"ROOT={json.dumps(str(script_path.parent))}; "
+                "source <(sed -n '/^_is_our_server_pid()/,/^}/p' " + json.dumps(str(script_path)) + "); "
+                f"_is_our_server_pid {sleeper.pid}"
+            )
+            res = subprocess.run(["bash", "-c", check_cmd], capture_output=True, timeout=10)
+            self.assertNotEqual(res.returncode, 0)
+        finally:
+            sleeper.terminate()
+            sleeper.wait(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()

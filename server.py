@@ -916,6 +916,8 @@ def check_llm_status() -> dict[str, Any]:
             with _safe_urlopen(req, timeout=1.5) as resp:
                 body = _read_bounded_bytes(resp, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
                 data = json.loads(body) if body.strip() else {}
+                if not isinstance(data, dict):
+                    data = {}
                 status_val = data.get("status", "ok")
                 if "status" in data:
                     with _llm_cache_lock:
@@ -1018,8 +1020,12 @@ def check_llm_status() -> dict[str, Any]:
                 _discovered_thinking_levels_cache[active_url] = list(resolved_levels)
         elif status_info["thinking_mode"] == "toggle":
             status_info["thinking_levels"] = ["off", "on"]
+            with _llm_cache_lock:
+                _discovered_thinking_levels_cache.pop(active_url, None)
         else:
             status_info["thinking_levels"] = []
+            with _llm_cache_lock:
+                _discovered_thinking_levels_cache.pop(active_url, None)
     else:
         _clear_llm_caches(active_url)
 
@@ -1214,7 +1220,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         parsed_path = urllib.parse.urlparse(self.path).path
         return self._check_auth(parsed_path)
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_json_body(self, *, allow_list: bool = False) -> Any:
         raw_len = self.headers.get("Content-Length", "0") or "0"
         try:
             length = int(raw_len)
@@ -1230,7 +1236,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if not raw:
             return {}
         parsed = json.loads(raw.decode("utf-8"))
-        if not isinstance(parsed, dict):
+        if allow_list:
+            if not isinstance(parsed, (dict, list)):
+                raise ValueError("JSON body must be an object or array")
+        elif not isinstance(parsed, dict):
             raise ValueError("JSON body must be an object")
         return parsed
 
@@ -1266,7 +1275,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if rel_path in ("", "/"):
             rel_path = "index.html"
         rel_path = rel_path.lstrip("/")
-        target = (STATIC_DIR / rel_path).resolve()
+        try:
+            target = (STATIC_DIR / rel_path).resolve()
+        except (ValueError, OSError):
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            return
         if not target.is_relative_to(STATIC_DIR.resolve()) or not target.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
             return
@@ -1426,10 +1439,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json(404, "Story not found")
                     return
                 zip_bytes = export_adventure_zip(story)
-                safe_title = "".join(c if c.isalnum() or c in "-_" else "_" for c in story.title) or "adventure"
+                safe_title = re.sub(r"[^A-Za-z0-9_-]+", "_", story.title).strip("_")[:80] or "adventure"
+                utf8_title = re.sub(r'[\x00-\x1f\x7f"\\/;]+', "_", story.title).strip()[:80] or "adventure"
+                disp = f'attachment; filename="{safe_title}.zip"'
+                if utf8_title != safe_title:
+                    disp += f"; filename*=UTF-8''{urllib.parse.quote(utf8_title, safe='')}.zip"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Disposition", f'attachment; filename="{safe_title}.zip"')
+                self.send_header("Content-Disposition", disp)
                 self.send_header("Content-Length", str(len(zip_bytes)))
                 self.end_headers()
                 self.wfile.write(zip_bytes)
@@ -1470,6 +1487,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
+                with _chronicle_lock:
+                    last_err = _chronicle_last_error.get(story.id, "")
                 self._send_json(
                     200,
                     {
@@ -1477,7 +1496,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                             story, include_spoilers=include_spoilers
                         ),
                         "updating": _is_chronicle_updating(story.id),
-                        "last_error": _chronicle_last_error.get(story.id, ""),
+                        "last_error": last_err,
                     },
                 )
                 return
@@ -1514,8 +1533,16 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if not self._validate_api_resource_id(path):
             return
 
+        post_parts = [p for p in path.split("/") if p]
+        allow_list_body = (
+            len(post_parts) == 5
+            and post_parts[0] == "api"
+            and post_parts[1] == "stories"
+            and post_parts[3] == "cards"
+            and post_parts[4] == "import"
+        )
         try:
-            body = self._read_json_body()
+            body = self._read_json_body(allow_list=allow_list_body)
         except _PayloadTooLargeError as e:
             self._send_error_json(413, str(e))
             return
@@ -1629,7 +1656,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(raw_obj, dict) or not raw_obj:
                 self._send_error_json(400, "Expected JSON object to import")
                 return
-            sc = import_aidungeon_json(raw_obj)
+            try:
+                sc = import_aidungeon_json(raw_obj)
+            except ValueError as e:
+                self._send_error_json(400, str(e))
+                return
             sc = _auto_tag_imported_scenario(sc)
             self._send_json(201, {"scenario": sc.to_dict()})
             return
@@ -1652,7 +1683,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             finally:
                 _url_import_semaphore.release()
-            sc = import_aidungeon_json(raw_obj)
+            try:
+                sc = import_aidungeon_json(raw_obj)
+            except ValueError as e:
+                self._send_error_json(400, str(e))
+                return
             sc = _auto_tag_imported_scenario(sc)
             self._send_json(201, {"scenario": sc.to_dict()})
             return
@@ -1788,7 +1823,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         parts = [p for p in path.split("/") if p]
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "cards" and parts[4] == "import":
             story_id = parts[2]
-            raw_cards = body.get("cards") if isinstance(body.get("cards"), list) else (body if isinstance(body, list) else None)
+            raw_cards = (
+                body.get("cards")
+                if isinstance(body, dict) and isinstance(body.get("cards"), list)
+                else (body if isinstance(body, list) else None)
+            )
             if raw_cards is None:
                 self._send_error_json(400, "Expected JSON array of Story Cards")
                 return
@@ -2048,7 +2087,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if "settings" in body and isinstance(body["settings"], dict):
                     story.settings = merge_story_settings(story.settings, body["settings"])
                     if body.get("save_as_default"):
-                        save_default_settings(story.settings)
+                        with _SETTINGS_LOCK:
+                            save_default_settings(story.settings)
                 if any(
                     k in body
                     for k in (
@@ -2141,9 +2181,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not deleted:
                 self._send_error_json(404, "Story not found")
                 return
-            _bump_chronicle_epoch(story_id)
             with _chronicle_lock:
+                _chronicle_epochs[story_id] = _chronicle_epochs.get(story_id, 0) + 1
                 _chronicle_last_error.pop(story_id, None)
+                if story_id in _chronicle_inflight:
+                    _chronicle_deleted.add(story_id)
+                else:
+                    _chronicle_epochs.pop(story_id, None)
             with _story_locks_guard:
                 lock = _story_locks.get(story_id)
                 if lock is not None and not lock.locked():
@@ -2293,15 +2337,17 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             )
             with _safe_urlopen(req, timeout=60) as resp:
                 data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
-                summary = (
-                    ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-                ).strip()
+                summary = _extract_chat_content(data)
         except urllib.error.HTTPError as e:
             e.close()
             self._send_error_json(503, f"Could not summarize via LLM endpoint: {e}")
             return
         except Exception as e:
             self._send_error_json(503, f"Could not summarize via LLM endpoint: {e}")
+            return
+
+        if not summary:
+            self._send_error_json(502, "LLM returned an empty summary")
             return
 
         with get_story_lock(story_id):
@@ -2877,8 +2923,8 @@ def _run_generation_job(
                             job.emit("error", {"message": f"LLM stream error: {err_msg[:300]}"})
                             return False, "error", False
 
-                        choices = chunk.get("choices") or [] if isinstance(chunk, dict) else []
-                        if not choices:
+                        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+                        if not isinstance(choices, list) or not choices:
                             continue
                         first_choice = choices[0] if isinstance(choices[0], dict) else {}
                         if first_choice.get("error") or first_choice.get("finish_reason") == "error":
@@ -2892,10 +2938,11 @@ def _run_generation_job(
                             return False, "error", False
                         if first_choice.get("finish_reason"):
                             turn_finish_reason = first_choice.get("finish_reason")
-                        delta = first_choice.get("delta") or {}
+                        raw_delta = first_choice.get("delta")
+                        delta = raw_delta if isinstance(raw_delta, dict) else {}
 
                         r_tok = delta.get("reasoning_content") or delta.get("reasoning")
-                        if r_tok:
+                        if isinstance(r_tok, str) and r_tok:
                             collected_reasoning.append(r_tok)
                             job.emit("reasoning", {"token": r_tok})
 
@@ -2915,7 +2962,7 @@ def _run_generation_job(
                                     usage_content_tokens = int(comp_tok)
 
                         tok = delta.get("content")
-                        if tok:
+                        if isinstance(tok, str) and tok:
                             collected_tokens.append(tok)
                             collected_chars += len(tok)
                             if not prefix_mode_decided:
@@ -3241,6 +3288,12 @@ def _run_generation_job(
         else:
             persisted_text = ""
             _restore_popped_retry()
+            with get_story_lock(story_id):
+                latest_check = load_story(story_id)
+            if latest_check is None:
+                job.emit("error", {"message": "Story was deleted during generation"})
+                return
+            story = latest_check
 
         if persisted_text != streamed_text:
             job.emit("text_replace", {"text": persisted_text})
@@ -3264,10 +3317,29 @@ def _run_generation_job(
             },
         )
     except Exception as e:
-        _restore_popped_retry()
+        try:
+            _restore_popped_retry()
+        except Exception as restore_err:
+            print(f"[server] failed to restore retry snapshot: {restore_err}", file=sys.stderr)
         job.emit("error", {"message": f"Generation error: {e}"})
     finally:
         job.finish()
+
+
+def _extract_chat_content(data: Any) -> str:
+    if not isinstance(data, dict):
+        return ""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    msg = first.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    return content.strip() if isinstance(content, str) else ""
 
 
 def _call_llm_messages_oneshot(
@@ -3295,11 +3367,13 @@ def _call_llm_messages_oneshot(
         headers=_llm_headers(api_key),
         method="POST",
     )
-    with _safe_urlopen(req, timeout=timeout) as resp:
-        data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
-        return (
-            ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-        ).strip()
+    try:
+        with _safe_urlopen(req, timeout=timeout) as resp:
+            data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
+            return _extract_chat_content(data)
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise
 
 
 def _call_llm_oneshot(
@@ -3529,11 +3603,17 @@ _chronicle_cond = threading.Condition(_chronicle_lock)
 _chronicle_epochs: dict[str, int] = {}
 _chronicle_inflight: dict[str, int] = {}
 _chronicle_last_error: dict[str, str] = {}
+_chronicle_deleted: set[str] = set()
 
 
 def _is_chronicle_updating(story_id: str) -> bool:
     with _chronicle_lock:
         return story_id in _chronicle_inflight
+
+
+def _get_chronicle_epoch(story_id: str) -> int:
+    with _chronicle_lock:
+        return _chronicle_epochs.get(story_id, 0)
 
 
 def _bump_chronicle_epoch(story_id: str) -> int:
@@ -3778,6 +3858,9 @@ def _run_chronicle_update(
         with _chronicle_cond:
             if _chronicle_inflight.get(story_id) == epoch:
                 _chronicle_inflight.pop(story_id, None)
+                if story_id in _chronicle_deleted:
+                    _chronicle_deleted.discard(story_id)
+                    _chronicle_epochs.pop(story_id, None)
             _chronicle_cond.notify_all()
 
 
@@ -3808,7 +3891,8 @@ def _run_memory_maintenance(story_id: str) -> None:
                     continue
                 _maintenance_inflight.discard(story_id)
                 return
-    except Exception:
+    except Exception as e:
+        print(f"[server] memory maintenance failed for {story_id}: {e}", file=sys.stderr)
         with _maintenance_lock:
             _maintenance_pending.discard(story_id)
             _maintenance_inflight.discard(story_id)
@@ -3817,6 +3901,7 @@ def _run_memory_maintenance(story_id: str) -> None:
 def _run_memory_maintenance_once(story_id: str) -> None:
     with get_story_lock(story_id):
         story = load_story(story_id)
+        snap_epoch = _get_chronicle_epoch(story_id)
     if story is None:
         return
     n_segs = len(story.segments)
@@ -3826,16 +3911,25 @@ def _run_memory_maintenance_once(story_id: str) -> None:
         while n_segs - story.last_memory_bank_count >= 12:
             start = story.last_memory_bank_count
             end = start + 6
+            chunk_sig = [(s.id, s.text) for s in story.segments[start:end]]
             chunk_text = "\n\n".join(s.text for s in story.segments[start:end] if s.text.strip())
             if not chunk_text:
                 with get_story_lock(story_id):
                     latest = load_story(story_id)
-                    if latest is None:
+                    if latest is None or _get_chronicle_epoch(story_id) != snap_epoch:
                         return
-                    if latest.last_memory_bank_count == start:
+                    if not latest.settings.memory_bank_enabled:
+                        story = latest
+                        break
+                    if (
+                        latest.last_memory_bank_count == start
+                        and len(latest.segments) >= end
+                        and [(s.id, s.text) for s in latest.segments[start:end]] == chunk_sig
+                    ):
                         latest.last_memory_bank_count = end
                         save_story(latest)
                     story = latest
+                    snap_epoch = _get_chronicle_epoch(story_id)
                 n_segs = len(story.segments)
                 continue
             try:
@@ -3847,17 +3941,23 @@ def _run_memory_maintenance_once(story_id: str) -> None:
             except urllib.error.HTTPError as e:
                 e.close()
                 break
-            except Exception:
+            except Exception as e:
+                print(f"[server] memory bank compression failed for {story_id}: {e}", file=sys.stderr)
                 break
             if mem_text:
                 with get_story_lock(story_id):
                     latest = load_story(story_id)
-                    if latest is None:
+                    if latest is None or _get_chronicle_epoch(story_id) != snap_epoch:
                         return
-                    if latest.last_memory_bank_count != start:
+                    if not latest.settings.memory_bank_enabled:
                         story = latest
-                        n_segs = len(story.segments)
-                        continue
+                        break
+                    if (
+                        latest.last_memory_bank_count != start
+                        or len(latest.segments) < end
+                        or [(s.id, s.text) for s in latest.segments[start:end]] != chunk_sig
+                    ):
+                        return
                     latest.memories.append(
                         MemoryItem(
                             id=uuid.uuid4().hex[:10],
@@ -3869,13 +3969,21 @@ def _run_memory_maintenance_once(story_id: str) -> None:
                     latest.last_memory_bank_count = end
                     save_story(latest)
                     story = latest
+                    snap_epoch = _get_chronicle_epoch(story_id)
                     n_segs = len(story.segments)
             else:
                 break
 
     # 2. Auto Summarization: update Story Summary every 15 actions
+    with get_story_lock(story_id):
+        story = load_story(story_id)
+        snap_epoch = _get_chronicle_epoch(story_id)
+    if story is None:
+        return
+    n_segs = len(story.segments)
     if story.settings.auto_summarize and n_segs >= 15 and (n_segs - story.last_summarized_count >= 15):
         last_sum_at_snap = story.last_summarized_count
+        snap_seg_ids = [s.id for s in story.segments[last_sum_at_snap:n_segs]]
         snap_texts = [s.text for s in story.segments[last_sum_at_snap:n_segs] if s.text.strip()]
         existing_summary = story.story_summary.strip()
         ctx_limit = resolve_context_limit(story.settings.context_length, get_effective_max_context())
@@ -3900,14 +4008,21 @@ def _run_memory_maintenance_once(story_id: str) -> None:
         except urllib.error.HTTPError as e:
             e.close()
             return
-        except Exception:
+        except Exception as e:
+            print(f"[server] auto-summarization failed for {story_id}: {e}", file=sys.stderr)
             return
         if new_summary:
             with get_story_lock(story_id):
                 latest = load_story(story_id)
-                if latest is None:
+                if latest is None or _get_chronicle_epoch(story_id) != snap_epoch:
                     return
-                if latest.last_summarized_count == last_sum_at_snap and len(latest.segments) >= n_segs:
+                if (
+                    latest.settings.auto_summarize
+                    and latest.last_summarized_count == last_sum_at_snap
+                    and len(latest.segments) >= n_segs
+                    and [s.id for s in latest.segments[last_sum_at_snap:n_segs]] == snap_seg_ids
+                    and latest.story_summary.strip() == existing_summary
+                ):
                     latest.story_summary = new_summary
                     latest.last_summarized_count = n_segs
                     save_story(latest)

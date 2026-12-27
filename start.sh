@@ -3,9 +3,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 LLM_PORT="${LLM_PORT:-8080}"
+LLM_URL="${LLM_URL:-http://127.0.0.1:${LLM_PORT}}"
 APP_HOST="${HOST:-127.0.0.1}"
 APP_PORT="${PORT:-7860}"
 PID_FILE="$ROOT/.server.pid"
+LOCK_FILE="$ROOT/data/.server.lock"
+LOG_MAX_BYTES=10485760
 
 usage() {
   cat <<EOF
@@ -57,13 +60,42 @@ cmd_status() {
   fi
 }
 
+_is_our_server_pid() {
+  local pid="${1:-}"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  if [[ -r "/proc/$pid/cmdline" ]]; then
+    local args=()
+    while IFS= read -r -d '' item; do
+      args+=("$item")
+    done < "/proc/$pid/cmdline"
+    (( ${#args[@]} >= 2 )) || return 1
+    [[ "$(basename "${args[0]}")" == python* ]] || return 1
+    local cwd=""
+    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+    local a
+    for a in "${args[@]:1}"; do
+      if [[ "$a" == "$ROOT/server.py" ]]; then
+        return 0
+      fi
+      if [[ ("$a" == "server.py" || "$a" == "./server.py") && "$cwd" == "$ROOT" ]]; then
+        return 0
+      fi
+    done
+    return 1
+  fi
+  local cmdline=""
+  cmdline="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+  [[ "$cmdline" == *python* && "$cmdline" == *"server.py"* ]]
+}
+
 _wait_for_pids_exit() {
   local pids=("$@")
   local deadline=$((SECONDS + 5))
   while (( SECONDS < deadline )); do
     local alive=0
     for p in "${pids[@]}"; do
-      if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+      if _is_our_server_pid "$p"; then
         alive=1
         break
       fi
@@ -74,34 +106,42 @@ _wait_for_pids_exit() {
     sleep 0.1
   done
   for p in "${pids[@]}"; do
-    if [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; then
+    if _is_our_server_pid "$p"; then
       kill -9 "$p" 2>/dev/null || true
     fi
   done
 }
 
-cmd_stop() {
+_stop_unlocked() {
   local stopped=0
   local pids_to_wait=()
   if [[ -f "$PID_FILE" ]]; then
-    pid="$(cat "$PID_FILE")"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    local pid=""
+    pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+    if _is_our_server_pid "$pid"; then
       kill "$pid" 2>/dev/null || true
       pids_to_wait+=("$pid")
       echo "Stopped Web UI (PID $pid)"
       stopped=1
+    elif [[ -n "$pid" ]]; then
+      echo "Ignoring stale PID file ($pid is not this server.py)" >&2
     fi
     rm -f "$PID_FILE"
   fi
   local extra_pids
-  extra_pids="$(ps -eo pid,args | awk -v p="$ROOT/server.py" '$2 ~ /python/ { for (i=3; i<=NF; i++) if ($i == p) { print $1; break } }')"
+  extra_pids="$(ps -eo pid,args | awk '$2 ~ /python/ { for (i=3; i<=NF; i++) if ($i ~ /(^|\/)server\.py$/) { print $1; break } }')"
   if [[ -n "$extra_pids" ]]; then
+    local ep
     for ep in $extra_pids; do
-      kill "$ep" 2>/dev/null || true
-      pids_to_wait+=("$ep")
+      if _is_our_server_pid "$ep"; then
+        kill "$ep" 2>/dev/null || true
+        pids_to_wait+=("$ep")
+        stopped=1
+      fi
     done
-    echo "Stopped Web UI"
-    stopped=1
+    if [[ "$stopped" -eq 1 ]]; then
+      echo "Stopped Web UI"
+    fi
   fi
   if (( ${#pids_to_wait[@]} > 0 )); then
     _wait_for_pids_exit "${pids_to_wait[@]}"
@@ -109,6 +149,70 @@ cmd_stop() {
   if [[ "$stopped" -eq 0 ]]; then
     echo "No background Web UI running"
   fi
+}
+
+_with_lifecycle_lock() {
+  mkdir -p "$ROOT/data"
+  chmod 700 "$ROOT/data" 2>/dev/null || true
+  if command -v flock >/dev/null 2>&1; then
+    (
+      exec 9>"$LOCK_FILE"
+      flock -w 15 9 || { echo "Timed out waiting for server lifecycle lock" >&2; exit 1; }
+      "$@"
+    )
+  else
+    "$@"
+  fi
+}
+
+cmd_stop() {
+  _with_lifecycle_lock _stop_unlocked
+}
+
+_start_bg_unlocked() {
+  _stop_unlocked >/dev/null 2>&1 || true
+  mkdir -p "$ROOT/data/logs"
+  chmod 700 "$ROOT/data/logs" 2>/dev/null || true
+  local log_file="$ROOT/data/logs/server.log"
+  if [[ -f "$log_file" ]]; then
+    local log_size=0
+    log_size="$(wc -c < "$log_file" 2>/dev/null || echo 0)"
+    if (( log_size > LOG_MAX_BYTES )); then
+      mv -f "$log_file" "${log_file}.1" 2>/dev/null || true
+    fi
+  fi
+  local child_pid=""
+  (
+    umask 077
+    : >>"$log_file"
+    chmod 600 "$log_file" 2>/dev/null || true
+    nohup env PORT="$APP_PORT" LLM_URL="$LLM_URL" python3 "$ROOT/server.py" "${SERVER_ARGS[@]}" >>"$log_file" 2>&1 </dev/null &
+    echo $! >"$PID_FILE"
+    chmod 600 "$PID_FILE" 2>/dev/null || true
+  )
+  child_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+  local probe_host="$APP_HOST"
+  if [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]]; then
+    probe_host="127.0.0.1"
+  fi
+  local curl_auth=()
+  if [[ -n "${APP_AUTH_TOKEN:-}" ]]; then
+    curl_auth=(-H "Authorization: Bearer ${APP_AUTH_TOKEN}")
+  fi
+  local deadline=$((SECONDS + 5))
+  while (( SECONDS < deadline )); do
+    if ! _is_our_server_pid "$child_pid"; then
+      echo "Web UI exited during startup. Check $log_file" >&2
+      rm -f "$PID_FILE"
+      return 1
+    fi
+    if curl -sf "${curl_auth[@]}" "http://${probe_host}:${APP_PORT}/api/llm/status" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.15
+  done
+  cmd_status
+  echo "Logs: $log_file"
 }
 
 BG_MODE=0
@@ -129,7 +233,10 @@ for arg in "$@"; do
       ;;
     test)
       cd "$ROOT"
-      exec python3 -m unittest -v test_harness.py
+      python3 -m unittest discover -v -p "test_*.py"
+      node --check "$ROOT/aidungeon_importer.mjs"
+      node --check "$ROOT/static/app.js"
+      exit 0
       ;;
     --bg)
       BG_MODE=1
@@ -141,16 +248,12 @@ for arg in "$@"; do
 done
 
 mkdir -p "$ROOT/data/logs"
+chmod 700 "$ROOT/data/logs" 2>/dev/null || true
 
 if [[ "$BG_MODE" -eq 1 ]]; then
-  cmd_stop >/dev/null 2>&1 || true
-  nohup env PORT="$APP_PORT" python3 "$ROOT/server.py" "${SERVER_ARGS[@]}" >"$ROOT/data/logs/server.log" 2>&1 &
-  echo $! >"$PID_FILE"
-  sleep 0.6
-  cmd_status
-  echo "Logs: $ROOT/data/logs/server.log"
-  exit 0
+  _with_lifecycle_lock _start_bg_unlocked
+  exit $?
 fi
 
 echo "Starting AI RPG Harness web UI on port ${APP_PORT}..."
-PORT="$APP_PORT" exec python3 "$ROOT/server.py" "${SERVER_ARGS[@]}"
+PORT="$APP_PORT" LLM_URL="$LLM_URL" exec python3 "$ROOT/server.py" "${SERVER_ARGS[@]}"
