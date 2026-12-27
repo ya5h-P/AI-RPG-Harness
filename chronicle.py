@@ -703,7 +703,44 @@ def detect_echoes(
     return selected
 
 
-def _format_character_dossier(c: dict[str, Any], *, full: bool = True) -> str:
+def _compute_prompt_limits(prompt_budget: int | None) -> dict[str, int]:
+    """Scale Chronicle prompt caps with the model's prompt budget (baseline at ~8k)."""
+    if prompt_budget is None:
+        return {
+            "facts": _MAX_HARD_FACTS,
+            "timeline": _MAX_TIMELINE_IN_PREFIX,
+            "obligations": 10,
+            "present": _MAX_PRESENT_CHARACTERS_IN_PROMPT,
+            "offscreen": _MAX_OFFSCREEN_CHARACTERS_IN_PROMPT,
+            "knows": 6,
+            "does_not_know": 6,
+            "memories": 4,
+            "card_memories": 6,
+            "carrying": 8,
+        }
+    ratio = max(0.75, min(4.0, float(prompt_budget) / 8192.0))
+    return {
+        "facts": max(20, min(_MAX_HARD_FACTS, int(round(40 * ratio)))),
+        "timeline": max(10, min(_MAX_TIMELINE_ENTRIES, int(round(16 * ratio)))),
+        "obligations": max(8, min(_MAX_OBLIGATIONS, int(round(10 * ratio)))),
+        "present": max(4, min(16, int(round(6 * ratio)))),
+        "offscreen": max(6, min(24, int(round(8 * ratio)))),
+        "knows": max(4, min(16, int(round(6 * ratio)))),
+        "does_not_know": max(4, min(16, int(round(6 * ratio)))),
+        "memories": max(3, min(_MAX_CHARACTER_MEMORIES, int(round(4 * ratio)))),
+        "card_memories": max(4, min(24, int(round(6 * ratio)))),
+        "carrying": max(6, min(20, int(round(8 * ratio)))),
+    }
+
+
+def _format_character_dossier(
+    c: dict[str, Any],
+    *,
+    full: bool = True,
+    knows_limit: int = 6,
+    does_not_know_limit: int = 6,
+    memories_limit: int = 4,
+) -> str:
     name = c.get("name", "Unknown")
     if not full:
         bits = [name]
@@ -733,15 +770,20 @@ def _format_character_dossier(c: dict[str, Any], *, full: bool = True) -> str:
     if c.get("thought"):
         lines.append(f"  Private thought: {c['thought']}")
     if c.get("knows"):
-        lines.append(f"  Knows: {'; '.join(c['knows'][:6])}")
+        lines.append(f"  Knows: {'; '.join(c['knows'][-knows_limit:])}")
     if c.get("does_not_know"):
-        lines.append(f"  Does NOT know: {'; '.join(c['does_not_know'][:6])}")
+        lines.append(f"  Does NOT know: {'; '.join(c['does_not_know'][-does_not_know_limit:])}")
     if c.get("memories"):
-        lines.append(f"  Recent memory: {' / '.join(c['memories'][-4:])}")
+        lines.append(f"  Recent memory: {' / '.join(c['memories'][-memories_limit:])}")
     return "\n".join(lines)
 
 
-def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = None) -> dict[str, str]:
+def build_prompt_blocks(
+    story: Any,
+    *,
+    triggered_card_ids: set[str] | None = None,
+    prompt_budget: int | None = None,
+) -> dict[str, str]:
     """Build cache-friendly prompt blocks: slow `static_prefix` and fast `volatile_tail`."""
     if not is_chronicle_active(story):
         return {"static_prefix": "", "volatile_tail": ""}
@@ -752,16 +794,17 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
     day = _safe_int(clock.get("day"), 1)
     minutes = _safe_int(clock.get("minutes"), 540)
     refresh_obligation_statuses(ch["obligations"], day, minutes)
+    limits = _compute_prompt_limits(prompt_budget)
 
     # --- 1. SLOW / PREFIX-STABLE BLOCK ---
     static_parts: list[str] = []
     facts = ch.get("facts") or []
     if facts:
-        static_parts.append("## Established Facts\n" + "\n".join(f"- {f}" for f in facts[-_MAX_HARD_FACTS:]))
+        static_parts.append("## Established Facts\n" + "\n".join(f"- {f}" for f in facts[-limits["facts"]:]))
     timeline = ch.get("timeline") or []
     if timeline:
         tl_lines = []
-        for item in timeline[-_MAX_TIMELINE_IN_PREFIX:]:
+        for item in timeline[-limits["timeline"]:]:
             stamp = item.get("stamp") or format_short_stamp(item.get("day", 1), item.get("minutes", 0))
             loc = f" @ {item['location']}" if item.get("location") else ""
             tl_lines.append(f"- [{stamp}{loc}] {item.get('summary', '')}")
@@ -820,7 +863,7 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
     if active_obs:
         tail_parts.append(
             "## Active Obligations & Routines\n"
-            + "\n".join(active_obs[:10])
+            + "\n".join(active_obs[:limits["obligations"]])
             + "\n(Respect these naturally: characters feel the pull or fallout of being early, on time, late, or skipping.)"
         )
 
@@ -832,7 +875,7 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
     if p.get("condition"):
         p_bits.append(f"State: {p['condition']}")
     if p.get("carrying"):
-        p_bits.append(f"Carrying: {', '.join(p['carrying'][:8])}")
+        p_bits.append(f"Carrying: {', '.join(p['carrying'][:limits['carrying']])}")
     if p.get("focus"):
         p_bits.append(f"Focus: {p['focus']}")
     if p_bits:
@@ -844,12 +887,21 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
     if present:
         tail_parts.append(
             "## Active Characters (stay true to voice, goals, and knowledge limits)\n"
-            + "\n".join(_format_character_dossier(c, full=True) for _, c in present[:_MAX_PRESENT_CHARACTERS_IN_PROMPT])
+            + "\n".join(
+                _format_character_dossier(
+                    c,
+                    full=True,
+                    knows_limit=limits["knows"],
+                    does_not_know_limit=limits["does_not_know"],
+                    memories_limit=limits["memories"],
+                )
+                for _, c in present[:limits["present"]]
+            )
         )
     if offscreen:
         tail_parts.append(
             "## Elsewhere / Offscreen\n"
-            + "\n".join(_format_character_dossier(c, full=False) for _, c in offscreen[:_MAX_OFFSCREEN_CHARACTERS_IN_PROMPT])
+            + "\n".join(_format_character_dossier(c, full=False) for _, c in offscreen[:limits["offscreen"]])
         )
 
     # Triggered Auto-Card timestamped memories (also include current clock.location card)
@@ -868,7 +920,7 @@ def build_prompt_blocks(story: Any, *, triggered_card_ids: set[str] | None = Non
             mem = str(info.get("memory") or "").strip()
             if mem:
                 entries = [e.strip() for e in _STAMP_SPLIT_RE.split(mem) if e.strip()]
-                snippet = " ".join(entries[-6:]) if entries else mem
+                snippet = " ".join(entries[-limits["card_memories"]:]) if entries else mem
                 mem_lines.append(f"- {card_map.get(cid, cid)}: {snippet}")
         if mem_lines:
             tail_parts.append("## Card Memories\n" + "\n".join(mem_lines))

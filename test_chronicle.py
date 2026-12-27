@@ -594,6 +594,37 @@ class TestChronicleCore(unittest.TestCase):
         self.assertNotIn("Alex's older sister", later_user)
         self.assertIn('"title": "Mara"', later_user)
 
+    def test_prompt_limits_scale_with_budget_and_keep_newest_knowledge(self) -> None:
+        st = self._make_story(name="Alex", opening="Opening.")
+        ch = chronicle.ensure_chronicle_state(st)
+        ch["initialized"] = True
+        ch["timeline"] = [
+            {"day": 1, "minutes": i, "stamp": f"D1 00:{i:02d}", "summary": f"Event {i}"}
+            for i in range(40)
+        ]
+        ch["characters"]["mara"] = {
+            "name": "Mara",
+            "present": True,
+            "knows": [f"Know {i}" for i in range(12)],
+            "does_not_know": [f"Unknown {i}" for i in range(12)],
+            "memories": [f"Mem {i}" for i in range(12)],
+        }
+
+        small = chronicle.build_prompt_blocks(st, prompt_budget=4096)
+        self.assertIn("Know 11", small["volatile_tail"])
+        self.assertNotIn("Know 0;", small["volatile_tail"])
+        self.assertIn("Unknown 11", small["volatile_tail"])
+        self.assertNotIn("Unknown 0;", small["volatile_tail"])
+        self.assertIn("Event 39", small["static_prefix"])
+        self.assertNotIn("Event 10", small["static_prefix"])
+        self.assertNotIn("Mem 0", small["volatile_tail"])
+
+        large = chronicle.build_prompt_blocks(st, prompt_budget=32768)
+        self.assertIn("Know 0", large["volatile_tail"])
+        self.assertIn("Unknown 0", large["volatile_tail"])
+        self.assertIn("Event 0", large["static_prefix"])
+        self.assertIn("Mem 0", large["volatile_tail"])
+
     def test_manual_obligations_preserved_across_rewind(self) -> None:
         st = self._make_story(name="Alex", opening="Morning.")
         seg1 = harness.Segment(id="a1", kind="ai", text="Turn one.")

@@ -2060,7 +2060,9 @@ def build_context_plan(
         system_parts.append(f"## Plot Essentials\n{used_plot}")
     chronicle_blocks = (
         chronicle.build_prompt_blocks(
-            story, triggered_card_ids={c.id for c in triggered_cards}
+            story,
+            triggered_card_ids={c.id for c in triggered_cards},
+            prompt_budget=prompt_budget,
         )
         if chronicle.is_chronicle_active(story)
         else {"static_prefix": "", "volatile_tail": ""}
