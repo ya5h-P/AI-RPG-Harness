@@ -2910,18 +2910,161 @@ class TestServerAPI(_IsolatedStateMixin):
 
     @unittest.skipUnless(_HAS_NODE_PERMISSION, "Requires Node.js with --permission support")
     def test_script_sandbox_blocks_host_escape(self):
-        probes = [
+        codegen_probes = [
             "text = String(this.constructor.constructor('return typeof process')());",
             "text = String(storyCards.constructor.constructor('return typeof process')());",
             "text = String(addStoryCard.constructor('return typeof process')());",
             "text = String(console.log.constructor('return typeof process')());",
-            "text = (() => { try { return typeof require; } catch { return 'blocked'; } })();",
+            "text = String(eval('1 + 1'));",
+            "new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])); text = 'wasm';",
         ]
-        for code in probes:
+        for code in codegen_probes:
             st, res = self._req("POST", "/api/scripts/test", {"hook": "input", "code": code, "text": "seed"})
             self.assertEqual(st, 200)
-            self.assertTrue(res.get("ok"))
-            self.assertIn(res.get("text"), ("undefined", "blocked"))
+            self.assertFalse(res.get("ok"), f"Expected codegen blocked for: {code}")
+            self.assertIn("disallowed", str(res.get("error", "")).lower())
+            self.assertEqual(res.get("text"), "seed")
+
+        st, req_res = self._req(
+            "POST",
+            "/api/scripts/test",
+            {
+                "hook": "input",
+                "code": "text = (() => { try { return typeof require; } catch { return 'blocked'; } })();",
+                "text": "seed",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(req_res.get("ok"))
+        self.assertIn(req_res.get("text"), ("undefined", "blocked"))
+
+        # Untrusted error getter / Proxy traps must not execute or hang in host catch block
+        for trap_code in (
+            "throw { get stack() { while (true) {} } };",
+            "throw new Proxy({}, { getOwnPropertyDescriptor() { while (true) {} } });",
+        ):
+            trap_res = script_runner.run_js_hook(hook="input", code=trap_code, text="seed")
+            self.assertFalse(trap_res.get("ok"))
+            self.assertEqual(trap_res.get("text"), "seed")
+
+        # Infinite Promise microtask loop is bounded by microtaskMode: afterEvaluate
+        mt_res = script_runner.run_js_hook(
+            hook="input",
+            code="function loop() { Promise.resolve().then(loop); } loop(); text;",
+            text="seed",
+        )
+        self.assertFalse(mt_res.get("ok"))
+        self.assertIn("timed out", str(mt_res.get("error", "")).lower())
+
+        # Non-object JSON from runner stdout is rejected cleanly
+        fake_list_proc = mock.Mock(returncode=0, stdout=b"[1, 2, 3]", stderr=b"")
+        with mock.patch("script_runner.subprocess.run", return_value=fake_list_proc):
+            list_res = script_runner.run_js_hook(hook="input", code="text;", text="seed")
+        self.assertFalse(list_res.get("ok"))
+        self.assertIn("Invalid output", str(list_res.get("error", "")))
+
+    def test_get_api_auth_host_dns_rebinding_and_non_loopback_bind(self):
+        # 1. Host allowlist blocks DNS rebinding even when Origin == Host and Sec-Fetch-Site == same-origin
+        for method, path, body in (
+            ("GET", "/api/settings", None),
+            ("GET", "/", None),
+            ("POST", "/api/scripts/test", json.dumps({"hook": "input", "code": "text"}).encode("utf-8")),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                hdrs = {
+                    "Host": f"evil.example:{self.port}",
+                    "Origin": f"http://evil.example:{self.port}",
+                    "Sec-Fetch-Site": "same-origin",
+                }
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                    hdrs["Content-Length"] = str(len(body))
+                conn.request(method, path, body=body, headers=hdrs)
+                resp = conn.getresponse()
+                _ = resp.read()
+                self.assertEqual(resp.status, 403, f"Expected 403 for {method} {path} with untrusted Host")
+            finally:
+                conn.close()
+
+        # ALLOWED_HOSTS env var explicitly permits configured hostnames
+        with mock.patch.dict(os.environ, {"ALLOWED_HOSTS": "custom.local"}):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+            try:
+                conn.request("GET", "/api/settings", headers={"Host": f"custom.local:{self.port}"})
+                resp = conn.getresponse()
+                _ = resp.read()
+                self.assertEqual(resp.status, 200)
+            finally:
+                conn.close()
+
+        # 2. APP_AUTH_TOKEN enforces Bearer auth on all GET /api/* routes while allowing static GET /
+        with mock.patch.dict(os.environ, {"APP_AUTH_TOKEN": "top-secret-token"}):
+            for api_path in (
+                "/api/stories",
+                "/api/settings",
+                "/api/llm/config",
+                "/api/llm/status",
+                "/api/scenarios",
+                "/api/scripts",
+            ):
+                with self.assertRaises(urllib.error.HTTPError, msg=api_path) as cm_no_auth:
+                    urllib.request.urlopen(f"http://127.0.0.1:{self.port}{api_path}", timeout=5)
+                self.assertEqual(cm_no_auth.exception.code, 401)
+                cm_no_auth.exception.close()
+
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}{api_path}",
+                    headers={"Authorization": "Bearer wrong-token"},
+                )
+                with self.assertRaises(urllib.error.HTTPError, msg=api_path) as cm_bad:
+                    urllib.request.urlopen(bad_req, timeout=5)
+                self.assertEqual(cm_bad.exception.code, 401)
+                cm_bad.exception.close()
+
+                ok_req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}{api_path}",
+                    headers={"Authorization": "Bearer top-secret-token"},
+                )
+                with urllib.request.urlopen(ok_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+
+            # Static UI shell remains reachable without API Bearer token
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+
+        # Cross-site GET /api/* is blocked
+        xs_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/stories",
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as cm_xs:
+            urllib.request.urlopen(xs_req, timeout=5)
+        self.assertEqual(cm_xs.exception.code, 403)
+        cm_xs.exception.close()
+
+        # 3. Non-loopback bind guard fails closed unless APP_AUTH_TOKEN or opt-in flag is set
+        self.assertEqual(server._validate_bind_security(["127.0.0.1"], env={}, argv=[]), [])
+        self.assertEqual(server._validate_bind_security(["localhost", "::1"], env={}, argv=[]), [])
+        for bad_hosts in (["127.0.0.1", "100.64.0.10"], ["0.0.0.0"], ["::"]):
+            with self.assertRaises(RuntimeError):
+                server._validate_bind_security(bad_hosts, env={}, argv=[])
+        self.assertEqual(
+            server._validate_bind_security(["127.0.0.1", "100.64.0.10"], env={"APP_AUTH_TOKEN": "tok"}, argv=[]),
+            ["100.64.0.10"],
+        )
+        self.assertEqual(
+            server._validate_bind_security(["0.0.0.0"], env={}, argv=["--allow-unauthenticated"]),
+            ["0.0.0.0"],
+        )
+        self.assertEqual(
+            server._validate_bind_security(
+                ["100.64.0.10"],
+                env={"ALLOW_UNAUTHENTICATED_NON_LOOPBACK": "1"},
+                argv=[],
+            ),
+            ["100.64.0.10"],
+        )
 
     def test_csrf_and_content_type_protection(self):
         # Cross-origin Origin header -> 403
@@ -4379,9 +4522,41 @@ class QuickWinsTests(_IsolatedStateMixin):
         for url in (
             "http://[fc00::1]/v1",
             "http://[fd00:ec2::254]/v1",
+            "http://[64:ff9b::169.254.169.254]/v1",
+            "http://[64:ff9b:1::1]/v1",
+            "http://[2002:a9fe:a9fe::1]/v1",
+            "http://[2001:0::1]/v1",
+            "http://[::169.254.169.254]/v1",
+            "http://[::ffff:0.0.0.1]/v1",
+            "http://0.0.0.1/v1",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://metadata.azure.internal./metadata/instance",
         ):
             with self.assertRaises(ValueError, msg=url):
                 harness.validate_llm_url(url)
+
+        # IPv6 loopback remains permitted for local LLM servers
+        self.assertEqual(harness.validate_llm_url("http://[::1]:8080/v1"), "http://[::1]:8080/v1")
+
+        # require_dns=True fails closed on unresolvable hostnames
+        with mock.patch("socket.getaddrinfo", side_effect=OSError("NXDOMAIN")):
+            with self.assertRaises(ValueError):
+                harness.validate_llm_url("http://nonexistent.invalid/v1", require_dns=True)
+
+        # _SAFE_URL_OPENER explicitly disables ambient HTTP(S)_PROXY bypass
+        proxy_handlers = [
+            h for h in server._SAFE_URL_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)
+        ]
+        self.assertEqual(proxy_handlers, [])
+        self.assertNotIn("http", server._SAFE_URL_OPENER.handle_open.get("proxy", []))
+
+        # _read_bounded_bytes rejects oversized upstream bodies
+        class _BigResp:
+            def read(self, n: int = -1) -> bytes:
+                return b"x" * (n if n > 0 else 2048)
+
+        with self.assertRaises(ValueError):
+            server._read_bounded_bytes(_BigResp(), max_bytes=128)
 
     def test_oneshot_llm_call_uses_safe_urlopen(self):
         class FakeResponse:

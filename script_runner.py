@@ -5,24 +5,57 @@ import shutil
 import subprocess
 from typing import Any
 
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None  # type: ignore[assignment]
+
+_SANDBOX_RLIMIT_CPU_SECONDS = 10
+_SANDBOX_RLIMIT_AS_BYTES = 1536 * 1024 * 1024
+
+
+def _apply_sandbox_rlimits() -> None:
+    if _resource is None:
+        return
+    for limit_name, cap in (
+        ("RLIMIT_CPU", _SANDBOX_RLIMIT_CPU_SECONDS),
+        ("RLIMIT_CORE", 0),
+        ("RLIMIT_AS", _SANDBOX_RLIMIT_AS_BYTES),
+    ):
+        res_id = getattr(_resource, limit_name, None)
+        if res_id is None:
+            continue
+        try:
+            soft, hard = _resource.getrlimit(res_id)
+            if hard != _resource.RLIM_INFINITY and cap > hard:
+                cap = hard
+            new_soft = cap if (soft == _resource.RLIM_INFINITY or soft > cap) else soft
+            new_hard = cap if (hard == _resource.RLIM_INFINITY or hard > cap) else hard
+            _resource.setrlimit(res_id, (new_soft, new_hard))
+        except (ValueError, OSError):
+            pass
+
 NODE_SANDBOX_SCRIPT = r"""
 "use strict";
 const vm = require("vm");
+const util = require("util");
 
 const MAX_STDIN_BYTES = 8 * 1024 * 1024;
 const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
-let rawInput = "";
+const stdinChunks = [];
+let stdinBytes = 0;
 let stdinExceeded = false;
 
-process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   if (stdinExceeded) return;
-  if (rawInput.length + chunk.length > MAX_STDIN_BYTES) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+  if (stdinBytes + buf.length > MAX_STDIN_BYTES) {
     stdinExceeded = true;
     process.stderr.write("Script input exceeded size limit\n");
     process.exit(1);
   }
-  rawInput += chunk;
+  stdinBytes += buf.length;
+  stdinChunks.push(buf);
 });
 
 const GUEST_BOOTSTRAP_JS = `
@@ -349,18 +382,41 @@ const GUEST_BOOTSTRAP_JS = `
 })();
 `;
 
+const _ownStringProp = (obj, key) => {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return desc && "value" in desc && typeof desc.value === "string" ? desc.value : "";
+};
+
 const safeErrorText = (err) => {
   try {
-    if (err && typeof err === "object" && err.stack) {
-      return String(err.stack).split("\n").slice(0, 4).join("\n");
+    if (typeof err === "string") return err.slice(0, 2000);
+    if (typeof err === "number" || typeof err === "boolean" || err == null) return String(err);
+    if (typeof err === "object" && !util.types.isProxy(err)) {
+      const ownStack = _ownStringProp(err, "stack");
+      if (ownStack) {
+        return ownStack.split("\n").slice(0, 4).join("\n").slice(0, 2000);
+      }
+      let nameVal = _ownStringProp(err, "name");
+      const msgVal = _ownStringProp(err, "message");
+      if (!nameVal && util.types.isNativeError(err)) {
+        const proto = Object.getPrototypeOf(err);
+        if (proto && typeof proto === "object" && !util.types.isProxy(proto)) {
+          nameVal = _ownStringProp(proto, "name");
+        }
+      }
+      if (nameVal || msgVal) {
+        const combined = nameVal && msgVal ? `${nameVal}: ${msgVal}` : (nameVal || msgVal);
+        return combined.slice(0, 2000);
+      }
     }
-    return String(err);
+    return "Script execution error";
   } catch {
     return "Script execution error";
   }
 };
 
 process.stdin.on("end", () => {
+  const rawInput = Buffer.concat(stdinChunks, stdinBytes).toString("utf8");
   let input;
   try {
     input = JSON.parse(rawInput);
@@ -369,12 +425,19 @@ process.stdin.on("end", () => {
     process.exit(1);
   }
 
-  const ctx = vm.createContext(Object.create(null));
+  const ctx = vm.createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: "afterEvaluate",
+  });
   let guestInit;
   let guestFinish;
   let guestFail;
   try {
-    [guestInit, guestFinish, guestFail] = vm.runInContext(GUEST_BOOTSTRAP_JS, ctx, { timeout: 1000, filename: "bootstrap.js" });
+    [guestInit, guestFinish, guestFail] = vm.runInContext(GUEST_BOOTSTRAP_JS, ctx, {
+      timeout: 1000,
+      filename: "bootstrap.js",
+      displayErrors: false,
+    });
     const guestPayloadJson = JSON.stringify({
       text: input.text,
       stop: input.stop,
@@ -419,9 +482,17 @@ process.stdin.on("end", () => {
 
   try {
     if (input.library && String(input.library).trim()) {
-      vm.runInContext(String(input.library), ctx, { timeout: 2500, filename: "library.js" });
+      vm.runInContext(String(input.library), ctx, {
+        timeout: 2500,
+        filename: "library.js",
+        displayErrors: false,
+      });
     }
-    const result = vm.runInContext(String(input.code), ctx, { timeout: 3000, filename: `${input.hook || "hook"}.js` });
+    const result = vm.runInContext(String(input.code), ctx, {
+      timeout: 3000,
+      filename: `${input.hook || "hook"}.js`,
+      displayErrors: false,
+    });
     writeBoundedOutput(guestFinish(result));
   } catch (err) {
     try {
@@ -483,11 +554,12 @@ def run_js_hook(
     try:
         proc = subprocess.run(
             [node_bin, "--permission", "--max-old-space-size=128", "-e", NODE_SANDBOX_SCRIPT],
-            input=json.dumps(payload),
-            text=True,
+            input=json.dumps(payload).encode("utf-8"),
+            text=False,
             capture_output=True,
             timeout=8.0,
             env={},
+            preexec_fn=_apply_sandbox_rlimits if _resource is not None else None,
         )
     except subprocess.TimeoutExpired:
         return {
@@ -513,8 +585,20 @@ def run_js_hook(
         }
 
     MAX_SCRIPT_STDOUT_BYTES = 8 * 1024 * 1024
-    if proc.returncode != 0 and not proc.stdout.strip():
-        err_msg = proc.stderr.strip()[:2000]
+    raw_stdout = proc.stdout or b""
+    raw_stderr = proc.stderr or b""
+    stdout_bytes = (
+        bytes(raw_stdout)
+        if isinstance(raw_stdout, (bytes, bytearray))
+        else str(raw_stdout).encode("utf-8", errors="replace")
+    )
+    stderr_bytes = (
+        bytes(raw_stderr)
+        if isinstance(raw_stderr, (bytes, bytearray))
+        else str(raw_stderr).encode("utf-8", errors="replace")
+    )
+    if proc.returncode != 0 and not stdout_bytes.strip():
+        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()[:2000]
         return {
             "ok": False,
             "error": err_msg or f"Node exited with code {proc.returncode}",
@@ -526,7 +610,7 @@ def run_js_hook(
             "logs": [f"[error] {err_msg}"],
         }
 
-    if len(proc.stdout.encode("utf-8", errors="replace")) > MAX_SCRIPT_STDOUT_BYTES:
+    if len(stdout_bytes) > MAX_SCRIPT_STDOUT_BYTES:
         return {
             "ok": False,
             "error": "Script output exceeded size limit",
@@ -539,8 +623,11 @@ def run_js_hook(
         }
 
     try:
-        return json.loads(proc.stdout)
-    except json.JSONDecodeError as e:
+        parsed = json.loads(stdout_bytes.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("Script runner returned non-object JSON")
+        return parsed
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
         return {
             "ok": False,
             "error": f"Invalid output from script runner: {e}",

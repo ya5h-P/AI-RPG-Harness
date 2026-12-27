@@ -13,7 +13,7 @@ jobs:
   remind:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -38,15 +38,16 @@ jobs:
           echo "last_tag=$LAST_TAG" >> "$GITHUB_OUTPUT"
           echo "next_tag=$NEXT_TAG" >> "$GITHUB_OUTPUT"
           echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          DELIM="EOF_$(openssl rand -hex 16)"
           {
-            echo "changes<<EOF"
-            echo "$CHANGES"
-            echo "EOF"
+            echo "changes<<${DELIM}"
+            printf '%s\n' "$CHANGES"
+            echo "${DELIM}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Open weekly reminder issue
         if: steps.release.outputs.count != '0'
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           LAST_TAG: ${{ steps.release.outputs.last_tag }}
           NEXT_TAG: ${{ steps.release.outputs.next_tag }}

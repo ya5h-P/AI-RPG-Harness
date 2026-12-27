@@ -22,8 +22,10 @@ Commands:
 
 Options:
   Combine --bg with --tailscale (e.g. ./start.sh --bg --tailscale).
+  Non-loopback binds require APP_AUTH_TOKEN or --allow-unauthenticated.
   Env vars: PORT (7860), HOST (127.0.0.1), LLM_URL (http://127.0.0.1:8080),
-            LLM_PORT (8080)
+            LLM_PORT (8080), APP_AUTH_TOKEN, ALLOWED_HOSTS,
+            ALLOW_UNAUTHENTICATED_NON_LOOPBACK
 EOF
 }
 
@@ -38,7 +40,11 @@ cmd_status() {
   if [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]]; then
     probe_host="127.0.0.1"
   fi
-  if curl -sf "http://${probe_host}:${APP_PORT}/api/llm/status" >/dev/null 2>&1; then
+  local curl_auth=()
+  if [[ -n "${APP_AUTH_TOKEN:-}" ]]; then
+    curl_auth=(-H "Authorization: Bearer ${APP_AUTH_TOKEN}")
+  fi
+  if curl -sf "${curl_auth[@]}" "http://${probe_host}:${APP_PORT}/api/llm/status" >/dev/null 2>&1; then
     echo "Web UI       : RUNNING (http://${probe_host}:${APP_PORT})"
     if command -v tailscale >/dev/null 2>&1; then
       ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)

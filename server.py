@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import hmac
 import http.client
+import ipaddress
 import json
 import mimetypes
 import os
@@ -235,7 +236,7 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
-            validate_llm_url(newurl)
+            validate_llm_url(newurl, require_dns=True)
         except ValueError as e:
             raise urllib.error.URLError(str(e)) from e
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -245,14 +246,29 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _SAFE_URL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
     _PinnedHTTPHandler,
     _PinnedHTTPSHandler,
     _SafeRedirectHandler,
 )
 
+_MAX_UPSTREAM_JSON_BYTES = 4 * 1024 * 1024
+_MAX_UPSTREAM_ERROR_BYTES = 64 * 1024
+_MAX_SSE_LINE_BYTES = 1 * 1024 * 1024
+
+
+def _read_bounded_bytes(resp: Any, max_bytes: int = _MAX_UPSTREAM_JSON_BYTES) -> bytes:
+    try:
+        data = resp.read(max_bytes + 1)
+    except TypeError:
+        data = resp.read()
+    if len(data) > max_bytes:
+        raise ValueError("Upstream response exceeded size limit")
+    return data
+
 
 def _safe_urlopen(req: urllib.request.Request, timeout: float = 3.0):
-    validate_llm_url(req.full_url)
+    validate_llm_url(req.full_url, require_dns=True)
     return _SAFE_URL_OPENER.open(req, timeout=timeout)
 
 
@@ -312,7 +328,7 @@ def _resolve_model_name(cfg: dict[str, Any]) -> str:
             method="GET",
         )
         with _safe_urlopen(req, timeout=2.0) as resp:
-            mdata = json.loads(resp.read().decode("utf-8", errors="replace"))
+            mdata = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
             ids = _cache_models_payload(url, mdata)
             if ids:
                 return ids[0]
@@ -687,7 +703,7 @@ def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str |
         try:
             req = urllib.request.Request(f"{base}{path}", headers=headers, method="GET")
             with _safe_urlopen(req, timeout=1.5) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                data = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
             e.close()
             continue
@@ -862,7 +878,7 @@ def check_llm_status() -> dict[str, Any]:
         try:
             req = urllib.request.Request(f"{active_url}/health", method="GET")
             with _safe_urlopen(req, timeout=1.5) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
+                body = _read_bounded_bytes(resp, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
                 data = json.loads(body) if body.strip() else {}
                 status_val = data.get("status", "ok")
                 if "status" in data:
@@ -879,7 +895,7 @@ def check_llm_status() -> dict[str, Any]:
                     status_info["detail"] = body
         except urllib.error.HTTPError as e:
             with e:
-                body = e.read().decode("utf-8", errors="replace")
+                body = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
             if e.code == 503:
                 status_info["state"] = "loading"
                 status_info["detail"] = "Loading model into VRAM/RAM..."
@@ -903,7 +919,7 @@ def check_llm_status() -> dict[str, Any]:
             method="GET",
         )
         with _safe_urlopen(req, timeout=3.0) as resp:
-            mdata = json.loads(resp.read().decode("utf-8", errors="replace"))
+            mdata = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
             models = _cache_models_payload(active_url, mdata)
             status_info["available_models"] = models[:100]
             if status_info["state"] == "offline":
@@ -914,7 +930,7 @@ def check_llm_status() -> dict[str, Any]:
     except urllib.error.HTTPError as e:
         with e:
             if status_info["state"] == "offline":
-                body = e.read().decode("utf-8", errors="replace")
+                body = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
                 if e.code in (401, 403):
                     status_info["state"] = "error"
                     status_info["detail"] = f"Authentication failed (HTTP {e.code})"
@@ -1032,6 +1048,7 @@ def start_llm_server() -> dict[str, Any]:
 class RPGHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    allowed_hosts: set[str] | None = None
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # Clients disconnecting mid-request (page reloads, closed tabs, phone
@@ -1060,7 +1077,65 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         # Keep terminal output clean; log errors or API calls concisely.
         pass
 
-    def _check_csrf_and_auth(self) -> bool:
+    @staticmethod
+    def _parse_host_header(raw_host: str) -> str | None:
+        host_val = (raw_host or "").strip()
+        if not host_val or any(ch in host_val for ch in " \t\r\n/@?#\\"):
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(f"http://{host_val}")
+            _ = parsed.port
+        except ValueError:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        if parsed.path or parsed.query or parsed.fragment:
+            return None
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        return hostname or None
+
+    def _get_allowed_hosts(self) -> tuple[set[str], bool]:
+        allowed: set[str] = {"127.0.0.1", "localhost", "::1"}
+        server_allowed = getattr(self.server, "allowed_hosts", None)
+        if server_allowed:
+            for item in server_allowed:
+                norm = str(item or "").strip().strip("[]").lower().rstrip(".")
+                if norm:
+                    allowed.add(norm)
+        bound_host = ""
+        server_addr = getattr(self.server, "server_address", None)
+        if isinstance(server_addr, tuple) and server_addr:
+            bound_host = str(server_addr[0] or "").strip().strip("[]").lower().rstrip(".")
+            if bound_host and bound_host not in {"0.0.0.0", "::"}:
+                allowed.add(bound_host)
+        env_allowed_raw = os.environ.get("ALLOWED_HOSTS", "").strip()
+        if env_allowed_raw:
+            for entry in env_allowed_raw.split(","):
+                parsed = self._parse_host_header(entry)
+                if parsed:
+                    allowed.add(parsed)
+        allow_ip_literals = bound_host in {"0.0.0.0", "::", ""} and not env_allowed_raw
+        return allowed, allow_ip_literals
+
+    def _check_host(self) -> bool:
+        raw_host = (self.headers.get("Host") or "").strip()
+        hostname = self._parse_host_header(raw_host)
+        if not hostname:
+            self._send_error_json(403, "Host not allowed")
+            return False
+        allowed, allow_ip_literals = self._get_allowed_hosts()
+        if hostname in allowed:
+            return True
+        if allow_ip_literals:
+            try:
+                ipaddress.ip_address(hostname.split("%", 1)[0])
+                return True
+            except ValueError:
+                pass
+        self._send_error_json(403, "Host not allowed")
+        return False
+
+    def _check_origin_and_fetch_site(self) -> bool:
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
             origin_netloc = urllib.parse.urlparse(origin).netloc.lower()
@@ -1073,6 +1148,24 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if sec_fetch_site == "cross-site":
             self._send_error_json(403, "Cross-site request blocked")
             return False
+        return True
+
+    def _check_auth(self, path: str) -> bool:
+        expected_token = os.environ.get("APP_AUTH_TOKEN", "").strip()
+        if expected_token and path.startswith("/api/"):
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            expected_hdr = f"Bearer {expected_token}"
+            if not hmac.compare_digest(auth_hdr.encode("utf-8"), expected_hdr.encode("utf-8")):
+                self._send_error_json(401, "Unauthorized")
+                return False
+        return True
+
+    def _check_csrf_and_auth(self) -> bool:
+        if not self._check_host():
+            return False
+
+        if not self._check_origin_and_fetch_site():
+            return False
 
         raw_len = (self.headers.get("Content-Length") or "").strip()
         has_body = bool(self.headers.get("Transfer-Encoding")) or (raw_len.isdigit() and int(raw_len) > 0)
@@ -1082,14 +1175,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(415, "Content-Type must be application/json")
                 return False
 
-        expected_token = os.environ.get("APP_AUTH_TOKEN", "").strip()
-        if expected_token and self.path.startswith("/api/"):
-            auth_hdr = (self.headers.get("Authorization") or "").strip()
-            expected_hdr = f"Bearer {expected_token}"
-            if not hmac.compare_digest(auth_hdr.encode("utf-8"), expected_hdr.encode("utf-8")):
-                self._send_error_json(401, "Unauthorized")
-                return False
-        return True
+        parsed_path = urllib.parse.urlparse(self.path).path
+        return self._check_auth(parsed_path)
 
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length", "0") or "0"
@@ -1221,6 +1308,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if not self._check_host():
+            return
+
+        if path.startswith("/api/"):
+            if not self._check_origin_and_fetch_site():
+                return
+            if not self._check_auth(path):
+                return
 
         if not self._validate_api_resource_id(path):
             return
@@ -1434,7 +1530,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     method="GET",
                 )
                 with _safe_urlopen(req, timeout=4.0) as resp:
-                    mdata = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    mdata = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
                     models = _cache_models_payload(probe_url, mdata)
                     self._send_json(200, {"models": models[:100]})
             except urllib.error.HTTPError as e:
@@ -2046,7 +2142,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 method="POST",
             )
             with _safe_urlopen(req, timeout=1.5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
                 return len(data.get("tokens") or []), True
         except urllib.error.HTTPError as e:
             e.close()
@@ -2116,7 +2212,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 method="POST",
             )
             with _safe_urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
                 summary = (
                     ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
                 ).strip()
@@ -2649,7 +2745,7 @@ def _run_generation_job(
                 )
                 with _safe_urlopen(req, timeout=180) as resp:
                     if resp.status != 200:
-                        err_body = resp.read().decode("utf-8", errors="replace")
+                        err_body = _read_bounded_bytes(resp, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
                         job.emit(
                             "error",
                             {"message": f"LLM returned HTTP {resp.status}: {err_body[:300]}"},
@@ -2659,11 +2755,17 @@ def _run_generation_job(
                     while True:
                         if job.cancel_event.is_set():
                             return False, turn_finish_reason, True
-                        raw_line = resp.readline()
+                        try:
+                            raw_line = resp.readline(_MAX_SSE_LINE_BYTES + 1)
+                        except TypeError:
+                            raw_line = resp.readline()
                         if job.cancel_event.is_set():
                             return False, turn_finish_reason, True
                         if not raw_line:
                             break
+                        if len(raw_line) > _MAX_SSE_LINE_BYTES:
+                            job.emit("error", {"message": "Upstream stream line exceeded size limit"})
+                            return False, turn_finish_reason, False
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if not line or not line.startswith("data:"):
                             continue
@@ -2778,7 +2880,7 @@ def _run_generation_job(
             except urllib.error.HTTPError as e:
                 with e:
                     try:
-                        err_body = e.read().decode("utf-8", errors="replace")
+                        err_body = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
                     except Exception:
                         err_body = str(e)
                 job.emit(
@@ -3094,7 +3196,7 @@ def _call_llm_messages_oneshot(
         method="POST",
     )
     with _safe_urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
         return (
             ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         ).strip()
@@ -3657,6 +3759,41 @@ def _get_tailscale_info() -> tuple[str | None, str | None]:
     return ts_ip, ts_dns
 
 
+def _is_loopback_host(host: str) -> bool:
+    cleaned = str(host or "").strip().strip("[]").lower().rstrip(".")
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned.split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_bind_security(
+    bind_hosts: list[str],
+    env: Any | None = None,
+    argv: list[str] | None = None,
+) -> list[str]:
+    env_map = os.environ if env is None else env
+    args = sys.argv[1:] if argv is None else argv
+    non_loopback = [h for h in bind_hosts if not _is_loopback_host(h)]
+    if not non_loopback:
+        return []
+    has_token = bool(str(env_map.get("APP_AUTH_TOKEN", "") or "").strip())
+    allow_unauth = ("--allow-unauthenticated" in args) or (
+        str(env_map.get("ALLOW_UNAUTHENTICATED_NON_LOOPBACK", "") or "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    if not has_token and not allow_unauth:
+        hosts_str = ", ".join(non_loopback)
+        raise RuntimeError(
+            f"Refusing to bind beyond loopback ({hosts_str}) without APP_AUTH_TOKEN. "
+            "Set APP_AUTH_TOKEN or pass --allow-unauthenticated "
+            "(or ALLOW_UNAUTHENTICATED_NON_LOOPBACK=1) on a trusted private network."
+        )
+    return non_loopback
+
+
 def main() -> None:
     ensure_scenarios_dir()
     use_tailscale = "--tailscale" in sys.argv[1:] or os.environ.get("TAILSCALE", "").strip().lower() in {
@@ -3673,10 +3810,23 @@ def main() -> None:
             raise RuntimeError("TAILSCALE requested, but no Tailscale IPv4 address was found.")
         bind_hosts = [APP_HOST, ts_ip]
 
+    non_loopback = _validate_bind_security(bind_hosts, os.environ, sys.argv[1:])
+
+    server_allowed_hosts: set[str] = {"127.0.0.1", "localhost", "::1"}
+    for h in bind_hosts:
+        norm = str(h or "").strip().strip("[]").lower().rstrip(".")
+        if norm and norm not in {"0.0.0.0", "::"}:
+            server_allowed_hosts.add(norm)
+    if ts_ip:
+        server_allowed_hosts.add(ts_ip.strip().lower())
+    if ts_dns:
+        server_allowed_hosts.add(ts_dns.strip().lower().rstrip("."))
+
     servers: list[ThreadingHTTPServer] = []
     threads: list[threading.Thread] = []
     for host in bind_hosts:
         srv = RPGHTTPServer((host, APP_PORT), RPGRequestHandler)
+        srv.allowed_hosts = set(server_allowed_hosts)
         servers.append(srv)
         print(f"AI RPG Harness listening on http://{host}:{APP_PORT}", flush=True)
 
@@ -3684,8 +3834,11 @@ def main() -> None:
         print(f"Tailscale IP URL:  http://{ts_ip}:{APP_PORT}", flush=True)
     if ts_dns and ("0.0.0.0" in bind_hosts or ts_ip in bind_hosts):
         print(f"Tailscale DNS URL: http://{ts_dns}:{APP_PORT}", flush=True)
-    if any(h in {"0.0.0.0", "::"} for h in bind_hosts) and not os.environ.get("APP_AUTH_TOKEN", "").strip():
-        print("Warning: Binding beyond loopback without APP_AUTH_TOKEN set.", flush=True)
+    if non_loopback and not os.environ.get("APP_AUTH_TOKEN", "").strip():
+        print(
+            f"Warning: Binding beyond loopback ({', '.join(non_loopback)}) without APP_AUTH_TOKEN set.",
+            flush=True,
+        )
     print(f"Expecting llama-server at {LLM_URL}", flush=True)
 
     for srv in servers[1:]:

@@ -448,24 +448,40 @@ _METADATA_HOSTNAMES = {
     "metadata.google.internal",
     "metadata.goog",
     "instance-data",
+    "metadata.azure.internal",
 }
+_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 _IPV6_ULA_NETWORK = ipaddress.IPv6Network("fc00::/7")
+_IPV6_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
+_IPV6_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
+_IPV6_6TO4_NETWORK = ipaddress.IPv6Network("2002::/16")
+_IPV6_TEREDO_NETWORK = ipaddress.IPv6Network("2001::/32")
+_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 
 
 def _check_llm_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
     if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
         raise ValueError(f"Blocked unsafe IP address in LLM URL: {ip_obj}")
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _IPV6_ULA_NETWORK:
-        raise ValueError(f"Blocked private IPv6 metadata range in LLM URL: {ip_obj}")
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        mapped = ip_obj.ipv4_mapped
-        if mapped.is_link_local or mapped.is_multicast or mapped.is_unspecified:
-            raise ValueError(f"Blocked unsafe IPv4-mapped address in LLM URL: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK:
+        raise ValueError(f"Blocked unsafe IPv4 range in LLM URL: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj in _IPV6_ULA_NETWORK:
+            raise ValueError(f"Blocked private IPv6 metadata range in LLM URL: {ip_obj}")
+        if (
+            ip_obj in _IPV6_NAT64_WELL_KNOWN
+            or ip_obj in _IPV6_NAT64_LOCAL
+            or ip_obj in _IPV6_6TO4_NETWORK
+            or ip_obj in _IPV6_TEREDO_NETWORK
+            or (ip_obj in _IPV6_COMPAT_NETWORK and not ip_obj.is_loopback)
+        ):
+            raise ValueError(f"Blocked unsafe IPv6 transition range in LLM URL: {ip_obj}")
+        if ip_obj.ipv4_mapped is not None:
+            _check_llm_ip(ip_obj.ipv4_mapped)
 
 
 def resolve_safe_llm_ips(host: str) -> list[str]:
     """Resolve and validate a host, returning safe numeric IP strings for IP pinning."""
-    cleaned = str(host or "").strip().lower()
+    cleaned = str(host or "").strip().lower().rstrip(".")
     if not cleaned:
         raise ValueError("LLM URL must include a valid host")
     if cleaned in _METADATA_HOSTNAMES:
@@ -513,7 +529,7 @@ def url_origin(url: str) -> tuple[str, str, int]:
     return (scheme, host, port)
 
 
-def validate_llm_url(url: str) -> str:
+def validate_llm_url(url: str, *, require_dns: bool = False) -> str:
     """Validate an LLM endpoint URL against unsafe schemes, credentials, and metadata/link-local IPs."""
     cleaned = str(url or "").strip().rstrip("/")
     if not cleaned:
@@ -524,16 +540,20 @@ def validate_llm_url(url: str) -> str:
         raise ValueError("LLM URL must use http:// or https://")
     if parsed.username or parsed.password:
         raise ValueError("LLM URL must not contain embedded credentials")
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError("LLM URL must include a valid host")
     if host in _METADATA_HOSTNAMES:
         raise ValueError("Blocked cloud metadata host in LLM URL")
 
     try:
-        resolve_safe_llm_ips(host)
-    except OSError:
-        pass
+        resolved = resolve_safe_llm_ips(host)
+    except OSError as e:
+        if require_dns:
+            raise ValueError(f"Could not resolve LLM host: {host}") from e
+        resolved = []
+    if require_dns and not resolved:
+        raise ValueError(f"Could not resolve LLM host: {host}")
 
     return cleaned
 
@@ -2635,12 +2655,21 @@ COMMUNITY_SCRIPTS: dict[str, dict[str, str]] = {
 }
 
 
+_MAX_COMMUNITY_SCRIPT_BYTES = 2 * 1024 * 1024
+
+
 def _fetch_community_source(raw_base: str, filename: str, timeout: int = 20) -> str:
     url = f"{raw_base.rstrip('/')}/{filename}"
     req = urllib.request.Request(url, headers={"User-Agent": "AI-RPG-Harness/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode("utf-8")
+            try:
+                raw = resp.read(_MAX_COMMUNITY_SCRIPT_BYTES + 1)
+            except TypeError:
+                raw = resp.read()
+            if len(raw) > _MAX_COMMUNITY_SCRIPT_BYTES:
+                raise ValueError("Remote script exceeded size limit")
+            return raw.decode("utf-8")
     except Exception as e:
         raise RuntimeError(f"Failed to download {filename} from {url}: {e}") from e
 
