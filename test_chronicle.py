@@ -442,6 +442,14 @@ class TestChronicleCore(unittest.TestCase):
         self.assertTrue(stranger["present"])
         self.assertEqual(stranger["name"], "Unknown")
         
+        # Verify prompt explicitly instructs LLM to rename unnamed NPCs instead of upserting duplicates
+        messages = chronicle.build_updater_messages(st, ch, "The hooded figure smiles. 'Call me Kael.'")
+        sys_prompt = next(m["content"] for m in messages if m["role"] == "system")
+        self.assertIn('op: "rename"', sys_prompt)
+        self.assertIn("old_name", sys_prompt)
+        self.assertIn("unnamed NPC", sys_prompt)
+        self.assertIn("do NOT create a duplicate via `upsert`", sys_prompt)
+
         # Turn 2: Character reveals their name (should rename, not duplicate)
         chronicle.apply_updater_delta(
             st,
