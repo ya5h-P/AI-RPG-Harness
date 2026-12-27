@@ -1826,11 +1826,20 @@
           opt.hidden = !isAdv;
           opt.disabled = !isAdv;
         }
+        if (opt.dataset.scenariosOnly) {
+          opt.hidden = isAdv;
+          opt.disabled = isAdv;
+        }
       });
       if (!isAdv && (state.homeSort === "segments_desc" || state.homeSort === "segments_asc")) {
         state.homeSort = "newest";
         els.homeSortSelect.value = "newest";
         state.scenariosGridDirty = true;
+      }
+      if (isAdv && (state.homeSort === "recently_played" || state.homeSort === "least_recently_played")) {
+        state.homeSort = "newest";
+        els.homeSortSelect.value = "newest";
+        renderStoriesList();
       }
     }
     if (state.homeTab === "scenarios" && state.scenariosGridDirty) {

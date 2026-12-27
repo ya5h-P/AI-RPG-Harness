@@ -319,9 +319,9 @@ def list_scenario_summaries(db_path: Path) -> list[dict[str, Any]]:
                 parsed = json.loads(raw_data)
                 if isinstance(parsed, dict):
                     summary = build_scenario_summary(parsed)
+                    backfill.append((json.dumps(summary, ensure_ascii=False), row["id"]))
                     summary["last_played_at"] = last_played_at
                     out.append(summary)
-                    backfill.append((json.dumps(summary, ensure_ascii=False), row["id"]))
             except (json.JSONDecodeError, TypeError, ValueError):
                 continue
                 
