@@ -5378,6 +5378,7 @@
     els.playerInput.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
+        if (!state.isGenerating && !els.playerInput.value.trim()) return;
         handleSend();
       }
     });
