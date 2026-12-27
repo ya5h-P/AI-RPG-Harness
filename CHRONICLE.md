@@ -62,11 +62,11 @@ Non-overlapping scripts (`community-living-characters`, `community-sce`, `commun
 
 ## Prompt Injection & KV-Cache Layout
 
-`build_prompt_blocks(story, triggered_card_ids=...)` splits Chronicle output into two strings so slowly changing lore stays in the prompt prefix while volatile turn data sits near the end:
+`build_prompt_blocks(story, triggered_card_ids=..., prompt_budget=...)` splits Chronicle output into two strings so slowly changing lore stays in the prompt prefix while volatile turn data sits near the end, dynamically scaling section limits via `_compute_prompt_limits(prompt_budget)` (baseline `8192` tokens, ratio clamped to `[0.15, 4.0]`):
 
 | Block | Where `harness.py` Inserts It | Contents |
 | :--- | :--- | :--- |
-| `static_prefix` | Appended to `system_parts` (after `World Description` and `Plot Essentials`) | `## Established Facts` (last `40`) and `## Timeline` (last `16`, formatted `[stamp @ location] summary`) |
+| `static_prefix` | Appended to `system_parts` (after `World Description` and `Plot Essentials`) | `## Established Facts` (scaled up to `40`) and `## Timeline` (scaled up to `60`, baseline `16`, formatted `[stamp @ location] summary`) |
 | `volatile_tail` | Appended to `tail_additions` (after `World Lore`, `## Memories`, and `[Author's Note]`; before `Guide`, `Retry`, and `Front Memory`) | `## Chronicle Scene`, `## Active Obligations & Routines`, `## Protagonist Snapshot`, `## Active Characters`, `## Elsewhere / Offscreen`, `## Card Memories`, `[Living-World Cue: ...]`, and `[Style note: ...]` |
 
 - Context Viewer exposes them as `chronicle_static` (*"Chronicle (Facts & Timeline)"*) and `chronicle_state` (*"Chronicle (Clock, NPCs & Cues)"*).
@@ -101,7 +101,8 @@ Non-overlapping scripts (`community-living-characters`, `community-sce`, `commun
 
 - Valid `kind`: `routine`, `appointment`, `duty`, `deadline`, `promise` (unknown values default to `routine`).
 - Valid `status`: `upcoming`, `due_now`, `late`, `missed`, `done`, `cancelled` (unknown values default to `upcoming`).
-- `refresh_obligation_statuses()` leaves `done` and `cancelled` untouched; otherwise computes `diff = due_total - now_total`:
+- **Time ranges & daily routines:** Obligations support optional `end_minutes` (`0–1439`, including overnight spans such as `22:00–06:00` when `end_minutes < due_minutes`) and `repeat: "" | "daily"` (accepts `"everyday"`, `"every day"`, `"each day"`).
+- `refresh_obligation_statuses()` leaves `cancelled` and one-off `done` entries untouched; daily routines roll over automatically on the next day (or after an overnight shift ends, and reset if the clock moves backward before `done_day`). For point-in-time events (`end_minutes` unset or equal to `due_minutes`), `diff = start_total - now_total`:
 
 | `diff` (minutes) | Resulting `status` |
 | :--- | :--- |
@@ -110,12 +111,14 @@ Non-overlapping scripts (`community-living-characters`, `community-sce`, `commun
 | `-180` to `-11` | `late` |
 | `< -180` | `missed` |
 
-- **Matching & cap:** Updater upserts match by `id` or case-insensitive `title` (max `10` items per delta). Total stored obligations cap at `30`; when overflowing, oldest `done`/`cancelled` entries are dropped first (keeping up to `8` recent completed/cancelled plus active entries, sliced to last `30`).
-- **Prompt inclusion:** Excludes `done`/`cancelled`, skips `upcoming` obligations more than **36 hours** (`60 * 36` minutes) away, and injects up to `10` entries.
+- For ranged obligations (`end_minutes != due_minutes`), status is `upcoming` (`now < start - 10`), `due_now` (`start - 10 <= now <= end`), `late` (`end < now <= end + 180`), or `missed` (`now > end + 180`).
+- **Matching & cap:** Updater upserts match by `id` or case-insensitive `title` (max `10` items per delta). Total stored obligations cap at `30`; `_prune_obligations()` preserves daily routines first, then active one-offs, then up to `8` recent completed/cancelled entries.
+- **Checkpoint sync:** Manual `obligation_add`, `obligation_update`, `obligation_status`, and `obligation_delete` calls mirror into saved `chronicle_checkpoints` via `_sync_manual_obligation_to_checkpoints()` so rewinds preserve user edits.
+- **Prompt inclusion:** Excludes `done`/`cancelled`, skips `upcoming` obligations more than **36 hours** (`60 * 36` minutes) away, and injects up to `limits["obligations"]` entries (baseline `10`).
 
 ### 3. Protagonist Snapshot
 
-Light-touch optional state (`location`, `condition`, `attire`, `carrying`, `focus`). `player.carrying` stores up to `10` items (`60` chars each) and prints up to `8` in `## Protagonist Snapshot`. The block is omitted completely when `attire`, `condition`, `carrying`, and `focus` are all empty (`location` mirrors `clock.location` during updates).
+Light-touch optional state (`condition`, `attire`, `carrying`, `focus`). `player.carrying` stores up to `10` items (`60` chars each) and prints up to `limits["carrying"]` (baseline `8`) in `## Protagonist Snapshot`. The block is omitted completely when `attire`, `condition`, `carrying`, and `focus` are all empty.
 
 ### 4. Inner Self++ NPC Brains
 
@@ -179,9 +182,9 @@ All three calls use `server._call_llm_messages_oneshot()`, which sends `stream=F
 `parse_json_object()` tries fenced ```` ```json ```` blocks first, then raw text, then the outermost `{...}` slice, retrying each candidate after removing trailing commas before `}` or `]`. Invalid JSON records `"Chronicle updater returned invalid JSON"` in `_chronicle_last_error[story_id]` (if the epoch is still current) and leaves story state unmodified.
 
 **Updater context windows:**
-- Turn 1 (`initialized=False`): `segments[0]` (`opening`, up to `2400` chars) + up to `3` subsequent prior segments (`600` chars each).
-- Later turns (`initialized=True`): up to `3` prior segments (`segs[-4:-1]`, `550` chars each).
-- Plus latest player input (`800` chars), latest AI turn (`2600` chars), last `12` facts, active obligations, all tracked NPCs (last `4` `knows`/`does_not_know`), and first `25` Story Cards.
+- Turn 1 (`initialized=False`): `segments[0]` (`opening`, up to `2400` chars) + up to `3` subsequent prior segments (`600` chars each), or up to `4` prior segments when no opening exists; existing Story Cards also include `entry`/`description` lore on Turn 1 only for initial seeding.
+- Later turns (`initialized=True`): up to `3` prior segments (`550` chars each) excluding the trailing player/AI segments already sent verbatim, omitting Turn-1-only rules and `set_day`/`set_minutes`.
+- Plus latest player input (`800` chars), latest AI turn (`2600` chars), last `12` facts, active obligations, top `20` prioritized tracked NPCs (present/mentioned/recently seen, with remaining names listed compactly), and top `30` prioritized Story Cards (mentioned/current-location/with-memories first).
 
 ---
 
@@ -210,13 +213,14 @@ Pre-update snapshots are stored outside `story.script_state["chronicle"]` in `st
 | `erase_last_segment()` (`POST .../erase-last`) | Yes (`[removed.id]`) | Yes | Preserves fixed opening |
 | `erase_to_here()` (`POST .../erase-to-here`) | Yes (`removed_ids`) | Yes | Preserves fixed opening when targeting index `0` |
 | `rewind_to_cursor()` (`POST .../rewind-to-cursor`) | Yes (includes `seg_id` only if `text_changed`; delegates to `erase_to_here` if empty) | Yes (when `rewound > 0`) | Truncates atomically at cursor |
-| Retry (`POST .../generate` with `retry: true`) | Yes (`[popped_retry_seg.id]`) | Yes | Restores popped seg on exception |
-| `POST .../chronicle/update` | Yes (`[last_ai_seg.id]` before rescheduling) | Via `_schedule_chronicle_update` | Re-processes latest AI turn from pre-turn state |
-| `undo` / `redo` | Via snapshot restore | Yes | Restores deep-copied `script_state` & `story_cards` |
+| Retry (`POST .../generate` with `retry: true`) | Yes (`[popped_retry_seg.id]`) | Yes | Restores full undo snapshot (segment, Chronicle state, checkpoints & auto-cards) on failure/cancel |
+| `POST .../chronicle/update` | Yes (in-memory preview before LLM; commits rewind only after valid JSON delta) | Via `_try_schedule_chronicle_update` | Re-processes latest AI turn without losing state on LLM failure |
+| `undo` / `redo` | Via snapshot restore (and checkpoint rewind on empty-stack fallback) | Yes | Restores deep-copied `script_state` & `story_cards` |
 | `retry-cycle` | No | Yes | Switches between existing variants |
-| `PATCH /api/stories/<id>/segments/<seg_id>` | Only if text is `/erase-to-here` or `/eth` | Yes (for normal edit; skipped on early return for `/erase-to-here`/`/eth`) | Updates segment text/kind |
+| `PATCH /api/stories/<id>/segments/<seg_id>` | Only if text is `/erase-to-here` or `/eth` | Yes (both normal edits and `/erase-to-here`/`/eth`) | Updates segment text/kind |
+| `PATCH /api/stories/<id>/chronicle` & Chronicle fields on `PATCH /api/stories/<id>` | No | Yes | Invalidates in-flight updaters and prunes orphaned card state on `story_cards` edits |
+| `DELETE /api/stories/<id>/segments/<seg_id>` (`delete_segment_by_id`) | Yes (`[removed.id]`) | Yes | Pushes undo snapshot, rewinds Chronicle, remaps memory indices |
 | `DELETE /api/stories/<id>` | N/A | Yes | Also clears `_chronicle_last_error[story_id]` |
-| `delete_segment_by_id()` | No | No direct hook in `harness.py` | Only pushes undo snapshot & remaps memory indices |
 
 ### `409 Conflict` & Epoch Guards
 
@@ -238,8 +242,8 @@ Pre-update snapshots are stored outside `story.script_state["chronicle"]` in `st
 | `last_echoes` | `list[str]` | `[]` | Max `4` echoed phrases |
 | `clock` | `dict` | `{day: 1, minutes: 540, date_label: "", period: "Morning", weather: "", location: "", last_delta_minutes: 0, last_delta_reason: "", world_note: ""}` | Default `09:00` |
 | `obligations` | `list[dict]` | `[]` | Max `30` entries |
-| `player` | `dict` | `{location: "", condition: "", attire: "", carrying: [], focus: ""}` | `carrying` max `10` |
-| `characters` | `dict[str, dict]` | `{}` | Keyed by `_slug(name)` |
+| `player` | `dict` | `{condition: "", attire: "", carrying: [], focus: ""}` | `carrying` max `10` |
+| `characters` | `dict[str, dict]` | `{}` | Keyed by `_slug(name)`; pruned past `80` absent minor NPCs |
 | `facts` | `list[str]` | `[]` | Max `40` entries |
 | `timeline` | `list[dict]` | `[]` | Max `60` stored (`16` in prompt prefix, `30` in UI summary) |
 | `director` | `dict` | `{tempo: "calm", nudge: ""}` | Valid tempos enforced |
@@ -291,6 +295,8 @@ Pre-update snapshots are stored outside `story.script_state["chronicle"]` in `st
       "kind": "routine|appointment|duty|deadline|promise",
       "due_day": 1,
       "due_minutes": 540,
+      "end_minutes": null,
+      "repeat": "|daily",
       "due_label": "",
       "status": "upcoming|due_now|late|missed|done|cancelled",
       "note": ""
@@ -340,11 +346,11 @@ Per-delta batch caps enforced by `apply_updater_delta()`: `obligations_upsert[:1
 - `GET /api/stories/<id>` also includes `"chronicle_updating": bool`.
 
 ### `POST /api/stories/<id>/chronicle/update`
-- Rewinds any existing checkpoint for the latest non-empty AI segment, then schedules `_run_chronicle_update()` asynchronously.
+- Atomically verifies no generation or Chronicle update is active, builds the updater prompt against an in-memory pre-turn rewind preview, and commits the rewind + new delta only after valid JSON is parsed.
 - Responses: `202` `{"updating": bool}` · `400` if Chronicle is inactive or no AI segment exists · `404` if story missing · `409` if main generation or a Chronicle update is already running.
 
 ### `PATCH /api/stories/<id>/chronicle`
-Applies `apply_manual_override(story, body)` and saves immediately. Supported patch keys (combinable in one request):
+Applies `apply_manual_override(story, body)`, bumps the Chronicle epoch, and saves immediately. Supported patch keys (combinable in one request):
 
 | Key | Type | Effect |
 | :--- | :--- | :--- |
@@ -353,10 +359,11 @@ Applies `apply_manual_override(story, body)` and saves immediately. Supported pa
 | `clock` | `dict` | Sets `day` (`>= 1`), `minutes` (`0–1439`), `date_label`, `weather`, `location`, `world_note` |
 | `toggle_card_lock` | `dict` | `{"card_id": str, "locked": bool}` updates `config.locked_card_ids` |
 | `delete_character` | `str` | Removes NPC by name, alias, or key |
-| `obligation_status` | `dict` | `{"id": str, "status": str}` updates status if valid |
-| `obligation_delete` | `str` | Deletes obligation by `id` |
-| `obligation_add` | `dict` | Adds obligation (`title` required; optional `kind`, `due_day`, `due_minutes`, `due_label`, `note`) |
-| `fact_add` / `fact_remove` | `str` | Adds (if not already present) or removes (case-insensitive) a hard fact |
+| `obligation_status` | `dict` | `{"id": str, "status": str}` updates status if valid (synced to checkpoints) |
+| `obligation_delete` | `str` | Deletes obligation by `id` (synced to checkpoints) |
+| `obligation_add` | `dict` | Adds obligation (`title` required; optional `kind`, `due_day`, `due_minutes`, `end_minutes`, `repeat`, `due_label`, `note`; synced to checkpoints) |
+| `obligation_update` | `dict` | Edits existing obligation fields by `id`, re-evaluates status against current clock, and syncs to checkpoints |
+| `fact_add` / `fact_remove` | `str` | Adds (case-insensitive dedupe, capped at `40`) or removes (case-insensitive) a hard fact |
 
 - Responses: `200` `{"chronicle": <summary>, "updating": bool, "story": <client_dict>}` · `404` if story missing.
 
@@ -406,6 +413,9 @@ Applies `apply_manual_override(story, body)` and saves immediately. Supported pa
 | `_MAX_LOG_ENTRIES` | `30` |
 | `_MAX_PRESENT_CHARACTERS_IN_PROMPT` | `6` |
 | `_MAX_OFFSCREEN_CHARACTERS_IN_PROMPT` | `8` |
+| `_MAX_CHARACTERS_IN_UPDATER` | `20` |
+| `_MAX_TRACKED_CHARACTERS` | `80` |
+| `_MAX_CARDS_IN_UPDATER` | `30` |
 | `_MAX_CHECKPOINTS` | `25` |
 | `build_chronicle_summary()` slices | `timeline[-30:]`, `last_update_log[-20:]` |
 
@@ -417,6 +427,7 @@ Run with `python3 -m unittest -v test_chronicle.py` (also included in `npm test`
 
 - **`TestChronicleCore`:**
   - `test_clock_and_obligations_natural_progression`
+  - `test_daily_time_range_routine_rollover_and_update`
   - `test_inner_self_characters_ops_and_anti_omniscience`
   - `test_auto_cards_scanner_cooldown_and_locks`
   - `test_echo_guard_conservative`
@@ -424,7 +435,13 @@ Run with `python3 -m unittest -v test_chronicle.py` (also included in `npm test`
   - `test_context_plan_cache_friendly_and_undo_rewinds`
   - `test_mutual_exclusions_and_registry`
   - `test_playtest_regressions_fixes`
+  - `test_unnamed_character_rename_prevents_duplicate_present_entries`
   - `test_checkpoint_rewind_on_erase_and_erase_to_here`
+  - `test_existing_card_descriptions_seeded_only_on_init`
+  - `test_prompt_limits_scale_with_budget_and_keep_newest_knowledge`
+  - `test_manual_obligations_preserved_across_rewind`
+  - Plus regression tests for `#86`–`#92` (`characters` bounds, `rename` merge/PC guard/sibling fields, daily/overnight rollover & bool guards, Auto-Cards aliases/banned/compression/orphans, JSON recovery & spoiler/read purity)
 - **`TestChronicleServerIntegration`:**
   - `test_409_guard_and_chronicle_endpoints`
   - `test_stale_updater_discarded_after_epoch_bump`
+  - Plus regression tests for `#85`–`#87` & `#91` (retry failure restore, `/eth` & segment delete rewind/epoch bump, `POST /chronicle/update` failure safety, `PATCH /chronicle` epoch bump, compression shrink check)

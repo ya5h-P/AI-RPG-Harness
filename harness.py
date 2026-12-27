@@ -1737,7 +1737,8 @@ def undo_story(story: Story) -> bool:
     if story.segments and not (len(story.segments) == 1 and story.segments[0].kind == "opening"):
         story.redo_stack.append(_capture_story_snapshot(story))
         story.redo_stack = story.redo_stack[-25:]
-        story.segments.pop()
+        removed = story.segments.pop()
+        chronicle.rewind_for_removed_segments(story, [removed.id])
         _sync_memory_bounds(story)
         return True
     return False
@@ -1758,7 +1759,8 @@ def delete_segment_by_id(story: Story, seg_id: str) -> bool:
     if idx < 0:
         return False
     push_undo_snapshot(story)
-    story.segments.pop(idx)
+    removed = story.segments.pop(idx)
+    chronicle.rewind_for_removed_segments(story, [removed.id])
     remapped_memories: list[MemoryItem] = []
     for m in story.memories:
         if idx < m.start_idx:
