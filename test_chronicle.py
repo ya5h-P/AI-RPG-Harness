@@ -565,6 +565,35 @@ class TestChronicleCore(unittest.TestCase):
         self.assertEqual(ch["turn_count"], 1)
         self.assertFalse(any(c.id == "auto2" for c in st.story_cards))
 
+    def test_existing_card_descriptions_seeded_only_on_init(self) -> None:
+        st = self._make_story(name="Alex", opening="Morning at the tavern.")
+        st.story_cards.append(
+            harness.StoryCard(
+                id="npc_mara",
+                title="Mara",
+                card_type="Character",
+                keys="Mara,innkeeper",
+                entry="Mara owns the Red Lantern tavern and opens at 07:00 daily.",
+                description="Alex's older sister; sharp-tongued but protective.",
+            )
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        self.assertFalse(ch["initialized"])
+
+        init_msgs = chronicle.build_updater_messages(st, ch, "You wipe down the bar.")
+        init_sys = next(m["content"] for m in init_msgs if m["role"] == "system")
+        init_user = next(m["content"] for m in init_msgs if m["role"] == "user")
+        self.assertIn("EXISTING CARDS ON INIT", init_sys)
+        self.assertIn("Mara owns the Red Lantern tavern", init_user)
+        self.assertIn("Alex's older sister", init_user)
+
+        ch["initialized"] = True
+        later_msgs = chronicle.build_updater_messages(st, ch, "A customer orders ale.")
+        later_user = next(m["content"] for m in later_msgs if m["role"] == "user")
+        self.assertNotIn("Mara owns the Red Lantern tavern", later_user)
+        self.assertNotIn("Alex's older sister", later_user)
+        self.assertIn('"title": "Mara"', later_user)
+
     def test_manual_obligations_preserved_across_rewind(self) -> None:
         st = self._make_story(name="Alex", opening="Morning.")
         seg1 = harness.Segment(id="a1", kind="ai", text="Turn one.")

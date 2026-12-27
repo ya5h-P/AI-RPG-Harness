@@ -972,13 +972,25 @@ def build_updater_messages(
         if ob.get("status") not in ("done", "cancelled")
     ]
 
-    locked_ids = set(cfg.get("locked_card_ids") or [])
-    cards_summary = [
-        {"id": c.id, "title": c.title, "type": c.card_type, "locked": c.id in locked_ids}
-        for c in (story.story_cards or [])[:25]
-    ]
-
     is_init = bool(chronicle.get("initialized"))
+    locked_ids = set(cfg.get("locked_card_ids") or [])
+    cards_summary: list[dict[str, Any]] = []
+    for c in (story.story_cards or [])[:25]:
+        item: dict[str, Any] = {
+            "id": c.id,
+            "title": c.title,
+            "type": c.card_type,
+            "locked": c.id in locked_ids,
+        }
+        if not is_init:
+            entry_text = _clean_str(getattr(c, "entry", ""), 280)
+            desc_text = _clean_str(getattr(c, "description", ""), 200)
+            if entry_text:
+                item["entry"] = entry_text
+            if desc_text and desc_text.lower() != entry_text.lower():
+                item["description"] = desc_text
+        cards_summary.append(item)
+
     segs = getattr(story, "segments", None) or []
     if is_init:
         prior_context = "\n\n".join(
@@ -1019,6 +1031,7 @@ def build_updater_messages(
         "6. LIVING-WORLD NUDGE: Assess `tempo` (`calm|rising|tense|climax|aftermath|stalling`) and an optional 1-sentence `nudge` ONLY when useful (e.g. stalling scene, overdue obligation, offscreen ripple). Leave empty if the scene flows naturally.\n"
         "7. TIMELINE: Add `timeline_entry` (1 sentence) only when a scene ends, location changes notably, a relationship milestone occurs, or a big time skip happens.\n"
         "8. CARD MEMORIES: Leave `card_memory_adds` EMPTY `[]` on ordinary back-and-forth turns! ONLY append a note for a genuinely new, concrete, durable event at/about that card (object broken, deal made, person moving in, secret revealed). NEVER paraphrase mood, tension, or atmosphere.\n"
+        "9. EXISTING CARDS ON INIT: When `initialized=false`, `Existing cards` may include `entry`/`description` lore. Use them to seed accurate roles, voices, relationships, routines/obligations, and settled facts — but only set `present: true` for NPCs actually present in the opening or latest turn.\n"
     )
 
     schema_hint = (
