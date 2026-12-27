@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
 import io
 import ipaddress
 import json
@@ -3068,20 +3070,34 @@ def save_script(script: Script) -> Script:
     return script
 
 
-COMMUNITY_SCRIPTS: dict[str, dict[str, str]] = {
+COMMUNITY_SCRIPTS: dict[str, dict[str, Any]] = {
     "inner_self": {
         "id": "community-inner-self",
         "name": "Inner Self (🎭)",
         "version": "1.0.2",
         "description": "NPC memory, goals, secrets, and self-reflection (LewdLeah/Inner-Self).",
-        "raw_base": "https://raw.githubusercontent.com/LewdLeah/Inner-Self/main/src",
+        "commit": "297a1a04c0e11b41f69e3e57a607b47eee34334b",
+        "raw_base": "https://raw.githubusercontent.com/LewdLeah/Inner-Self/297a1a04c0e11b41f69e3e57a607b47eee34334b/src",
+        "sha256": {
+            "library.js": "3e79ed8b6f404e9619d1f0a0f6250897d4521ed84e905fa2d74b00db66240abe",
+            "input.js": "274fea0b0cce0ff2e246b5be8d0a1824b9c534d685c9b610647d50e433f4e793",
+            "context.js": "e77712332da0e360d8602ab8b68eb57c1eaac954b3af8dc9158de09054ca1240",
+            "output.js": "ed1e6bb2738e062e91d5e6b721853125eb5dcf8079a0fdaded6fd8fe6a872bbb",
+        },
     },
     "auto_cards": {
         "id": "community-auto-cards",
         "name": "Auto-Cards",
         "version": "1.1.3",
         "description": "Automatic Story Card creation and updates during gameplay (LewdLeah/Auto-Cards).",
-        "raw_base": "https://raw.githubusercontent.com/LewdLeah/Auto-Cards/main/src",
+        "commit": "c8a4e4d6e1ef03b3177fa35c8c332afe1f914aa3",
+        "raw_base": "https://raw.githubusercontent.com/LewdLeah/Auto-Cards/c8a4e4d6e1ef03b3177fa35c8c332afe1f914aa3/src",
+        "sha256": {
+            "library.js": "5160124b809e6352d05bafd65bc1668a352d28c9d504b2b7929f37cb069f7537",
+            "input.js": "cff3de869831224c9fff82598d36dfc652fa6ea38e07036967e3fcdecea50264",
+            "context.js": "192d5d0fefd25b593422063b8cd8eea33267ce150815335f231e967e2bb3f6c5",
+            "output.js": "19c073053e0d981f9d9febf5deef1c369d9fffeb28a254f7b7e8af3cd3d0e3b4",
+        },
     },
 }
 
@@ -3089,7 +3105,21 @@ COMMUNITY_SCRIPTS: dict[str, dict[str, str]] = {
 _MAX_COMMUNITY_SCRIPT_BYTES = 2 * 1024 * 1024
 
 
-def _fetch_community_source(raw_base: str, filename: str, timeout: int = 20) -> str:
+class CommunityScriptIntegrityError(RuntimeError):
+    pass
+
+
+def _fetch_community_source(
+    raw_base: str,
+    filename: str,
+    *,
+    expected_sha256: str | None = None,
+    timeout: int = 20,
+) -> str:
+    if not raw_base.startswith("https://raw.githubusercontent.com/"):
+        raise CommunityScriptIntegrityError("Community script URL must use raw.githubusercontent.com over HTTPS")
+    if not expected_sha256 or not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256.strip()):
+        raise CommunityScriptIntegrityError(f"Missing pinned SHA-256 digest for {filename}")
     url = f"{raw_base.rstrip('/')}/{filename}"
     req = urllib.request.Request(url, headers={"User-Agent": "AI-RPG-Harness/1.0"})
     try:
@@ -3100,9 +3130,17 @@ def _fetch_community_source(raw_base: str, filename: str, timeout: int = 20) -> 
                 raw = resp.read()
             if len(raw) > _MAX_COMMUNITY_SCRIPT_BYTES:
                 raise ValueError("Remote script exceeded size limit")
-            return raw.decode("utf-8")
+    except CommunityScriptIntegrityError:
+        raise
     except Exception as e:
         raise RuntimeError(f"Failed to download {filename} from {url}: {e}") from e
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    expected_norm = expected_sha256.strip().lower()
+    if not hmac.compare_digest(actual_sha, expected_norm):
+        raise CommunityScriptIntegrityError(
+            f"SHA-256 checksum mismatch for {filename}: expected {expected_norm}, got {actual_sha}"
+        )
+    return raw.decode("utf-8")
 
 
 _AUTO_CARDS_DEFAULT_TUNINGS: tuple[tuple[str, str], ...] = (
@@ -3167,15 +3205,18 @@ def ensure_community_script(kind: str, *, include_ac: bool = False) -> Script:
         return existing
 
     raw_base = meta["raw_base"]
+    hashes = meta.get("sha256") or {}
     sc = Script(
         id=meta["id"],
         name=meta["name"],
         description=meta["description"],
         version=meta["version"],
-        library=_tune_auto_cards_defaults(_fetch_community_source(raw_base, "library.js")),
-        input=_fetch_community_source(raw_base, "input.js"),
-        context=_fetch_community_source(raw_base, "context.js"),
-        output=_fetch_community_source(raw_base, "output.js"),
+        library=_tune_auto_cards_defaults(
+            _fetch_community_source(raw_base, "library.js", expected_sha256=hashes.get("library.js"))
+        ),
+        input=_fetch_community_source(raw_base, "input.js", expected_sha256=hashes.get("input.js")),
+        context=_fetch_community_source(raw_base, "context.js", expected_sha256=hashes.get("context.js")),
+        output=_fetch_community_source(raw_base, "output.js", expected_sha256=hashes.get("output.js")),
     )
     return save_script(sc)
 

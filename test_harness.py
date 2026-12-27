@@ -2334,7 +2334,7 @@ class TestServerAPI(_IsolatedStateMixin):
         orig_fetch = harness._fetch_community_source
         fetch_calls = []
 
-        def fake_fetch(raw_base, filename, timeout=20):
+        def fake_fetch(raw_base, filename, timeout=20, expected_sha256=None):
             fetch_calls.append((raw_base, filename))
             if "Inner-Self" in raw_base:
                 if filename == "library.js":
@@ -5027,7 +5027,7 @@ class QuickWinsTests(_IsolatedStateMixin):
 
         orig_fetch = harness._fetch_community_source
 
-        def fake_fetch(raw_base, filename, timeout=20):
+        def fake_fetch(raw_base, filename, timeout=20, expected_sha256=None):
             if "Inner-Self" in raw_base:
                 return "const MainSettings = { InnerSelf: { IS_AC_ENABLED_BY_DEFAULT: false } };" if filename == "library.js" else "text;"
             return "text;"
@@ -6407,6 +6407,225 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
         finally:
             sleeper.terminate()
             sleeper.wait(timeout=5)
+
+    def test_75_security_headers_framing_limits_and_error_sanitization(self):
+        # 1. Security headers on JSON, static, static 404, and /export
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern", "title": "SecHeader"})
+        story_id = created["story"]["id"]
+        for path, need_no_store in (
+            ("/api/settings", True),
+            ("/", True),
+            ("/does-not-exist-sec-check.txt", True),
+            (f"/api/stories/{story_id}/export", True),
+        ):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("GET", path, headers={"Host": f"127.0.0.1:{self.port}"})
+                resp = conn.getresponse()
+                _ = resp.read()
+                self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff", path)
+                self.assertEqual(resp.getheader("X-Frame-Options"), "DENY", path)
+                self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer", path)
+                csp = resp.getheader("Content-Security-Policy") or ""
+                self.assertIn("default-src 'self'", csp, path)
+                self.assertIn("frame-ancestors 'none'", csp, path)
+                if need_no_store:
+                    self.assertEqual(resp.getheader("Cache-Control"), "no-store", path)
+            finally:
+                conn.close()
+
+        # 2. Reject Transfer-Encoding (501), non-strict Content-Length (400), duplicate Content-Length (400)
+        def _send_raw_http(raw_bytes: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall(raw_bytes)
+                chunks = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+        host_hdr = f"127.0.0.1:{self.port}"
+        resp_te = _send_raw_http(
+            f"POST /api/settings HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\n"
+            f"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n".encode("ascii")
+        )
+        self.assertTrue(resp_te.startswith(b"HTTP/1.1 501"), resp_te[:120])
+
+        for bad_cl in ("+2", "1_0", "-1", "abc"):
+            resp_cl = _send_raw_http(
+                f"POST /api/settings HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {bad_cl}\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+            )
+            self.assertTrue(resp_cl.startswith(b"HTTP/1.1 400"), (bad_cl, resp_cl[:120]))
+
+        resp_dup = _send_raw_http(
+            f"POST /api/settings HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("ascii")
+        )
+        self.assertTrue(resp_dup.startswith(b"HTTP/1.1 400"), resp_dup[:120])
+
+        # 3. Slowloris / trickle body read deadline -> 408
+        with mock.patch.object(server, "REQUEST_BODY_TIMEOUT_SECONDS", 0.2):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall(
+                    f"POST /api/settings HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: 100\r\nConnection: close\r\n\r\n{{".encode("ascii")
+                )
+                s.settimeout(3.0)
+                data = s.recv(4096)
+                self.assertTrue(data.startswith(b"HTTP/1.1 408"), data[:120])
+
+        # 4. Concurrent request semaphore cap returns 503 without spawning thread (on RPGHTTPServer)
+        rpg_srv = server.RPGHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
+        rpg_port = rpg_srv.server_address[1]
+        rpg_thread = threading.Thread(target=rpg_srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        rpg_thread.start()
+        try:
+            held = 0
+            while rpg_srv._request_sem.acquire(blocking=False):
+                held += 1
+            try:
+                with socket.create_connection(("127.0.0.1", rpg_port), timeout=5) as s:
+                    s.sendall(
+                        f"GET /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{rpg_port}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    )
+                    resp_busy = s.recv(4096)
+                self.assertTrue(resp_busy.startswith(b"HTTP/1.1 503"), resp_busy[:120])
+                self.assertIn(b"X-Content-Type-Options: nosniff", resp_busy)
+            finally:
+                for _ in range(held):
+                    rpg_srv._request_sem.release()
+
+            # Verify SSE semaphore cap returns 503
+            job = server._GenerationJob(story_id)
+            with server._generation_jobs_lock:
+                server._generation_jobs[story_id] = job
+            sse_held = 0
+            while rpg_srv._sse_sem.acquire(blocking=False):
+                sse_held += 1
+            try:
+                with socket.create_connection(("127.0.0.1", rpg_port), timeout=5) as s:
+                    s.sendall(
+                        f"GET /api/stories/{story_id}/generate/stream HTTP/1.1\r\nHost: 127.0.0.1:{rpg_port}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    )
+                    resp_sse_busy = s.recv(4096)
+                self.assertTrue(resp_sse_busy.startswith(b"HTTP/1.1 503"), resp_sse_busy[:120])
+            finally:
+                for _ in range(sse_held):
+                    rpg_srv._sse_sem.release()
+                with server._generation_jobs_lock:
+                    server._generation_jobs.pop(story_id, None)
+        finally:
+            rpg_srv.shutdown()
+            rpg_srv.server_close()
+            rpg_thread.join(timeout=2.0)
+
+        # 5. Sanitized error responses (no raw exception strings or upstream bodies)
+        resp_bad_json = _send_raw_http(
+            f"POST /api/settings HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: 5\r\nConnection: close\r\n\r\n{{bad!".encode("ascii")
+        )
+        self.assertTrue(resp_bad_json.startswith(b"HTTP/1.1 400"), resp_bad_json[:120])
+        self.assertNotIn(b"Expecting property name", resp_bad_json)
+
+        with mock.patch.object(server, "fetch_aidungeon_url_payload", side_effect=RuntimeError("INTERNAL_SECRET_PATH_XYZ")):
+            with self.assertRaises(urllib.error.HTTPError) as cm_imp:
+                self._req("POST", "/api/scenarios/import-url", {"url": "https://play.aidungeon.com/scenario/abc/test"})
+            self.assertEqual(cm_imp.exception.code, 502)
+            body_imp = cm_imp.exception.read().decode("utf-8")
+            cm_imp.exception.close()
+            self.assertNotIn("INTERNAL_SECRET_PATH_XYZ", body_imp)
+
+        with mock.patch.object(server, "_safe_urlopen", side_effect=OSError("INTERNAL_SOCK_ERR_SECRET")):
+            st_info = server.check_llm_status()
+            self.assertNotIn("INTERNAL_SOCK_ERR_SECRET", st_info["detail"])
+
+    def test_76_serve_script_validation_and_community_sha_pinning(self):
+        import hashlib
+        import stat as stat_mod
+
+        tmp_script = Path(self.tmp.name) / "serve_check.sh"
+        tmp_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        orig_proc = server._llm_proc
+        orig_script = server.SERVE_SCRIPT
+        orig_logs = server.LOGS_DIR
+        try:
+            server._llm_proc = None
+            server.SERVE_SCRIPT = tmp_script
+            server.LOGS_DIR = Path(self.tmp.name) / "private_logs"
+
+            with mock.patch.object(server, "check_llm_status", return_value={"state": "offline", "detail": "offline"}):
+                # 1. Reject group-writable and world-writable serve scripts
+                os.chmod(tmp_script, 0o770)
+                res_grp = server.start_llm_server()
+                self.assertFalse(res_grp["started"])
+                self.assertIn("group- or world-writable", res_grp["message"])
+
+                os.chmod(tmp_script, 0o757)
+                res_world = server.start_llm_server()
+                self.assertFalse(res_world["started"])
+                self.assertIn("group- or world-writable", res_world["message"])
+
+                # 2. Respect DISABLE_LLM_START / ALLOW_LLM_START
+                os.chmod(tmp_script, 0o700)
+                with mock.patch.dict(os.environ, {"DISABLE_LLM_START": "1"}):
+                    res_dis = server.start_llm_server()
+                    self.assertFalse(res_dis["started"])
+                    self.assertIn("disabled", res_dis["message"])
+
+                # 3. Safe 0o700 script launches and creates private 0o700 dir + 0o600 log file
+                class FakeProc:
+                    def poll(self):
+                        return 0
+
+                with mock.patch("subprocess.Popen", return_value=FakeProc()) as popen_mock:
+                    res_ok = server.start_llm_server()
+                self.assertTrue(res_ok["started"])
+                self.assertEqual(popen_mock.call_count, 1)
+                self.assertEqual(stat_mod.S_IMODE(os.stat(server.LOGS_DIR).st_mode), 0o700)
+                self.assertEqual(stat_mod.S_IMODE(os.stat(server.LOGS_DIR / "llama-server.log").st_mode), 0o600)
+        finally:
+            server._llm_proc = orig_proc
+            server.SERVE_SCRIPT = orig_script
+            server.LOGS_DIR = orig_logs
+
+        # 4. COMMUNITY_SCRIPTS pinned to immutable 40-hex commit SHA + 64-hex SHA-256 digests
+        for kind, meta in harness.COMMUNITY_SCRIPTS.items():
+            commit = meta.get("commit", "")
+            self.assertRegex(commit, r"^[0-9a-f]{40}$", kind)
+            self.assertIn(f"/{commit}/src", meta["raw_base"], kind)
+            self.assertNotIn("/main/", meta["raw_base"], kind)
+            for fn in ("library.js", "input.js", "context.js", "output.js"):
+                self.assertRegex(meta["sha256"][fn], r"^[0-9a-f]{64}$", (kind, fn))
+
+        # 5. _fetch_community_source enforces SHA-256 and HTTPS raw.githubusercontent.com
+        payload = b"const ok = 1;\n"
+        good_sha = hashlib.sha256(payload).hexdigest()
+
+        class FakeResp:
+            def __init__(self, data: bytes):
+                self._data = data
+            def read(self, _n=-1):
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        raw_base = harness.COMMUNITY_SCRIPTS["inner_self"]["raw_base"]
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp(payload)):
+            self.assertEqual(
+                harness._fetch_community_source(raw_base, "input.js", expected_sha256=good_sha),
+                payload.decode("utf-8"),
+            )
+            with self.assertRaises(harness.CommunityScriptIntegrityError):
+                harness._fetch_community_source(raw_base, "input.js", expected_sha256="0" * 64)
+
+        with self.assertRaises(harness.CommunityScriptIntegrityError):
+            harness._fetch_community_source("https://evil.example.com/src", "input.js", expected_sha256=good_sha)
 
 
 if __name__ == "__main__":

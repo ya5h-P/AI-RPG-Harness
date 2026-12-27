@@ -6,11 +6,13 @@ import hmac
 import http.client
 import ipaddress
 import json
+import logging
 import mimetypes
 import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -107,6 +109,27 @@ import chronicle
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
 LOGS_DIR = BASE_DIR / "data" / "logs"
+
+_logger = logging.getLogger("ai_rpg_harness")
+_SECURITY_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'; "
+    "object-src 'none'"
+)
+REQUEST_BODY_TIMEOUT_SECONDS = max(
+    1.0, float(os.environ.get("REQUEST_BODY_TIMEOUT_SECONDS", "15") or 15)
+)
+
+
+def _log_server_error(context: str, exc: BaseException) -> None:
+    _logger.warning("%s: %s: %s", context, type(exc).__name__, exc)
 
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080").rstrip("/")
 _BOOT_LLM_URL = LLM_URL
@@ -930,23 +953,25 @@ def check_llm_status() -> dict[str, Any]:
                     status_info["detail"] = "Loading model into VRAM/RAM..."
                 else:
                     status_info["state"] = str(status_val)
-                    status_info["detail"] = body
+                    status_info["detail"] = "Upstream returned unexpected status"
         except urllib.error.HTTPError as e:
             with e:
-                body = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
+                _ = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES)
             if e.code == 503:
                 status_info["state"] = "loading"
                 status_info["detail"] = "Loading model into VRAM/RAM..."
             elif e.code != 404:
+                _log_server_error("check_llm_status /health", e)
                 status_info["state"] = "error"
-                status_info["detail"] = f"HTTP {e.code}: {body[:200]}"
+                status_info["detail"] = f"Upstream returned HTTP {e.code}"
                 return status_info
         except Exception as e:
             if _is_managed_proc_alive():
                 status_info["state"] = "loading"
                 status_info["detail"] = f"Starting LLM on {host}:{port}..."
                 return status_info
-            status_info["detail"] = str(e)
+            _log_server_error("check_llm_status /health", e)
+            status_info["detail"] = "Endpoint unreachable"
             return status_info
 
     # Query /v1/models (works for llama-server, Ollama, LM Studio, vLLM, OpenRouter, OpenAI, etc.)
@@ -968,7 +993,7 @@ def check_llm_status() -> dict[str, Any]:
     except urllib.error.HTTPError as e:
         with e:
             if status_info["state"] == "offline":
-                body = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
+                _ = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES)
                 if e.code in (401, 403):
                     status_info["state"] = "error"
                     status_info["detail"] = f"Authentication failed (HTTP {e.code})"
@@ -977,11 +1002,13 @@ def check_llm_status() -> dict[str, Any]:
                     status_info["state"] = "ready"
                     status_info["detail"] = "Configured endpoint (model list unavailable)"
                 else:
+                    _log_server_error("check_llm_status /v1/models", e)
                     status_info["state"] = "error"
-                    status_info["detail"] = f"HTTP {e.code}: {body[:200]}"
+                    status_info["detail"] = f"Upstream returned HTTP {e.code}"
     except Exception as e:
         if status_info["state"] == "offline":
-            status_info["detail"] = str(e)
+            _log_server_error("check_llm_status /v1/models", e)
+            status_info["detail"] = "Endpoint unreachable"
 
     if status_info["state"] == "ready":
         active_model = str(status_info.get("model") or "").strip()
@@ -1043,16 +1070,66 @@ def _is_managed_proc_alive() -> bool:
         return True
 
 
+def _is_llm_start_disabled() -> bool:
+    if os.environ.get("DISABLE_LLM_START", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    allow_val = os.environ.get("ALLOW_LLM_START", "").strip().lower()
+    if allow_val in ("0", "false", "no", "off"):
+        return True
+    return False
+
+
+def _validate_serve_script(script_path: Path | None) -> tuple[Path | None, str | None]:
+    if script_path is None:
+        return None, "Set LLAMA_SERVE_SCRIPT or start an OpenAI-compatible LLM server at LLM_URL."
+    try:
+        resolved = script_path.resolve(strict=True)
+        st = os.stat(resolved)
+    except OSError:
+        return None, "Set LLAMA_SERVE_SCRIPT or start an OpenAI-compatible LLM server at LLM_URL."
+    if not stat.S_ISREG(st.st_mode):
+        return None, "Configured serve script must be a regular file."
+    if hasattr(os, "getuid"):
+        if st.st_uid != os.getuid():
+            return None, "Refusing to execute serve script not owned by the current user."
+        if (st.st_mode & 0o022) != 0:
+            return None, "Refusing to execute group- or world-writable serve script."
+    return resolved, None
+
+
+def _open_private_log(log_path: Path):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(log_path.parent, 0o700)
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(log_path), flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    return os.fdopen(fd, "ab")
+
+
 def start_llm_server() -> dict[str, Any]:
     global _llm_proc
     status = check_llm_status()
+    if _is_llm_start_disabled():
+        return {
+            "started": False,
+            "message": "LLM server start is disabled by configuration.",
+            "status": status,
+        }
     if status["state"] in ("ready", "loading"):
         return {"started": False, "message": "LLM server is already running", "status": status}
 
-    if SERVE_SCRIPT is None or not SERVE_SCRIPT.exists():
+    resolved_script, err_msg = _validate_serve_script(SERVE_SCRIPT)
+    if resolved_script is None:
         return {
             "started": False,
-            "message": "Set LLAMA_SERVE_SCRIPT or start an OpenAI-compatible LLM server at LLM_URL.",
+            "message": err_msg or "Serve script unavailable.",
             "status": status,
         }
 
@@ -1061,12 +1138,11 @@ def start_llm_server() -> dict[str, Any]:
         if _llm_proc is not None and _llm_proc.poll() is None:
             already_starting = True
         else:
-            LOGS_DIR.mkdir(parents=True, exist_ok=True)
             log_path = LOGS_DIR / "llama-server.log"
-            with open(log_path, "ab") as log_file:
+            with _open_private_log(log_path) as log_file:
                 _llm_proc = subprocess.Popen(
-                    ["bash", str(SERVE_SCRIPT)],
-                    cwd=str(SERVE_SCRIPT.parent),
+                    ["bash", str(resolved_script)],
+                    cwd=str(resolved_script.parent),
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
@@ -1081,7 +1157,7 @@ def start_llm_server() -> dict[str, Any]:
 
     return {
         "started": True,
-        "message": f"Launched {SERVE_SCRIPT.name}",
+        "message": f"Launched {resolved_script.name}",
         "log_path": str(LOGS_DIR / "llama-server.log"),
         "status": check_llm_status(),
     }
@@ -1091,6 +1167,45 @@ class RPGHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     allowed_hosts: set[str] | None = None
+    max_concurrent_requests: int = max(8, int(os.environ.get("MAX_CONCURRENT_REQUESTS", "64") or 64))
+    max_concurrent_sse: int = max(4, int(os.environ.get("MAX_CONCURRENT_SSE", "16") or 16))
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._request_sem = threading.BoundedSemaphore(self.max_concurrent_requests)
+        self._sse_sem = threading.BoundedSemaphore(self.max_concurrent_sse)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._request_sem.acquire(blocking=False):
+            try:
+                body = b'{"error": "Server busy"}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"X-Content-Type-Options: nosniff\r\n"
+                    b"X-Frame-Options: DENY\r\n"
+                    b"Referrer-Policy: no-referrer\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._request_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._request_sem.release()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # Clients disconnecting mid-request (page reloads, closed tabs, phone
@@ -1106,6 +1221,14 @@ class RPGHTTPServer(ThreadingHTTPServer):
 
 
 class _PayloadTooLargeError(ValueError):
+    pass
+
+
+class _UnsupportedTransferEncodingError(ValueError):
+    pass
+
+
+class _RequestTimeoutError(TimeoutError):
     pass
 
 
@@ -1209,8 +1332,21 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if not self._check_origin_and_fetch_site():
             return False
 
-        raw_len = (self.headers.get("Content-Length") or "").strip()
-        has_body = bool(self.headers.get("Transfer-Encoding")) or (raw_len.isdigit() and int(raw_len) > 0)
+        if self.headers.get("Transfer-Encoding"):
+            self._send_error_json(501, "Transfer-Encoding is not supported")
+            return False
+
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if len(cl_headers) > 1:
+            self._send_error_json(400, "Multiple Content-Length headers are not allowed")
+            return False
+        has_body = False
+        if len(cl_headers) == 1:
+            raw_len = str(cl_headers[0]).strip()
+            if not re.fullmatch(r"[0-9]+", raw_len):
+                self._send_error_json(400, "Invalid Content-Length header")
+                return False
+            has_body = int(raw_len) > 0
         if has_body:
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if ctype != "application/json":
@@ -1221,20 +1357,53 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         return self._check_auth(parsed_path)
 
     def _read_json_body(self, *, allow_list: bool = False) -> Any:
-        raw_len = self.headers.get("Content-Length", "0") or "0"
-        try:
+        if self.headers.get("Transfer-Encoding"):
+            raise _UnsupportedTransferEncodingError("Transfer-Encoding is not supported")
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if len(cl_headers) > 1:
+            raise ValueError("Multiple Content-Length headers are not allowed")
+        if not cl_headers:
+            length = 0
+        else:
+            raw_len = str(cl_headers[0]).strip()
+            if not re.fullmatch(r"[0-9]+", raw_len):
+                raise ValueError("Invalid Content-Length header")
             length = int(raw_len)
-        except (TypeError, ValueError):
-            raise ValueError("Invalid Content-Length header")
-        if length < 0:
-            raise ValueError("Invalid Content-Length header")
         if length > MAX_JSON_BODY_BYTES:
             raise _PayloadTooLargeError("Request body too large")
         if length == 0:
             return {}
-        raw = self.rfile.read(length)
-        if not raw:
-            return {}
+
+        chunks: list[bytes] = []
+        remaining_bytes = length
+        deadline = time.monotonic() + REQUEST_BODY_TIMEOUT_SECONDS
+        conn = getattr(self, "connection", None)
+        orig_timeout = conn.gettimeout() if (conn is not None and hasattr(conn, "gettimeout")) else None
+        try:
+            while remaining_bytes > 0:
+                time_left = deadline - time.monotonic()
+                if time_left <= 0:
+                    raise _RequestTimeoutError("Request body read timed out")
+                if conn is not None and hasattr(conn, "settimeout"):
+                    conn.settimeout(min(time_left, 5.0))
+                try:
+                    chunk = self.rfile.read(min(remaining_bytes, 65536))
+                except (TimeoutError, socket.timeout) as exc:
+                    if time.monotonic() >= deadline:
+                        raise _RequestTimeoutError("Request body read timed out") from exc
+                    continue
+                if not chunk:
+                    raise ValueError("Incomplete request body")
+                chunks.append(chunk)
+                remaining_bytes -= len(chunk)
+        finally:
+            if conn is not None and hasattr(conn, "settimeout"):
+                try:
+                    conn.settimeout(orig_timeout)
+                except OSError:
+                    pass
+
+        raw = b"".join(chunks)
         parsed = json.loads(raw.decode("utf-8"))
         if allow_list:
             if not isinstance(parsed, (dict, list)):
@@ -1252,6 +1421,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return False
         return True
 
+    def _send_security_headers(self, *, include_csp: bool = True) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if include_csp:
+            self.send_header("Content-Security-Policy", _SECURITY_CSP)
+
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload).encode("utf-8")
         accept_enc = self.headers.get("Accept-Encoding", "") if getattr(self, "headers", None) else ""
@@ -1265,6 +1441,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -1278,10 +1455,24 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         try:
             target = (STATIC_DIR / rel_path).resolve()
         except (ValueError, OSError):
-            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            body = b"Not found"
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
             return
         if not target.is_relative_to(STATIC_DIR.resolve()) or not target.is_file():
-            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            body = b"Not found"
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         content = target.read_bytes()
@@ -1305,6 +1496,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(content)
 
@@ -1314,45 +1506,54 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _stream_job_sse(self, job: _GenerationJob, after_index: int = 0) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
+        sse_sem = getattr(self.server, "_sse_sem", None)
+        if sse_sem is not None and not sse_sem.acquire(blocking=False):
+            self._send_error_json(503, "Too many active stream connections")
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self._send_security_headers()
+            self.end_headers()
 
-        idx = max(0, int(after_index))
-        while True:
-            batch: list[tuple[str, dict[str, Any]]] = []
-            send_keepalive = False
-            with job.cond:
-                if idx < len(job.events):
-                    batch = list(job.events[idx:])
-                    idx += len(batch)
-                elif job.done:
-                    return
-                else:
-                    job.cond.wait(timeout=15.0)
+            idx = max(0, int(after_index))
+            while True:
+                batch: list[tuple[str, dict[str, Any]]] = []
+                send_keepalive = False
+                with job.cond:
                     if idx < len(job.events):
                         batch = list(job.events[idx:])
                         idx += len(batch)
                     elif job.done:
                         return
                     else:
-                        send_keepalive = True
+                        job.cond.wait(timeout=15.0)
+                        if idx < len(job.events):
+                            batch = list(job.events[idx:])
+                            idx += len(batch)
+                        elif job.done:
+                            return
+                        else:
+                            send_keepalive = True
 
-            if send_keepalive:
-                try:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    return
-                continue
+                if send_keepalive:
+                    try:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                    continue
 
-            for ev_name, ev_data in batch:
-                try:
-                    self._send_sse_event(ev_name, ev_data)
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    return
+                for ev_name, ev_data in batch:
+                    try:
+                        self._send_sse_event(ev_name, ev_data)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+        finally:
+            if sse_sem is not None:
+                sse_sem.release()
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -1448,6 +1649,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Disposition", disp)
                 self.send_header("Content-Length", str(len(zip_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(zip_bytes)
                 return
@@ -1472,6 +1675,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
+                self._send_security_headers()
                 self.end_headers()
                 self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_client_dict()})
                 return
@@ -1543,11 +1747,24 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         )
         try:
             body = self._read_json_body(allow_list=allow_list_body)
+        except _UnsupportedTransferEncodingError as e:
+            self._send_error_json(501, str(e))
+            return
         except _PayloadTooLargeError as e:
             self._send_error_json(413, str(e))
             return
+        except _RequestTimeoutError:
+            self._send_error_json(408, "Request body read timed out")
+            return
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send_error_json(400, "Invalid JSON body")
+            return
+        except ValueError as e:
+            self._send_error_json(400, str(e))
+            return
         except Exception as e:
-            self._send_error_json(400, f"Invalid JSON body: {e}")
+            _log_server_error("POST _read_json_body", e)
+            self._send_error_json(400, "Invalid JSON body")
             return
 
         if path == "/api/llm/start":
@@ -1629,7 +1846,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, str(e))
                 return
             except Exception as e:
-                self._send_error_json(502, str(e))
+                _log_server_error("POST /api/scripts/install-community", e)
+                self._send_error_json(502, "Failed to install community script")
                 return
             self._send_json(200, {"script": sc.to_dict()})
             return
@@ -1679,7 +1897,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, str(e))
                 return
             except Exception as e:
-                self._send_error_json(502, f"Failed to fetch AI Dungeon scenario: {e}")
+                _log_server_error("POST /api/scenarios/import-url", e)
+                self._send_error_json(502, "Failed to fetch AI Dungeon scenario")
                 return
             finally:
                 _url_import_semaphore.release()
@@ -1812,7 +2031,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, str(e))
                 return
             except RuntimeError as e:
-                self._send_error_json(502, str(e))
+                _log_server_error("POST /api/stories", e)
+                self._send_error_json(502, "Failed to initialize story scripts")
                 return
             if "plot_essentials" in body and body["plot_essentials"] is not None:
                 story.plot_essentials = str(body["plot_essentials"])
@@ -1938,11 +2158,24 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json_body()
+        except _UnsupportedTransferEncodingError as e:
+            self._send_error_json(501, str(e))
+            return
         except _PayloadTooLargeError as e:
             self._send_error_json(413, str(e))
             return
+        except _RequestTimeoutError:
+            self._send_error_json(408, "Request body read timed out")
+            return
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            self._send_error_json(400, "Invalid JSON body")
+            return
+        except ValueError as e:
+            self._send_error_json(400, str(e))
+            return
         except Exception as e:
-            self._send_error_json(400, f"Invalid JSON body: {e}")
+            _log_server_error("PATCH _read_json_body", e)
+            self._send_error_json(400, "Invalid JSON body")
             return
 
         if parts == ["api", "settings"]:
@@ -2340,10 +2573,12 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 summary = _extract_chat_content(data)
         except urllib.error.HTTPError as e:
             e.close()
-            self._send_error_json(503, f"Could not summarize via LLM endpoint: {e}")
+            _log_server_error("POST summarize", e)
+            self._send_error_json(503, f"Could not summarize via LLM endpoint (HTTP {e.code})")
             return
         except Exception as e:
-            self._send_error_json(503, f"Could not summarize via LLM endpoint: {e}")
+            _log_server_error("POST summarize", e)
+            self._send_error_json(503, "Could not summarize via LLM endpoint")
             return
 
         if not summary:
@@ -2535,10 +2770,12 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             )
         except urllib.error.HTTPError as e:
             e.close()
-            self._send_error_json(502, f"Could not generate Story Card entry: {e}")
+            _log_server_error("POST generate story card", e)
+            self._send_error_json(502, f"Could not generate Story Card entry (HTTP {e.code})")
             return
         except Exception as e:
-            self._send_error_json(502, f"Could not generate Story Card entry: {e}")
+            _log_server_error("POST generate story card", e)
+            self._send_error_json(502, "Could not generate Story Card entry")
             return
         wrap = str(body.get("wrap") or "")
         if wrap == "{}" and entry and not (entry.startswith("{") and entry.endswith("}")):
@@ -2881,10 +3118,11 @@ def _run_generation_job(
                 )
                 with _safe_urlopen(req, timeout=180) as resp:
                     if resp.status != 200:
-                        err_body = _read_bounded_bytes(resp, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
+                        _ = _read_bounded_bytes(resp, _MAX_UPSTREAM_ERROR_BYTES)
+                        _logger.warning("LLM stream returned HTTP %s", resp.status)
                         job.emit(
                             "error",
-                            {"message": f"LLM returned HTTP {resp.status}: {err_body[:300]}"},
+                            {"message": f"LLM returned HTTP {resp.status}"},
                         )
                         return False, None, False
 
@@ -3033,20 +3271,22 @@ def _run_generation_job(
             except urllib.error.HTTPError as e:
                 with e:
                     try:
-                        err_body = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES).decode("utf-8", errors="replace")
+                        _ = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES)
                     except Exception:
-                        err_body = str(e)
+                        pass
+                _log_server_error("LLM stream HTTPError", e)
                 job.emit(
                     "error",
-                    {"message": f"LLM returned HTTP {e.code}: {err_body[:300]}"},
+                    {"message": f"LLM returned HTTP {e.code}"},
                 )
                 return False, None, False
             except Exception as e:
                 if job.cancel_event.is_set():
                     return False, turn_finish_reason, True
+                _log_server_error("LLM stream error", e)
                 job.emit(
                     "error",
-                    {"message": f"Could not reach LLM endpoint at {active_url}: {e}."},
+                    {"message": f"Could not reach LLM endpoint at {active_url}."},
                 )
                 return False, None, False
             finally:
@@ -3851,9 +4091,11 @@ def _run_chronicle_update(
                         chronicle.append_log(ch, f"compress-skip:{comp['title']}")
                     save_story(latest)
     except Exception as e:
+        _log_server_error("Chronicle updater", e)
+        err_msg = f"Chronicle update failed (HTTP {e.code})" if isinstance(e, urllib.error.HTTPError) else "Chronicle update failed"
         with _chronicle_lock:
             if _chronicle_epochs.get(story_id) == epoch:
-                _chronicle_last_error[story_id] = str(e)[:200]
+                _chronicle_last_error[story_id] = err_msg
     finally:
         with _chronicle_cond:
             if _chronicle_inflight.get(story_id) == epoch:
