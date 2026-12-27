@@ -14,6 +14,7 @@
     isGenerating: false,
     isMutating: false,
     userStoppedGeneration: false,
+    pendingStopPromise: null,
     abortController: null,
     editingSegmentId: null,
     inlineEditRange: null,
@@ -222,9 +223,7 @@
     scenarioPreviewTitle: document.getElementById("scenario-preview-title"),
     scenarioPreviewType: document.getElementById("scenario-preview-type"),
     scenarioPreviewTags: document.getElementById("scenario-preview-tags"),
-    scenarioPreviewDescSection: document.getElementById("scenario-preview-desc-section"),
     scenarioPreviewDesc: document.getElementById("scenario-preview-desc"),
-    scenarioPreviewOpeningSection: document.getElementById("scenario-preview-opening-section"),
     scenarioPreviewOpening: document.getElementById("scenario-preview-opening"),
     btnCloseScenarioPreview: document.getElementById("btn-close-scenario-preview"),
     btnScenarioPreviewClose: document.getElementById("btn-scenario-preview-close"),
@@ -242,13 +241,6 @@
     btnBackPlaySetup: document.getElementById("btn-back-play-setup"),
     btnNextPlaySetup: document.getElementById("btn-next-play-setup"),
     btnConfirmPlaySetup: document.getElementById("btn-confirm-play-setup"),
-    composer: document.querySelector(".composer"),
-    composerTop: document.querySelector(".composer-top"),
-    chatSetupBar: document.getElementById("chat-setup-bar"),
-    btnChatSetupBack: document.getElementById("btn-chat-setup-back"),
-    btnChatSetupCancel: document.getElementById("btn-chat-setup-cancel"),
-    btnChatSetupInnerSelf: document.getElementById("btn-chat-setup-inner-self"),
-    btnChatSetupAutoCards: document.getElementById("btn-chat-setup-auto-cards"),
 
     storyFeed: document.getElementById("story-feed"),
     scriptMessageBanner: document.getElementById("script-message-banner"),
@@ -367,21 +359,6 @@
     const hasRedoStack = Boolean(state.currentStory?.can_redo) || (state.currentStory?.redo_stack || []).length > 0;
 
     const hasInput = Boolean(els.playerInput.value.trim());
-
-    if (state.chatSetup) {
-      const starting = Boolean(state.chatSetup.starting);
-      els.btnSend.textContent = starting ? "Starting..." : "Send";
-      els.btnSend.title = starting ? "Starting story..." : "Send answer";
-      els.btnSend.classList.remove("danger");
-      els.btnSend.disabled = starting || !hasInput;
-      els.btnAddOnly.disabled = true;
-      els.btnUndo.disabled = true;
-      els.btnRedo.disabled = true;
-      els.btnRetry.disabled = true;
-      els.btnRetryChanges.disabled = true;
-      els.btnErase.disabled = true;
-      return;
-    }
 
     els.btnSend.textContent = genBusy ? "Stop" : (hasInput ? "Send" : "Continue");
     els.btnSend.title = genBusy
@@ -1114,18 +1091,15 @@
     syncThinkingLimitControls(s.settings?.thinking_max_tokens ?? null, true);
   }
 
-  async function cycleRetryVariant(dir, variantIdx = null) {
+  async function cycleRetryVariant(dir) {
     await runStoryMutation(async (targetId) => {
-      const payload = variantIdx !== null ? { variant_idx: variantIdx } : { direction: dir };
       const res = await api(
         `/api/stories/${encodeURIComponent(targetId)}/retry-cycle`,
-        { method: "POST", body: JSON.stringify(payload) }
+        { method: "POST", body: JSON.stringify({ direction: dir }) }
       );
       if (state.currentStory?.id !== targetId) return;
       state.currentStory = res.story;
-      if (variantIdx === null) {
-        renderStoryFeed();
-      }
+      renderStoryFeed();
       refreshStoriesList();
     });
   }
@@ -1898,15 +1872,6 @@
     if (els.composer) {
       els.composer.classList.toggle("hidden", isChatSetup || Boolean(state.editingSegmentId));
     }
-    if (els.composerTop) {
-      els.composerTop.classList.toggle("hidden", isChatSetup);
-    }
-    if (els.btnAddOnly) {
-      els.btnAddOnly.classList.toggle("hidden", isChatSetup);
-    }
-    if (els.chatSetupBar) {
-      els.chatSetupBar.classList.toggle("hidden", !isChatSetup);
-    }
     els.storyTitle.readOnly = isChatSetup;
     if (isChatSetup && state.chatSetup) {
       els.storyTitle.value = state.chatSetup.scenario.name || "New Adventure";
@@ -2321,7 +2286,7 @@
     state.previewScenario = null;
   }
 
-  function buildScenarioCardElement(sc, { isHome = false } = {}) {
+  function buildScenarioCardElement(sc) {
     const typeLabel = sc.scenario_type === "multiple_choice"
       ? "Multiple Choice"
       : sc.scenario_type === "character_creator"
@@ -2334,40 +2299,31 @@
       : sc.opening || "(No opening message)";
 
     const card = document.createElement("div");
-    card.className = isHome ? "home-card clickable" : "scenario-card";
-    if (isHome) {
-      card.tabIndex = 0;
-      card.setAttribute("role", "button");
-      card.setAttribute("aria-label", `Preview scenario ${sc.name}`);
-      card.onclick = () => openScenarioPreview(sc);
-      card.addEventListener("keydown", (e) => {
-        if (e.target === card && (e.key === "Enter" || e.key === " ")) {
-          e.preventDefault();
-          openScenarioPreview(sc);
-        }
-      });
-    }
+    card.className = "home-card clickable";
+    card.tabIndex = 0;
+    card.setAttribute("role", "button");
+    card.setAttribute("aria-label", `Preview scenario ${sc.name}`);
+    card.onclick = () => openScenarioPreview(sc);
+    card.addEventListener("keydown", (e) => {
+      if (e.target === card && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        openScenarioPreview(sc);
+      }
+    });
 
-    if (isHome) {
-      const head = document.createElement("div");
-      head.className = "home-card-head";
-      const title = document.createElement("div");
-      title.className = "home-card-title";
-      title.textContent = sc.name;
-      const badge = document.createElement("span");
-      badge.className = "home-card-badge";
-      badge.textContent = typeLabel;
-      head.append(title, badge);
-      card.appendChild(head);
-    } else {
-      const title = document.createElement("div");
-      title.className = "scenario-card-title";
-      title.textContent = sc.scenario_type && sc.scenario_type !== "story" ? `${sc.name} · ${typeLabel}` : sc.name;
-      card.appendChild(title);
-    }
+    const head = document.createElement("div");
+    head.className = "home-card-head";
+    const title = document.createElement("div");
+    title.className = "home-card-title";
+    title.textContent = sc.name;
+    const badge = document.createElement("span");
+    badge.className = "home-card-badge";
+    badge.textContent = typeLabel;
+    head.append(title, badge);
+    card.appendChild(head);
 
     const opening = document.createElement("div");
-    opening.className = isHome ? "home-card-desc" : "scenario-card-opening";
+    opening.className = "home-card-desc";
     opening.textContent = sc.description || summaryText;
 
     let tagsEl = null;
@@ -2393,11 +2349,10 @@
     }
 
     const actions = document.createElement("div");
-    actions.className = isHome ? "home-card-actions" : "scenario-card-actions";
+    actions.className = "home-card-actions";
 
     const rightBtns = document.createElement("div");
-    rightBtns.className = isHome ? "home-card-btns" : "";
-    if (!isHome) rightBtns.style.display = "contents";
+    rightBtns.className = "home-card-btns";
 
     const editBtn = document.createElement("button");
     editBtn.type = "button";
@@ -2409,7 +2364,7 @@
       try {
         const full = await ensureFullScenario(sc);
         loadScenarioIntoEditor(full);
-        if (isHome) openScenarioModal();
+        openScenarioModal();
         els.scenarioNameInput.focus();
       } catch (err) {
         showError(err.message);
@@ -2444,7 +2399,7 @@
     rightBtns.append(editBtn, delBtn);
     const playBtn = document.createElement("button");
     playBtn.type = "button";
-    playBtn.className = isHome ? "primary-btn home-card-play-btn" : "primary-btn";
+    playBtn.className = "primary-btn home-card-play-btn";
     playBtn.textContent = "Play";
     playBtn.onclick = (e) => {
       e.stopPropagation();
@@ -2631,7 +2586,7 @@
 
     const frag = document.createDocumentFragment();
     for (const sc of filteredScenarios) {
-      frag.appendChild(buildScenarioCardElement(sc, { isHome: true }));
+      frag.appendChild(buildScenarioCardElement(sc));
     }
     els.homeScenariosGrid.appendChild(frag);
   }
@@ -2913,15 +2868,6 @@
     els.playSetupBody.innerHTML = "";
     syncPlaySetupScriptPills(ps);
 
-    const mcState =
-      sc.scenario_type === "multiple_choice"
-        ? resolveChoiceChain(sc, ps.choicePath || [], ps.choiceId)
-        : null;
-    const activeChoice = mcState ? mcState.activeChoice : null;
-    if (mcState) {
-      ps.choiceId = activeChoice ? activeChoice.id : null;
-    }
-
     if (sc.scenario_type === "character_creator") {
       if (ps.ccPhase === "gate") {
         els.playSetupSubtitle.textContent = "Choose One...";
@@ -3131,109 +3077,6 @@
       }
       return;
     }
-
-    // Non-Character-Creator scenarios ("story" and "multiple_choice"): no Quickstart or CC wizard
-    const hasMcBack = sc.scenario_type === "multiple_choice" && (ps.choicePath || []).length > 0;
-    els.btnBackPlaySetup.classList.toggle("hidden", !hasMcBack);
-    els.btnNextPlaySetup.classList.add("hidden");
-
-    if (sc.scenario_type === "multiple_choice") {
-      const chain = mcState?.chain || [];
-      const currentOptions = mcState?.currentOptions || [];
-      const canStartLeaf = Boolean(activeChoice);
-      els.btnConfirmPlaySetup.classList.toggle("hidden", !canStartLeaf);
-      els.playSetupSubtitle.textContent = canStartLeaf
-        ? "Choose an option (or fill placeholders) to start your adventure."
-        : "Select a branch to continue.";
-
-      if (chain.length > 0) {
-        const crumb = document.createElement("div");
-        crumb.className = "choice-breadcrumb";
-        crumb.textContent = [sc.name, ...chain.map((c) => c.label || "Option")].join(" › ");
-        els.playSetupBody.appendChild(crumb);
-      }
-
-      const lbl = document.createElement("label");
-      lbl.className = "field-label";
-      lbl.textContent =
-        chain.length > 0 ? chain[chain.length - 1].label || "Choose Sub-Option" : "Choose Path";
-      els.playSetupBody.appendChild(lbl);
-
-      const list = document.createElement("div");
-      list.className = "choice-pick-list";
-      for (const ch of currentOptions) {
-        const hasKids = Array.isArray(ch.choices) && ch.choices.length > 0;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className =
-          "choice-pick-btn" + (!hasKids && ps.choiceId === ch.id ? " selected" : "");
-        const headRow = document.createElement("div");
-        headRow.className = "choice-pick-head";
-        const title = document.createElement("strong");
-        title.textContent = ch.label || "Option";
-        headRow.appendChild(title);
-        if (hasKids) {
-          const arrow = document.createElement("span");
-          arrow.className = "choice-branch-pill";
-          arrow.textContent = `${ch.choices.length} options ›`;
-          headRow.appendChild(arrow);
-        }
-        const preview = document.createElement("span");
-        preview.className = "cc-card-entry";
-        preview.textContent = (ch.description || ch.opening || "").slice(0, 140);
-        btn.append(headRow, preview);
-        btn.onclick = () => {
-          if (hasKids) {
-            ps.choicePath = [...(ps.choicePath || []), ch.id];
-            ps.choiceId = null;
-          } else {
-            ps.choiceId = ch.id;
-          }
-          renderPlaySetupModal();
-        };
-        list.appendChild(btn);
-      }
-      els.playSetupBody.appendChild(list);
-    } else {
-      els.btnConfirmPlaySetup.classList.remove("hidden");
-      els.playSetupSubtitle.textContent = "Fill in these placeholders before the adventure begins.";
-    }
-
-    const placeholderChain = mcState ? mcState.effectiveChain : [];
-    const keys = extractScenarioPlaceholderKeys(sc, placeholderChain);
-    for (const key of keys) {
-      const field = document.createElement("div");
-      field.className = "form-field";
-      const label = document.createElement("label");
-      label.className = "field-label";
-      label.textContent = key === "character.name" ? "Enter your character's name..." : key;
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.value = ps.answers[key] || "";
-      inp.placeholder = label.textContent;
-      inp.oninput = () => {
-        ps.answers[key] = inp.value;
-      };
-      field.append(label, inp);
-      els.playSetupBody.appendChild(field);
-    }
-
-    if (sc.third_person && !sc.character_name && !keys.includes("character.name")) {
-      const field = document.createElement("div");
-      field.className = "form-field";
-      const label = document.createElement("label");
-      label.className = "field-label";
-      label.textContent = "Third Person Character Name";
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.value = ps.answers["character.name"] || "";
-      inp.placeholder = "Enter your character's name...";
-      inp.oninput = () => {
-        ps.answers["character.name"] = inp.value;
-      };
-      field.append(label, inp);
-      els.playSetupBody.appendChild(field);
-    }
   }
 
   function getChatSetupPlaceholderKeys(cs) {
@@ -3277,23 +3120,6 @@
       };
     }
     return null;
-  }
-
-  function syncChatSetupBar(cs) {
-    if (!cs) return;
-    if (els.btnChatSetupBack) {
-      els.btnChatSetupBack.classList.toggle("hidden", (cs.historyStack || []).length === 0 || cs.starting);
-    }
-    if (els.btnChatSetupInnerSelf) {
-      const isOn = Boolean(cs.enableInnerSelf);
-      els.btnChatSetupInnerSelf.classList.toggle("active", isOn);
-      els.btnChatSetupInnerSelf.setAttribute("aria-pressed", String(isOn));
-    }
-    if (els.btnChatSetupAutoCards) {
-      const acOn = Boolean(cs.enableAutoCards);
-      els.btnChatSetupAutoCards.classList.toggle("active", acOn);
-      els.btnChatSetupAutoCards.setAttribute("aria-pressed", String(acOn));
-    }
   }
 
   function renderChatSetupFeed() {
@@ -3503,7 +3329,6 @@
     }
     if (nextQ) {
       renderChatSetupFeed();
-      els.playerInput.focus({ preventScroll: true });
       return;
     }
     cs.starting = true;
@@ -3537,12 +3362,7 @@
       choiceId: cs.choiceId,
       placeholderIndex: cs.placeholderIndex,
       answers: { ...cs.answers },
-      transcriptLen: cs.transcript.length,
     });
-    cs.transcript.push(
-      { role: "prompt", text: q.prompt },
-      { role: "answer", text: ch.label || "Option" }
-    );
 
     const hasKids = Array.isArray(ch.choices) && ch.choices.length > 0;
     if (!cs.selectedByLevel) cs.selectedByLevel = {};
@@ -3553,8 +3373,6 @@
       cs.choiceId = ch.id;
       cs.placeholderIndex = 0;
     }
-    els.playerInput.value = "";
-    els.playerInput.style.height = "auto";
     await advanceChatSetupOrStart(cs);
   }
 
@@ -3563,46 +3381,16 @@
     if (!cs || cs.starting) return;
     const val = String(rawText || "").trim();
     const q = getChatSetupCurrentQuestion(cs);
-    if (!q) return;
-
-    if (q.kind === "choice") {
-      if (!val) return;
-      let matched = null;
-      if (/^\d+$/.test(val)) {
-        const idx = Number.parseInt(val, 10) - 1;
-        if (idx >= 0 && idx < q.options.length) {
-          matched = q.options[idx];
-        }
-      }
-      if (!matched) {
-        const lower = val.toLowerCase();
-        matched =
-          q.options.find((o) => (o.label || "").trim().toLowerCase() === lower) ||
-          q.options.find((o) => (o.label || "").trim().toLowerCase().startsWith(lower));
-      }
-      if (!matched) {
-        showError(`Please click an option or enter a number from 1 to ${q.options.length}.`);
-        return;
-      }
-      await selectChatSetupChoice(matched);
-      return;
-    }
+    if (!q || q.kind !== "placeholder") return;
 
     cs.historyStack.push({
       choicePath: [...cs.choicePath],
       choiceId: cs.choiceId,
       placeholderIndex: cs.placeholderIndex,
       answers: { ...cs.answers },
-      transcriptLen: cs.transcript.length,
     });
-    cs.transcript.push(
-      { role: "prompt", text: q.prompt },
-      { role: "answer", text: val }
-    );
     cs.answers[q.key] = val;
     cs.placeholderIndex += 1;
-    els.playerInput.value = "";
-    els.playerInput.style.height = "auto";
     await advanceChatSetupOrStart(cs);
   }
 
@@ -3613,17 +3401,11 @@
     cs.choicePath = prev.choicePath;
     cs.choiceId = prev.choiceId;
     cs.placeholderIndex = prev.placeholderIndex;
-    cs.transcript = cs.transcript.slice(0, prev.transcriptLen);
-    els.playerInput.value = "";
-    els.playerInput.style.height = "auto";
     renderChatSetupFeed();
-    els.playerInput.focus({ preventScroll: true });
   }
 
   function cancelChatSetup() {
     state.chatSetup = null;
-    els.playerInput.value = "";
-    els.playerInput.style.height = "auto";
     setActiveView("home");
   }
 
@@ -3664,15 +3446,12 @@
         choiceId: null,
         answers: {},
         placeholderIndex: 0,
-        transcript: [],
         historyStack: [],
         scriptPills,
         enableInnerSelf: preInnerSelf,
         enableAutoCards: preAutoCards,
         starting: false,
       };
-      els.playerInput.value = "";
-      els.playerInput.style.height = "auto";
       setActiveView("play");
       await advanceChatSetupOrStart(state.chatSetup);
       return;
@@ -4202,14 +3981,16 @@
 
   function requestStopGeneration(storyId) {
     state.userStoppedGeneration = true;
-    state.abortController?.abort();
-    wakeReconnectWait();
     if (storyId) {
-      api(`/api/stories/${encodeURIComponent(storyId)}/stop`, {
+      state.pendingStopPromise = api(`/api/stories/${encodeURIComponent(storyId)}/stop`, {
         method: "POST",
         body: "{}",
-      }).catch(() => {});
+      }).catch(() => null);
+    } else {
+      state.pendingStopPromise = null;
     }
+    state.abortController?.abort();
+    wakeReconnectWait();
   }
 
   function attachToGenerationStream(storyId) {
@@ -4609,27 +4390,33 @@
       if (ownsStream && err.name !== "AbortError" && state.currentStory?.id === streamStoryId) {
         showError(err.message);
       }
-      // Reload latest persisted state (includes partial tokens if user stopped mid-stream)
+      // Reload latest persisted state (includes restored retry or partial tokens if stopped)
       if (ownsStream && state.currentStory?.id === streamStoryId) {
+        let appliedFromStop = false;
         if (err.name === "AbortError" && state.userStoppedGeneration) {
-          await new Promise((r) => setTimeout(r, 250));
-        }
-        try {
-          let fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
-          const partialText = contentSpan.textContent.trim();
-          if (err.name === "AbortError" && state.userStoppedGeneration && receivedTokens && partialText) {
-            const lastText = fresh.story?.segments?.slice(-1)[0]?.text || "";
-            if (!lastText.includes(partialText)) {
-              await new Promise((r) => setTimeout(r, 350));
-              fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
-            }
-          }
-          if (state.abortController === myController && state.currentStory?.id === streamStoryId && fresh.story) {
-            state.currentStory = fresh.story;
+          const stopPromise = state.pendingStopPromise;
+          state.pendingStopPromise = null;
+          const stopRes = stopPromise ? await stopPromise : null;
+          if (
+            stopRes?.story &&
+            state.abortController === myController &&
+            state.currentStory?.id === streamStoryId
+          ) {
+            state.currentStory = stopRes.story;
             populateSettingsPanel();
+            appliedFromStop = true;
           }
-        } catch {
-          // ignore
+        }
+        if (!appliedFromStop) {
+          try {
+            const fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
+            if (state.abortController === myController && state.currentStory?.id === streamStoryId && fresh.story) {
+              state.currentStory = fresh.story;
+              populateSettingsPanel();
+            }
+          } catch {
+            // ignore
+          }
         }
       }
     } finally {
@@ -4670,10 +4457,6 @@
   }
 
   async function handleSend() {
-    if (state.chatSetup) {
-      await submitChatSetupAnswer(els.playerInput.value);
-      return;
-    }
     if (state.isGenerating) {
       requestStopGeneration(state.currentStory?.id);
       return;
@@ -4976,6 +4759,7 @@
 
   function abortActiveStream() {
     wakeReconnectWait();
+    state.pendingStopPromise = null;
     if (state.abortController) {
       const prev = state.abortController;
       state.abortController = null;
@@ -5882,30 +5666,10 @@
       state.playSetup.enableAutoCards = !state.playSetup.enableAutoCards;
       syncPlaySetupScriptPills(state.playSetup);
     });
-    els.btnChatSetupBack?.addEventListener("click", stepBackChatSetup);
-    els.btnChatSetupCancel?.addEventListener("click", cancelChatSetup);
-    els.btnChatSetupInnerSelf?.addEventListener("click", () => {
-      if (!state.chatSetup || state.chatSetup.starting) return;
-      state.chatSetup.enableInnerSelf = !state.chatSetup.enableInnerSelf;
-      syncChatSetupBar(state.chatSetup);
-    });
-    els.btnChatSetupAutoCards?.addEventListener("click", () => {
-      if (!state.chatSetup || state.chatSetup.starting) return;
-      state.chatSetup.enableAutoCards = !state.chatSetup.enableAutoCards;
-      syncChatSetupBar(state.chatSetup);
-    });
     els.btnCancelPlaySetup.addEventListener("click", closePlaySetupModal);
     els.btnBackPlaySetup.addEventListener("click", () => {
       const ps = state.playSetup;
       if (!ps) return;
-      if (ps.scenario?.scenario_type === "multiple_choice") {
-        if ((ps.choicePath || []).length > 0) {
-          ps.choicePath.pop();
-          ps.choiceId = null;
-          renderPlaySetupModal();
-        }
-        return;
-      }
       if (ps.ccStep > 0) {
         ps.ccStep -= 1;
       } else {
@@ -5925,10 +5689,6 @@
       const ps = state.playSetup;
       if (!ps) return;
       const sc = ps.scenario;
-      const fullPath =
-        sc.scenario_type === "multiple_choice"
-          ? [...(ps.choicePath || []), ...(ps.choiceId ? [ps.choiceId] : [])]
-          : null;
       const origLabel = els.btnConfirmPlaySetup.textContent;
       els.btnConfirmPlaySetup.disabled = true;
       if (ps.enableInnerSelf || ps.enableAutoCards) {
@@ -5936,11 +5696,9 @@
       }
       try {
         await startStoryFromScenario(sc.id, {
-          choiceId: ps.choiceId,
-          choicePath: fullPath,
           placeholderAnswers: ps.answers,
           selectedCardIds: Array.from(ps.selectedCardIds),
-          autoGenerate: sc.scenario_type === "character_creator",
+          autoGenerate: true,
           enableInnerSelf: Boolean(ps.enableInnerSelf),
           enableAutoCards: Boolean(ps.enableAutoCards),
           attachedScripts: serializeSetupScriptPills(ps.scriptPills),
@@ -6392,7 +6150,7 @@
       els.communityStatusPill.addEventListener("click", () => {
         if (!state.currentStory) return;
         els.drawerSettings.classList.remove("hidden");
-        const scriptsTab = document.querySelector('.drawer-tab[data-tab="scripts"]');
+        const scriptsTab = document.querySelector('.drawer-tab[data-drawer-tab="scripts"]');
         if (scriptsTab) scriptsTab.click();
       });
     }

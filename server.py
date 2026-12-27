@@ -48,6 +48,7 @@ from harness import (
     build_chat_messages,
     build_context_plan,
     compute_thinking_headroom,
+    CorruptStoryError,
     create_scenario,
     create_script,
     create_story_from_scenario,
@@ -1707,7 +1708,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if len(rest) != 1:
                 self._send_error_json(404, "Story not found")
                 return
-            story = load_story(rest[0])
+            try:
+                story = load_story(rest[0], raise_on_corrupt=True)
+            except CorruptStoryError:
+                self._send_error_json(500, "Story data is corrupted")
+                return
             if story is None:
                 self._send_error_json(404, "Story not found")
                 return
@@ -2106,7 +2111,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 job = _get_generation_job(story_id, include_recent_finished=False)
                 if job is not None:
                     job.cancel()
-                self._send_json(200, {"stopped": job is not None})
+                    with job.cond:
+                        job.cond.wait_for(lambda: job.done, timeout=2.0)
+                with get_story_lock(story_id):
+                    latest = load_story(story_id)
+                resp_payload: dict[str, Any] = {"stopped": job is not None}
+                if latest is not None:
+                    resp_payload["story"] = latest.to_client_dict()
+                self._send_json(200, resp_payload)
                 return
             if action == "summarize":
                 self._handle_summarize(story_id)
@@ -2354,20 +2366,32 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if target is None:
                     self._send_error_json(404, "Segment not found")
                     return
-                if "text" in body:
-                    new_text = str(body["text"]).strip()
-                    if new_text.lower() in ("/erase-to-here", "/eth"):
-                        erase_to_here(story, seg_id)
-                        _bump_chronicle_epoch(story_id)
-                        save_story(story)
-                        self._send_json(200, {"erased_to_here": True, "story": story.to_client_dict()})
-                        return
+                has_text = "text" in body
+                new_text = str(body["text"]).strip() if has_text else None
+                if has_text and new_text and new_text.lower() in ("/erase-to-here", "/eth"):
+                    erase_to_here(story, seg_id)
+                    _bump_chronicle_epoch(story_id)
+                    save_story(story)
+                    self._send_json(200, {"erased_to_here": True, "story": story.to_client_dict()})
+                    return
+                if has_text and not new_text:
+                    self._send_error_json(400, "Segment text cannot be empty")
+                    return
+                new_kind = (
+                    str(body["kind"])
+                    if "kind" in body and body["kind"] in ("opening", "say", "do", "story", "ai")
+                    else None
+                )
+                text_changed = has_text and new_text != target.text
+                kind_changed = new_kind is not None and new_kind != target.kind
+                if text_changed or kind_changed:
                     push_undo_snapshot(story)
-                    target.text = new_text
-                if "kind" in body and body["kind"] in ("opening", "say", "do", "story", "ai"):
-                    target.kind = str(body["kind"])
-                _bump_chronicle_epoch(story_id)
-                save_story(story)
+                    if text_changed and new_text is not None:
+                        target.text = new_text
+                    if kind_changed and new_kind is not None:
+                        target.kind = new_kind
+                    _bump_chronicle_epoch(story_id)
+                    save_story(story)
             self._send_json(200, {"story": story.to_client_dict()})
             return
 
@@ -3514,7 +3538,7 @@ def _run_generation_job(
                 _restore_popped_retry()
             if story.settings.auto_summarize or story.settings.memory_bank_enabled:
                 _schedule_memory_maintenance(story_id)
-        elif full_text:
+        elif full_text and popped_retry_seg is None:
             ai_seg, persisted_text, should_restore, story_deleted = _finalize_ai_segment(
                 full_text,
                 finish_label=finish_reason or "cancelled",

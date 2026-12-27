@@ -119,6 +119,15 @@ _QUOTED_SPEECH_SPLIT_RE = re.compile(
 )
 
 
+_ROMAN_NUMERAL_I_RE = re.compile(
+    r"\b(?:Henry|Edward|George|Charles|Louis|Richard|William|James|Elizabeth|Victoria|"
+    r"Peter|Philip|Frederick|Alexander|Nicholas|Ivan|Napoleon|King|Queen|Emperor|"
+    r"Empress|Pope|Prince|Duke|Act|Scene|Chapter|Part|Book|Volume|Tier|Rank|Stage|"
+    r"Phase|Level|Mark|Grade|Class|Type|War)\s+I\b"
+)
+_ROMAN_I_SENTINEL = "\x00ROMAN_I\x00"
+
+
 def _convert_first_person_to_second(text: str) -> str:
     """Convert first-person pronouns/verbs in `do` mode into second-person (skipping quoted speech)."""
     replacements = [
@@ -137,16 +146,24 @@ def _convert_first_person_to_second(text: str) -> str:
     ]
     parts = _QUOTED_SPEECH_SPLIT_RE.split(text)
     for i in range(0, len(parts), 2):
-        seg = parts[i]
+        seg = _ROMAN_NUMERAL_I_RE.sub(lambda m: m.group(0)[:-1] + _ROMAN_I_SENTINEL, parts[i])
         for pattern, repl in replacements:
             seg = re.sub(pattern, repl, seg, flags=re.IGNORECASE)
-        parts[i] = seg
+        parts[i] = seg.replace(_ROMAN_I_SENTINEL, "I")
     return "".join(parts)
 
 
 def _convert_first_person_to_third(text: str) -> str:
-    """Convert first-person object/possessive pronouns in third-person `do` mode (skipping quoted speech)."""
+    """Convert first-person pronouns in third-person `do` mode (skipping quoted speech)."""
     replacements = [
+        (r"\bi['’]m\b", "they're"),
+        (r"\bi['’]ve\b", "they've"),
+        (r"\bi['’]ll\b", "they'll"),
+        (r"\bi['’]d\b", "they'd"),
+        (r"\bi\s+am\b", "they are"),
+        (r"\bi\s+wasn['’]t\b", "they weren't"),
+        (r"\bi\s+was\b", "they were"),
+        (r"\bi\b", "they"),
         (r"\bmyself\b", "themselves"),
         (r"\bmine\b", "theirs"),
         (r"\bmy\b", "their"),
@@ -154,10 +171,10 @@ def _convert_first_person_to_third(text: str) -> str:
     ]
     parts = _QUOTED_SPEECH_SPLIT_RE.split(text)
     for i in range(0, len(parts), 2):
-        seg = parts[i]
+        seg = _ROMAN_NUMERAL_I_RE.sub(lambda m: m.group(0)[:-1] + _ROMAN_I_SENTINEL, parts[i])
         for pattern, repl in replacements:
             seg = re.sub(pattern, repl, seg, flags=re.IGNORECASE)
-        parts[i] = seg
+        parts[i] = seg.replace(_ROMAN_I_SENTINEL, "I")
     return "".join(parts)
 
 
@@ -205,16 +222,35 @@ def format_player_text(
 
     if mode == "do":
         if third_person:
+            has_name = bool(character_name.strip())
             subject = character_name.strip() or "They"
-            stripped = re.sub(r"^(?:i|you)\b(?!['’])\s*", "", text, flags=re.IGNORECASE).strip()
+            lead_patterns = (
+                (r"^i['’]m\b\s*", "is " if has_name else "are "),
+                (r"^i\s+am\b\s*", "is " if has_name else "are "),
+                (r"^i['’]ve\b\s*", "has " if has_name else "have "),
+                (r"^i['’]ll\b\s*", "will "),
+                (r"^i['’]d\b\s*", "would "),
+                (r"^i\s+wasn['’]t\b\s*", "wasn't " if has_name else "weren't "),
+                (r"^i\s+was\b\s*", "was " if has_name else "were "),
+            )
+            stripped = text
+            matched_lead = False
+            for pat, repl in lead_patterns:
+                new_val, cnt = re.subn(pat, repl, stripped, count=1, flags=re.IGNORECASE)
+                if cnt:
+                    stripped = new_val.strip()
+                    matched_lead = True
+                    break
+            if not matched_lead:
+                stripped = re.sub(r"^(?:i|you)\b(?!['’])\s*", "", text, flags=re.IGNORECASE).strip()
             if not stripped:
                 stripped = text
             stripped = _convert_first_person_to_third(stripped)
-            if character_name.strip() and re.match(
+            if has_name and re.match(
                 rf"^{re.escape(character_name.strip())}\b", stripped, re.IGNORECASE
             ):
                 formatted = character_name.strip() + stripped[len(character_name.strip()):]
-            elif not character_name.strip() and re.match(r"^they\b", stripped, re.IGNORECASE):
+            elif not has_name and re.match(r"^they\b", stripped, re.IGNORECASE):
                 formatted = "They" + stripped[4:]
             else:
                 if len(stripped) > 1 and stripped[0].isupper() and stripped[1].islower():
@@ -227,6 +263,10 @@ def format_player_text(
         converted = _convert_first_person_to_second(text)
         if re.match(r"^you(?:'|\b)", converted, re.IGNORECASE):
             formatted = "You" + converted[3:]
+        elif re.match(r"^yourself\b", converted, re.IGNORECASE):
+            formatted = "Yourself" + converted[8:]
+        elif re.match(r"^yours\b", converted, re.IGNORECASE):
+            formatted = "Yours" + converted[5:]
         elif re.match(r"^your\b", converted, re.IGNORECASE):
             formatted = "Your" + converted[4:]
         elif _DO_HAS_SUBJECT_RE.match(converted):
@@ -457,6 +497,7 @@ def _atomic_write_text(path: Path, text: str, mode: int | None = None) -> None:
             tmp_name = tf.name
             tf.write(text)
             tf.flush()
+            os.fsync(tf.fileno())
         if mode is not None:
             os.chmod(tmp_name, mode)
         os.replace(tmp_name, path)
@@ -4058,14 +4099,25 @@ def save_story(story: Story) -> Story:
     return story
 
 
-def load_story(story_id: str) -> Story | None:
+class CorruptStoryError(RuntimeError):
+    pass
+
+
+def load_story(story_id: str, *, raise_on_corrupt: bool = False) -> Story | None:
     try:
         sid = _safe_id(story_id)
-        data = db.load_story_row(DB_PATH, sid)
+    except ValueError:
+        return None
+    try:
+        data = db.load_story_row(DB_PATH, sid, strict=raise_on_corrupt)
         if data is None:
             return None
         return Story.from_dict(data)
-    except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError):
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
+        if raise_on_corrupt:
+            raise CorruptStoryError(f"Story {sid} data is corrupted") from e
+        return None
+    except OSError:
         return None
 
 

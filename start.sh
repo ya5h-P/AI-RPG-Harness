@@ -114,6 +114,7 @@ _wait_for_pids_exit() {
 
 _stop_unlocked() {
   local stopped=0
+  local pidfile_pid=""
   local pids_to_wait=()
   if [[ -f "$PID_FILE" ]]; then
     local pid=""
@@ -121,6 +122,7 @@ _stop_unlocked() {
     if _is_our_server_pid "$pid"; then
       kill "$pid" 2>/dev/null || true
       pids_to_wait+=("$pid")
+      pidfile_pid="$pid"
       echo "Stopped Web UI (PID $pid)"
       stopped=1
     elif [[ -n "$pid" ]]; then
@@ -131,15 +133,20 @@ _stop_unlocked() {
   local extra_pids
   extra_pids="$(ps -eo pid,args | awk '$2 ~ /python/ { for (i=3; i<=NF; i++) if ($i ~ /(^|\/)server\.py$/) { print $1; break } }')"
   if [[ -n "$extra_pids" ]]; then
+    local extra_stopped=0
     local ep
     for ep in $extra_pids; do
+      if [[ -n "$pidfile_pid" && "$ep" == "$pidfile_pid" ]]; then
+        continue
+      fi
       if _is_our_server_pid "$ep"; then
         kill "$ep" 2>/dev/null || true
         pids_to_wait+=("$ep")
+        extra_stopped=1
         stopped=1
       fi
     done
-    if [[ "$stopped" -eq 1 ]]; then
+    if [[ "$extra_stopped" -eq 1 ]]; then
       echo "Stopped Web UI"
     fi
   fi
@@ -246,9 +253,6 @@ for arg in "$@"; do
       ;;
   esac
 done
-
-mkdir -p "$ROOT/data/logs"
-chmod 700 "$ROOT/data/logs" 2>/dev/null || true
 
 if [[ "$BG_MODE" -eq 1 ]]; then
   _with_lifecycle_lock _start_bg_unlocked

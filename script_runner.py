@@ -133,7 +133,6 @@ const GUEST_BOOTSTRAP_JS = `
       title: _String(src.title ?? src.keys ?? "Card"),
       keys: _String(src.keys ?? ""),
       description: _String(src.description ?? ""),
-      _origEntry: entryVal,
     };
     _Object_defineProperty(card, "entry", {
       enumerable: true,
@@ -188,13 +187,7 @@ const GUEST_BOOTSTRAP_JS = `
 
   const serializeCompatCard = (raw) => {
     const src = raw && typeof raw === "object" ? raw : {};
-    const orig = typeof src._origEntry === "string" ? src._origEntry : null;
-    let entryVal = src.entry;
-    if (orig !== null && src.value !== undefined && _String(src.value) !== orig && _String(src.entry ?? "") === orig) {
-      entryVal = _String(src.value);
-    } else if (entryVal === undefined) {
-      entryVal = src.value;
-    }
+    const entryVal = src.entry !== undefined ? src.entry : src.value;
     const typeVal = src.type ?? src.card_type ?? "Custom";
     return {
       id: _String(src.id || _Math_random().toString(16).slice(2, 12)),
@@ -306,7 +299,6 @@ const GUEST_BOOTSTRAP_JS = `
     globalThis.worldInfo = storyCards;
     globalThis.quests = _Array_isArray(input.quests) ? input.quests : [];
     globalThis.console = sandboxConsole;
-    globalThis.sandboxConsole = sandboxConsole;
     globalThis.log = sandboxConsole.log;
     globalThis.addStoryCard = addStoryCard;
     globalThis.addWorldEntry = addStoryCard;
@@ -425,6 +417,19 @@ process.stdin.on("end", () => {
     process.exit(1);
   }
 
+  const emitError = (errorMsg) => {
+    process.stdout.write(JSON.stringify({
+      ok: false,
+      error: errorMsg,
+      text: input.text,
+      stop: false,
+      state: input.state && typeof input.state === "object" ? input.state : {},
+      storyCards: Array.isArray(input.storyCards) ? input.storyCards : [],
+      quests: Array.isArray(input.quests) ? input.quests : [],
+      logs: [],
+    }));
+  };
+
   const ctx = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
     microtaskMode: "afterEvaluate",
@@ -449,32 +454,14 @@ process.stdin.on("end", () => {
     });
     guestInit(guestPayloadJson);
   } catch (err) {
-    process.stdout.write(JSON.stringify({
-      ok: false,
-      error: safeErrorText(err),
-      text: input.text,
-      stop: false,
-      state: input.state && typeof input.state === "object" ? input.state : {},
-      storyCards: Array.isArray(input.storyCards) ? input.storyCards : [],
-      quests: Array.isArray(input.quests) ? input.quests : [],
-      logs: [],
-    }));
+    emitError(safeErrorText(err));
     return;
   }
 
   const writeBoundedOutput = (jsonStr) => {
     const out = String(jsonStr || "");
     if (Buffer.byteLength(out, "utf8") > MAX_STDOUT_BYTES) {
-      process.stdout.write(JSON.stringify({
-        ok: false,
-        error: "Script output exceeded size limit",
-        text: input.text,
-        stop: false,
-        state: input.state && typeof input.state === "object" ? input.state : {},
-        storyCards: Array.isArray(input.storyCards) ? input.storyCards : [],
-        quests: Array.isArray(input.quests) ? input.quests : [],
-        logs: [],
-      }));
+      emitError("Script output exceeded size limit");
       return;
     }
     process.stdout.write(out);
@@ -498,16 +485,7 @@ process.stdin.on("end", () => {
     try {
       writeBoundedOutput(guestFail(safeErrorText(err)));
     } catch {
-      process.stdout.write(JSON.stringify({
-        ok: false,
-        error: safeErrorText(err),
-        text: input.text,
-        stop: false,
-        state: input.state && typeof input.state === "object" ? input.state : {},
-        storyCards: Array.isArray(input.storyCards) ? input.storyCards : [],
-        quests: Array.isArray(input.quests) ? input.quests : [],
-        logs: [],
-      }));
+      emitError(safeErrorText(err));
     }
   }
 });
@@ -550,6 +528,18 @@ def run_js_hook(
         "quests": quests if quests is not None else [],
     }
 
+    def _err(error_msg: str, log_msg: str | None = None) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": error_msg,
+            "text": text,
+            "stop": False,
+            "state": payload["state"],
+            "storyCards": payload["storyCards"],
+            "quests": payload["quests"],
+            "logs": [f"[error] {log_msg if log_msg is not None else error_msg}"],
+        }
+
     node_bin = shutil.which("node") or "node"
     try:
         proc = subprocess.run(
@@ -562,28 +552,11 @@ def run_js_hook(
             preexec_fn=_apply_sandbox_rlimits if _resource is not None else None,
         )
     except subprocess.TimeoutExpired:
-        return {
-            "ok": False,
-            "error": f"Script '{hook}' timed out.",
-            "text": text,
-            "stop": False,
-            "state": payload["state"],
-            "storyCards": payload["storyCards"],
-            "quests": payload["quests"],
-            "logs": [f"[error] Script '{hook}' timed out"],
-        }
+        return _err(f"Script '{hook}' timed out.", f"Script '{hook}' timed out")
     except Exception as e:
-        return {
-            "ok": False,
-            "error": f"Failed to execute Node script runner: {e}",
-            "text": text,
-            "stop": False,
-            "state": payload["state"],
-            "storyCards": payload["storyCards"],
-            "quests": payload["quests"],
-            "logs": [f"[error] {e}"],
-        }
+        return _err(f"Failed to execute Node script runner: {e}", str(e))
 
+    # Defense-in-depth cap in case child stdout exceeds Node's internal limit.
     MAX_SCRIPT_STDOUT_BYTES = 8 * 1024 * 1024
     raw_stdout = proc.stdout or b""
     raw_stderr = proc.stderr or b""
@@ -599,28 +572,10 @@ def run_js_hook(
     )
     if proc.returncode != 0 and not stdout_bytes.strip():
         err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()[:2000]
-        return {
-            "ok": False,
-            "error": err_msg or f"Node exited with code {proc.returncode}",
-            "text": text,
-            "stop": False,
-            "state": payload["state"],
-            "storyCards": payload["storyCards"],
-            "quests": payload["quests"],
-            "logs": [f"[error] {err_msg}"],
-        }
+        return _err(err_msg or f"Node exited with code {proc.returncode}", err_msg)
 
     if len(stdout_bytes) > MAX_SCRIPT_STDOUT_BYTES:
-        return {
-            "ok": False,
-            "error": "Script output exceeded size limit",
-            "text": text,
-            "stop": False,
-            "state": payload["state"],
-            "storyCards": payload["storyCards"],
-            "quests": payload["quests"],
-            "logs": ["[error] Script output exceeded size limit"],
-        }
+        return _err("Script output exceeded size limit")
 
     try:
         parsed = json.loads(stdout_bytes.decode("utf-8"))
@@ -628,13 +583,4 @@ def run_js_hook(
             raise ValueError("Script runner returned non-object JSON")
         return parsed
     except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
-        return {
-            "ok": False,
-            "error": f"Invalid output from script runner: {e}",
-            "text": text,
-            "stop": False,
-            "state": payload["state"],
-            "storyCards": payload["storyCards"],
-            "quests": payload["quests"],
-            "logs": [f"[error] {e}"],
-        }
+        return _err(f"Invalid output from script runner: {e}", str(e))

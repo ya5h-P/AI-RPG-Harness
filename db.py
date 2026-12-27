@@ -23,7 +23,6 @@ CREATE TABLE IF NOT EXISTS scenarios (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_scenarios_updated_at ON scenarios(updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_scenarios_name_lower ON scenarios(LOWER(name));
 
 CREATE TABLE IF NOT EXISTS stories (
     id TEXT PRIMARY KEY,
@@ -181,9 +180,9 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 10000")
-        if key not in _INITIALIZED or not db_path.exists():
+        if key not in _INITIALIZED:
             with _INIT_LOCK:
-                if key not in _INITIALIZED or not db_path.exists():
+                if key not in _INITIALIZED:
                     conn.execute("PRAGMA journal_mode = WAL")
                     conn.executescript(_SCHEMA_SQL)
                     _migrate_db(conn)
@@ -255,35 +254,72 @@ def save_scenario_row(db_path: Path, data: dict[str, Any]) -> None:
         conn.close()
 
 
-def load_scenario_row(db_path: Path, scenario_id: str) -> dict[str, Any] | None:
+def _load_json_row(
+    db_path: Path,
+    table: str,
+    row_id: str,
+    *,
+    strict: bool = False,
+) -> dict[str, Any] | None:
+    if table not in ("scenarios", "stories"):
+        raise ValueError(f"Unsupported table: {table}")
     conn = _connect(db_path)
     try:
-        row = conn.execute(
-            "SELECT data FROM scenarios WHERE id = ?",
-            (scenario_id,),
-        ).fetchone()
+        row = conn.execute(f"SELECT data FROM {table} WHERE id = ?", (row_id,)).fetchone()
         if row is None:
             return None
         parsed = json.loads(row["data"])
-        return parsed if isinstance(parsed, dict) else None
+        if not isinstance(parsed, dict):
+            if strict:
+                raise ValueError(f"Corrupt {table} JSON for {row_id}: expected object")
+            return None
+        if table == "stories":
+            hist = conn.execute(
+                "SELECT undo_stack, redo_stack FROM story_history WHERE story_id = ?",
+                (row_id,),
+            ).fetchone()
+            if hist is not None:
+                try:
+                    parsed["undo_stack"] = json.loads(hist["undo_stack"])
+                except (json.JSONDecodeError, TypeError):
+                    parsed["undo_stack"] = []
+                try:
+                    parsed["redo_stack"] = json.loads(hist["redo_stack"])
+                except (json.JSONDecodeError, TypeError):
+                    parsed["redo_stack"] = []
+        return parsed
     except (json.JSONDecodeError, TypeError) as e:
-        print(f"[db] corrupt scenario JSON for {scenario_id}: {e}", file=sys.stderr)
+        print(f"[db] corrupt {table} JSON for {row_id}: {e}", file=sys.stderr)
+        if strict:
+            raise ValueError(f"Corrupt {table} JSON for {row_id}") from e
         return None
     except sqlite3.Error as e:
-        print(f"[db] sqlite error loading scenario {scenario_id}: {e}", file=sys.stderr)
+        print(f"[db] sqlite error loading {table} {row_id}: {e}", file=sys.stderr)
         raise
     finally:
         conn.close()
 
 
-def delete_scenario_row(db_path: Path, scenario_id: str) -> bool:
+def _delete_row(db_path: Path, table: str, row_id: str) -> bool:
+    if table not in ("scenarios", "stories"):
+        raise ValueError(f"Unsupported table: {table}")
     conn = _connect(db_path)
     try:
-        cur = conn.execute("DELETE FROM scenarios WHERE id = ?", (scenario_id,))
+        if table == "stories":
+            conn.execute("DELETE FROM story_history WHERE story_id = ?", (row_id,))
+        cur = conn.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))
         conn.commit()
         return cur.rowcount > 0
     finally:
         conn.close()
+
+
+def load_scenario_row(db_path: Path, scenario_id: str) -> dict[str, Any] | None:
+    return _load_json_row(db_path, "scenarios", scenario_id)
+
+
+def delete_scenario_row(db_path: Path, scenario_id: str) -> bool:
+    return _delete_row(db_path, "scenarios", scenario_id)
 
 
 def list_scenario_rows(db_path: Path) -> list[dict[str, Any]]:
@@ -408,51 +444,12 @@ def save_story_row(db_path: Path, data: dict[str, Any]) -> None:
         conn.close()
 
 
-def load_story_row(db_path: Path, story_id: str) -> dict[str, Any] | None:
-    conn = _connect(db_path)
-    try:
-        row = conn.execute(
-            "SELECT data FROM stories WHERE id = ?",
-            (story_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        parsed = json.loads(row["data"])
-        if not isinstance(parsed, dict):
-            return None
-        hist = conn.execute(
-            "SELECT undo_stack, redo_stack FROM story_history WHERE story_id = ?",
-            (story_id,),
-        ).fetchone()
-        if hist is not None:
-            try:
-                parsed["undo_stack"] = json.loads(hist["undo_stack"])
-            except (json.JSONDecodeError, TypeError):
-                parsed["undo_stack"] = []
-            try:
-                parsed["redo_stack"] = json.loads(hist["redo_stack"])
-            except (json.JSONDecodeError, TypeError):
-                parsed["redo_stack"] = []
-        return parsed
-    except (json.JSONDecodeError, TypeError) as e:
-        print(f"[db] corrupt story JSON for {story_id}: {e}", file=sys.stderr)
-        return None
-    except sqlite3.Error as e:
-        print(f"[db] sqlite error loading story {story_id}: {e}", file=sys.stderr)
-        raise
-    finally:
-        conn.close()
+def load_story_row(db_path: Path, story_id: str, *, strict: bool = False) -> dict[str, Any] | None:
+    return _load_json_row(db_path, "stories", story_id, strict=strict)
 
 
 def delete_story_row(db_path: Path, story_id: str) -> bool:
-    conn = _connect(db_path)
-    try:
-        conn.execute("DELETE FROM story_history WHERE story_id = ?", (story_id,))
-        cur = conn.execute("DELETE FROM stories WHERE id = ?", (story_id,))
-        conn.commit()
-        return cur.rowcount > 0
-    finally:
-        conn.close()
+    return _delete_row(db_path, "stories", story_id)
 
 
 def list_story_rows(db_path: Path) -> list[dict[str, Any]]:

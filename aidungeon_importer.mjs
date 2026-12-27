@@ -140,34 +140,15 @@ export function extractShortId(input) {
   return m && SHORT_ID_RE.test(m[1]) ? m[1] : "";
 }
 
-async function fetchScenarioGraphql(page, shortId, deadline = Infinity) {
-  if (!SHORT_ID_RE.test(String(shortId))) {
-    throw new Error("Invalid scenario shortId.");
-  }
-  let details = null;
-  let playScenario = null;
-
+async function collectScenarioGraphql(page, steps, onScenario, deadline = Infinity) {
   const onResponse = async (resp) => {
-    if (!isAidungeonGraphqlUrl(resp.url())) return;
-    if (resp.status() !== 200) return;
+    if (!isAidungeonGraphqlUrl(resp.url()) || resp.status() !== 200) return;
     try {
       const json = await resp.json();
       const items = Array.isArray(json) ? json : [json];
       for (const item of items) {
         const sc = item?.data?.scenario;
-        if (!sc || (sc.shortId && sc.shortId !== shortId)) continue;
-        if (sc.title !== undefined || sc.tags !== undefined) {
-          details = { ...(details || {}), ...sc };
-        }
-        if (
-          sc.state &&
-          (sc.state.plotEssentials !== undefined ||
-            sc.state.authorsNote !== undefined ||
-            sc.state.instructions !== undefined ||
-            sc.storyCards !== undefined)
-        ) {
-          playScenario = sc;
-        }
+        if (sc) onScenario(sc);
       }
     } catch {
       // ignore non-JSON responses
@@ -176,67 +157,90 @@ async function fetchScenarioGraphql(page, shortId, deadline = Infinity) {
 
   page.on("response", onResponse);
   try {
-    const rem1 = deadline - Date.now();
-    if (rem1 <= 0) return { details, playScenario };
-    await page.goto(
-      `https://play.aidungeon.com/scenario/${shortId}/scenario?published=true`,
-      { waitUntil: "domcontentloaded", timeout: Math.max(1000, Math.min(30000, rem1)) }
-    );
-    const waitStart = Date.now();
-    while (!details && Date.now() - waitStart < 15000 && Date.now() < deadline) {
-      await page.waitForTimeout(250);
-    }
-
-    const rem2 = deadline - Date.now();
-    if (rem2 <= 0) return { details, playScenario };
-    await page.goto(
-      `https://play.aidungeon.com/scenario/${shortId}/scenario/play?published=true`,
-      { waitUntil: "domcontentloaded", timeout: Math.max(1000, Math.min(30000, rem2)) }
-    );
-    const playStart = Date.now();
-    while (!playScenario && Date.now() - playStart < 20000 && Date.now() < deadline) {
-      await page.waitForTimeout(250);
+    for (const step of steps) {
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      await page.goto(step.url, {
+        waitUntil: "domcontentloaded",
+        timeout: Math.max(1000, Math.min(step.navTimeout, rem)),
+      });
+      const waitStart = Date.now();
+      while (!step.isDone() && Date.now() - waitStart < step.pollTimeout && Date.now() < deadline) {
+        await page.waitForTimeout(step.pollInterval);
+      }
     }
   } finally {
     page.off("response", onResponse);
   }
+}
+
+async function fetchScenarioGraphql(page, shortId, deadline = Infinity) {
+  if (!SHORT_ID_RE.test(String(shortId))) {
+    throw new Error("Invalid scenario shortId.");
+  }
+  let details = null;
+  let playScenario = null;
+
+  await collectScenarioGraphql(
+    page,
+    [
+      {
+        url: `https://play.aidungeon.com/scenario/${shortId}/scenario?published=true`,
+        navTimeout: 30000,
+        pollTimeout: 15000,
+        pollInterval: 250,
+        isDone: () => Boolean(details),
+      },
+      {
+        url: `https://play.aidungeon.com/scenario/${shortId}/scenario/play?published=true`,
+        navTimeout: 30000,
+        pollTimeout: 20000,
+        pollInterval: 250,
+        isDone: () => Boolean(playScenario),
+      },
+    ],
+    (sc) => {
+      if (sc.shortId && sc.shortId !== shortId) return;
+      if (sc.title !== undefined || sc.tags !== undefined) {
+        details = { ...(details || {}), ...sc };
+      }
+      if (
+        sc.state &&
+        (sc.state.plotEssentials !== undefined ||
+          sc.state.authorsNote !== undefined ||
+          sc.state.instructions !== undefined ||
+          sc.storyCards !== undefined)
+      ) {
+        playScenario = sc;
+      }
+    },
+    deadline
+  );
 
   return { details, playScenario };
 }
 
 async function fetchOptionScenario(page, shortId, deadline = Infinity) {
   if (!SHORT_ID_RE.test(String(shortId))) return null;
-  const rem = deadline - Date.now();
-  if (rem <= 0) return null;
   let playScenario = null;
-  const onResponse = async (resp) => {
-    if (!isAidungeonGraphqlUrl(resp.url()) || resp.status() !== 200) return;
-    try {
-      const json = await resp.json();
-      const items = Array.isArray(json) ? json : [json];
-      for (const item of items) {
-        const sc = item?.data?.scenario;
-        if (sc && sc.shortId === shortId && sc.state) {
-          playScenario = sc;
-        }
+  await collectScenarioGraphql(
+    page,
+    [
+      {
+        url: `https://play.aidungeon.com/scenario/${shortId}/option/play?published=true`,
+        navTimeout: 25000,
+        pollTimeout: 12000,
+        pollInterval: 200,
+        isDone: () => Boolean(playScenario),
+      },
+    ],
+    (sc) => {
+      if (sc.shortId === shortId && sc.state) {
+        playScenario = sc;
       }
-    } catch {
-      // ignore
-    }
-  };
-  page.on("response", onResponse);
-  try {
-    await page.goto(
-      `https://play.aidungeon.com/scenario/${shortId}/option/play?published=true`,
-      { waitUntil: "domcontentloaded", timeout: Math.max(1000, Math.min(25000, rem)) }
-    );
-    const start = Date.now();
-    while (!playScenario && Date.now() - start < 12000 && Date.now() < deadline) {
-      await page.waitForTimeout(200);
-    }
-  } finally {
-    page.off("response", onResponse);
-  }
+    },
+    deadline
+  );
   return playScenario;
 }
 
@@ -250,9 +254,7 @@ async function hydrateOptionsTree(page, options, visited, budget, depth = 0) {
     if (visited.has(optShortId) || budget.count >= budget.max || (budget.deadline && Date.now() >= budget.deadline)) {
       out.push({
         id: String(opt.id || optShortId),
-        shortId: optShortId,
         label: String(opt.title || "Option"),
-        title: String(opt.title || "Option"),
       });
       continue;
     }
@@ -276,9 +278,7 @@ async function hydrateOptionsTree(page, options, visited, budget, depth = 0) {
 
     out.push({
       id: String(opt.id || optShortId),
-      shortId: optShortId,
       label: String(opt.title || "Option"),
-      title: String(opt.title || "Option"),
       opening: String(optState.prompt || ""),
       plot_essentials: String(optState.plotEssentials || optState.memory || ""),
       ai_instructions:
@@ -378,10 +378,6 @@ async function main() {
     const output = {
       details: details || {},
       scenario: mergedScenario,
-      state: mergedScenario.state || {},
-      storyCards: mergedScenario.storyCards || [],
-      inheritedStoryCards: mergedScenario.inheritedStoryCards || [],
-      options: mergedScenario.options || [],
     };
     const serialized = JSON.stringify(output);
     if (Buffer.byteLength(serialized, "utf8") > MAX_OUTPUT_BYTES) {

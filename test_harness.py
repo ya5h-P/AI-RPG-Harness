@@ -4845,10 +4845,10 @@ class QuickWinsTests(_IsolatedStateMixin):
             harness.format_player_text("do", 'tell him to follow me and say "Give me my sword"'),
             'You tell him to follow you and say "Give me my sword"',
         )
-        # Third-person "I'm ready" does not strip "I" leaving "'m ready"
+        # Third-person "I'm ready" converts contraction cleanly instead of leaving "'m ready"
         self.assertEqual(
             harness.format_player_text("do", "I'm ready to fight", third_person=True, character_name="Kael"),
-            "Kael I'm ready to fight.",
+            "Kael is ready to fight.",
         )
         # Multi-quote "say" preserves internal quotes
         self.assertEqual(
@@ -6626,6 +6626,156 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
 
         with self.assertRaises(harness.CommunityScriptIntegrityError):
             harness._fetch_community_source("https://evil.example.com/src", "input.js", expected_sha256=good_sha)
+
+    def test_53_cancelled_retry_restores_previous_segment_and_stop_returns_story(self):
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern", "title": "RetryCancel"})
+        story_id = created["story"]["id"]
+        st = harness.load_story(story_id)
+        orig_ai = harness.Segment(
+            id="orig_ai_1",
+            kind="ai",
+            text="Original complete AI response.",
+            variants=["V0 response.", "Original complete AI response."],
+            variant_idx=1,
+        )
+        st.segments.append(orig_ai)
+        harness.save_story(st)
+
+        token_sent = threading.Event()
+        release_stream = threading.Event()
+
+        class SlowRetryLLMHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                body = json.dumps({"data": [{"id": "mock-model"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunk = {"choices": [{"delta": {"content": "Half-baked retry fragment "}}]}
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                token_sent.set()
+                release_stream.wait(timeout=5.0)
+
+        mock_llm = ThreadingHTTPServer(("127.0.0.1", 0), SlowRetryLLMHandler)
+        mock_port = mock_llm.server_address[1]
+        threading.Thread(target=mock_llm.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        orig_llm_url = server.LLM_URL
+        server.LLM_URL = f"http://127.0.0.1:{mock_port}"
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            body_bytes = json.dumps({"retry": True}).encode("utf-8")
+            conn.request(
+                "POST",
+                f"/api/stories/{story_id}/generate",
+                body=body_bytes,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(body_bytes)),
+                    "Host": f"127.0.0.1:{self.port}",
+                },
+            )
+            self.assertTrue(token_sent.wait(timeout=3.0))
+            time.sleep(0.05)
+
+            st_stop, stop_payload = self._req("POST", f"/api/stories/{story_id}/stop", {})
+            self.assertEqual(st_stop, 200)
+            self.assertTrue(stop_payload["stopped"])
+            self.assertIn("story", stop_payload)
+            last_seg = stop_payload["story"]["segments"][-1]
+            self.assertEqual(last_seg["id"], "orig_ai_1")
+            self.assertEqual(last_seg["text"], "Original complete AI response.")
+            self.assertEqual(last_seg["variants"], ["V0 response.", "Original complete AI response."])
+            conn.close()
+        finally:
+            release_stream.set()
+            server.LLM_URL = orig_llm_url
+            mock_llm.shutdown()
+            mock_llm.server_close()
+
+    def test_35_format_player_text_patch_segment_fsync_and_corrupt_500(self):
+        # 1. format_player_text edge cases
+        self.assertEqual(harness.format_player_text("do", "Mine is broken"), "Yours is broken.")
+        self.assertEqual(harness.format_player_text("do", "Myself, I draw my blade"), "Yourself, you draw your blade.")
+        self.assertEqual(harness.format_player_text("do", "greet Henry I"), "You greet Henry I.")
+        self.assertEqual(
+            harness.format_player_text("do", "I'm grabbing my sword", third_person=True, character_name="Alice"),
+            "Alice is grabbing their sword.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "I'm grabbing my sword", third_person=True, character_name=""),
+            "They are grabbing their sword.",
+        )
+
+        # 2. PATCH /segments/<id>: empty text -> 400; kind-only edit pushes undo
+        _, created = self._req("POST", "/api/stories", {"scenario_id": "tavern", "title": "SegEdit35"})
+        story_id = created["story"]["id"]
+        _, appended = self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": "look around"})
+        seg_id = appended["segment"]["id"]
+
+        with self.assertRaises(urllib.error.HTTPError) as cm_empty:
+            self._req("PATCH", f"/api/stories/{story_id}/segments/{seg_id}", {"text": "   "})
+        self.assertEqual(cm_empty.exception.code, 400)
+        cm_empty.exception.close()
+
+        st_kind, res_kind = self._req("PATCH", f"/api/stories/{story_id}/segments/{seg_id}", {"kind": "story"})
+        self.assertEqual(st_kind, 200)
+        self.assertEqual(res_kind["story"]["segments"][-1]["kind"], "story")
+        _, res_undo = self._req("POST", f"/api/stories/{story_id}/undo", {})
+        self.assertTrue(res_undo["undone"])
+        self.assertEqual(res_undo["story"]["segments"][-1]["kind"], "do")
+
+        # 3. _atomic_write_text invokes os.fsync before os.replace
+        target_file = Path(self.tmp.name) / "durable.txt"
+        with mock.patch("os.fsync", wraps=os.fsync) as fsync_mock:
+            harness._atomic_write_text(target_file, "durable payload")
+        self.assertGreaterEqual(fsync_mock.call_count, 1)
+        self.assertEqual(target_file.read_text(encoding="utf-8"), "durable payload")
+
+        # 4. Corrupt story JSON surfaces as HTTP 500 (distinct from 404)
+        conn = harness.db._connect(harness.DB_PATH)
+        try:
+            conn.execute(
+                "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, ?, ?, ?, ?)",
+                ("corrupt_500_story", "Bad", 0, "", 0.0, "{broken"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaises(urllib.error.HTTPError) as cm_500:
+            self._req("GET", "/api/stories/corrupt_500_story")
+        self.assertEqual(cm_500.exception.code, 500)
+        cm_500.exception.close()
+
+        # 5. #59 DB schema drops unused idx_scenarios_name_lower & script_runner removes sandboxConsole/_origEntry
+        conn2 = harness.db._connect(harness.DB_PATH)
+        try:
+            idx_names = {r[1] for r in conn2.execute("PRAGMA index_list(scenarios)").fetchall()}
+        finally:
+            conn2.close()
+        self.assertNotIn("idx_scenarios_name_lower", idx_names)
+
+        sr_res = script_runner.run_js_hook(
+            hook="output",
+            code=(
+                "storyCards[0].value = 'updated'; "
+                "text = String(typeof globalThis.sandboxConsole) + ':' + String('_origEntry' in storyCards[0]);"
+            ),
+            text="hi",
+            story_cards=[{"id": "c1", "title": "T", "keys": "k", "entry": "orig"}],
+        )
+        self.assertTrue(sr_res["ok"])
+        self.assertEqual(sr_res["text"], "undefined:false")
+        self.assertEqual(sr_res["storyCards"][0]["entry"], "updated")
 
 
 if __name__ == "__main__":
