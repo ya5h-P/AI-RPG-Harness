@@ -99,6 +99,25 @@ def _convert_first_person_to_second(text: str) -> str:
     return "".join(parts)
 
 
+_DO_HAS_SUBJECT_RE = re.compile(
+    r"^(?:[a-z]+ly,?\s+)?(?:"
+    r"he|she|they|we|it|everyone|everybody|someone|somebody|no\s+one|nobody|anyone|anybody|"
+    r"a|an|the|this|that|these|those|his|her|their|our|its"
+    r")(?:'|\b)",
+    re.IGNORECASE,
+)
+
+
+def _format_do_ending(formatted: str) -> str:
+    if not formatted:
+        return formatted
+    if formatted[-1] not in '.!?"\'…':
+        formatted = re.sub(r"[,;:\s]+$", "", formatted)
+        if formatted and formatted[-1] not in '.!?"\'…':
+            formatted += "."
+    return formatted
+
+
 def format_player_text(
     mode: str,
     raw_text: str,
@@ -149,6 +168,8 @@ def format_player_text(
             formatted = "You" + converted[3:]
         elif re.match(r"^your\b", converted, re.IGNORECASE):
             formatted = "Your" + converted[4:]
+        elif _DO_HAS_SUBJECT_RE.match(converted):
+            formatted = converted[0].upper() + converted[1:]
         else:
             if len(converted) > 1 and converted[0].isupper() and converted[1].islower():
                 converted = converted[0].lower() + converted[1:]
@@ -156,9 +177,7 @@ def format_player_text(
                 converted = converted.lower()
             formatted = f"You {converted}"
 
-        if formatted and formatted[-1] not in '.!?"\'…':
-            formatted += "."
-        return formatted
+        return _format_do_ending(formatted)
 
     if mode == "story":
         return text

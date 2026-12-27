@@ -30,6 +30,35 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(harness.format_player_text("do", "I'm checking my pockets"), "You're checking your pockets.")
         self.assertEqual(harness.format_player_text("do", "I am bracing myself"), "You are bracing yourself.")
         self.assertEqual(
+            harness.format_player_text("do", "she pulls me closer"),
+            "She pulls you closer.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "he grips my shoulders"),
+            "He grips your shoulders.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "they start at a slow pace"),
+            "They start at a slow pace.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "we keep moving"),
+            "We keep moving.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "A man walks up and puts down a coin"),
+            "A man walks up and puts down a coin.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "slowly the laps finish"),
+            "Slowly the laps finish.",
+        )
+        self.assertEqual(
+            harness.format_player_text("do", "slowly walk up to her"),
+            "You slowly walk up to her.",
+        )
+        self.assertEqual(harness.format_player_text("do", "smile,"), "You smile.")
+        self.assertEqual(
             harness.format_player_text("story", "A cold wind blows across the hall."),
             "A cold wind blows across the hall.",
         )
