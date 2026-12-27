@@ -39,6 +39,7 @@
     chronicleError: "",
     chronicleTab: "clock",
     chronicleWatchToken: 0,
+    chronicleEditingObId: null,
   };
 
   const els = {
@@ -316,9 +317,10 @@
   }
 
   async function api(path, options = {}) {
+    const { headers: optHeaders, ...restOptions } = options;
     const resp = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options,
+      ...restOptions,
+      headers: { "Content-Type": "application/json", ...(optHeaders || {}) },
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -642,6 +644,8 @@
         genBtn.className = "chip-btn";
         genBtn.textContent = "✨ Generate Entry";
         genBtn.onclick = async () => {
+          const targetId = state.currentStory?.id;
+          if (!targetId) return;
           const title = (card.title || "").trim();
           if (!title) {
             showError("Enter a Card Title before generating its Entry.");
@@ -651,7 +655,7 @@
           genBtn.textContent = "Generating...";
           try {
             const res = await api(
-              `/api/stories/${encodeURIComponent(state.currentStory.id)}/cards/generate`,
+              `/api/stories/${encodeURIComponent(targetId)}/cards/generate`,
               {
                 method: "POST",
                 body: JSON.stringify({
@@ -660,6 +664,7 @@
                 }),
               }
             );
+            if (state.currentStory?.id !== targetId) return;
             if ((card.entry || "").trim() && !(card.description || "").trim()) {
               card.description = card.entry.trim();
               descInput.value = card.description;
@@ -672,7 +677,7 @@
             }
             if (onChange) onChange();
           } catch (err) {
-            showError(err.message);
+            if (state.currentStory?.id === targetId) showError(err.message);
           } finally {
             genBtn.disabled = false;
             genBtn.textContent = "✨ Generate Entry";
@@ -1272,6 +1277,24 @@
     el.addEventListener("touchend", rememberSelection, { passive: true });
     el.addEventListener("input", rememberSelection);
 
+    const insertPlainText = (text) => {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) {
+        el.appendChild(document.createTextNode(text));
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      if (!el.contains(range.commonAncestorContainer)) return;
+      range.deleteContents();
+      const textNode = document.createTextNode(text);
+      range.insertNode(textNode);
+      range.setStartAfter(textNode);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      rememberSelection();
+    };
+
     el.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         e.preventDefault();
@@ -1281,7 +1304,7 @@
         commitInlineEdit(seg.id, saveBtn, cancelBtn, rewindBtn);
       } else if (!hasPlaintextOnly && e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
-        document.execCommand("insertText", false, "\n");
+        insertPlainText("\n");
       }
     });
 
@@ -1289,7 +1312,7 @@
       el.addEventListener("paste", (e) => {
         e.preventDefault();
         const text = e.clipboardData?.getData("text/plain") || "";
-        document.execCommand("insertText", false, text);
+        insertPlainText(text);
       });
     }
   }
@@ -3677,11 +3700,13 @@
     els.retryChangesBar.classList.add("hidden");
     els.retryChangesInput.value = "";
     els.storyCardsSearch.value = "";
-    els.storyCardsTypeFilter.value = "all";
+    els.storyCardsTypeFilter.value = "";
     state.activeToolbarSegmentId = null;
+    state.inlineEditRange = null;
     state.chronicleData = null;
     state.chronicleUpdating = false;
     state.chronicleError = "";
+    state.chronicleEditingObId = null;
     state.chronicleWatchToken += 1;
     if (els.drawerChronicle) els.drawerChronicle.classList.add("hidden");
     syncChroniclePill();
@@ -3702,6 +3727,7 @@
       attachedScripts = null,
     } = {}
   ) {
+    cancelPendingStoryLoad();
     abortActiveStream();
     await flushPendingAdventureSave();
     const payload = {
@@ -3956,11 +3982,40 @@
     renderStoriesList();
   }
 
+  let storyLoadSeq = 0;
+  let storyLoadAbortController = null;
+
+  function cancelPendingStoryLoad() {
+    storyLoadSeq += 1;
+    if (storyLoadAbortController) {
+      storyLoadAbortController.abort();
+      storyLoadAbortController = null;
+    }
+  }
+
   async function loadStoryById(id) {
+    cancelPendingStoryLoad();
+    const loadSeq = storyLoadSeq;
+    const loadController = new AbortController();
+    storyLoadAbortController = loadController;
     abortActiveStream();
     await flushPendingAdventureSave();
+    if (loadSeq !== storyLoadSeq) return;
     showError("");
-    const data = await api(`/api/stories/${encodeURIComponent(id)}`);
+    let data;
+    try {
+      data = await api(`/api/stories/${encodeURIComponent(id)}`, {
+        signal: loadController.signal,
+      });
+    } catch (err) {
+      if (err.name === "AbortError" || loadSeq !== storyLoadSeq) return;
+      throw err;
+    } finally {
+      if (storyLoadAbortController === loadController) {
+        storyLoadAbortController = null;
+      }
+    }
+    if (loadSeq !== storyLoadSeq) return;
     state.currentStory = data.story;
     state.editingSegmentId = null;
     resetTransientStoryUI();
@@ -3991,6 +4046,7 @@
       return;
     }
     if (state.currentStory?.id === id) {
+      cancelPendingStoryLoad();
       abortActiveStream();
       cancelPendingAdventureSave();
     }
@@ -4016,14 +4072,21 @@
     if (state.currentStory?.id !== targetId) return;
     state.currentStory = data.story;
     state.editingSegmentId = null;
+    state.inlineEditRange = null;
     renderStoryFeed();
     refreshStoriesList();
+    if (isChronicleAttachedToStory(state.currentStory)) {
+      refreshChronicle({ storyId: targetId }).catch(() => {});
+    }
   }
 
   async function saveEditedSegment(segId, newText) {
     await runStoryMutation(async (targetId) => {
       const trimmed = newText.trim();
       if (!trimmed) {
+        if (!window.confirm("Segment is empty. Delete this segment?")) {
+          return;
+        }
         await _performDeleteSegment(targetId, segId);
         return;
       }
@@ -4195,8 +4258,27 @@
 
     let streamAttached = false;
     let receivedTokens = false;
+    let reconnectNote = null;
+
+    const clearReconnectNote = () => {
+      if (reconnectNote) {
+        reconnectNote.remove();
+        reconnectNote = null;
+      }
+    };
+
+    const showReconnectNote = (num, max) => {
+      ensureStreamAttached();
+      if (!reconnectNote) {
+        reconnectNote = document.createElement("span");
+        reconnectNote.className = "stream-reconnect-note";
+        streamEl.appendChild(reconnectNote);
+      }
+      reconnectNote.textContent = ` (Reconnecting ${num}/${max}…)`;
+    };
 
     const resetStreamDomForReplay = () => {
+      clearReconnectNote();
       if (reasoningDetails) {
         reasoningDetails.remove();
         reasoningDetails = null;
@@ -4318,6 +4400,7 @@
           reasoningPre.textContent += data.token;
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "token" && data.token) {
+          clearReconnectNote();
           receivedTokens = true;
           ensureStreamAttached();
           if (isContinuingInline && !sepApplied && data.token.trim()) {
@@ -4334,13 +4417,28 @@
           }
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "text_replace" && typeof data.text === "string") {
+          clearReconnectNote();
           ensureStreamAttached();
-          contentSpan.textContent = data.text;
+          if (data.text) {
+            receivedTokens = true;
+          }
+          if (isContinuingInline && data.text.trim()) {
+            sepNode.textContent = segmentJoinSeparator(streamPrevSeg, {
+              kind: "ai",
+              text: data.text,
+            });
+            contentSpan.textContent = data.text.trimStart();
+            sepApplied = true;
+          } else {
+            contentSpan.textContent = data.text;
+          }
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "error") {
+          clearReconnectNote();
           sseHadError = true;
           showError(data.message || "LLM generation error");
         } else if (eventName === "done" && data.story) {
+          clearReconnectNote();
           receivedDone = true;
           state.currentStory = data.story;
           populateSettingsPanel();
@@ -4392,6 +4490,9 @@
             updateModeUI();
           }
 
+          if (!resp.body) {
+            throw new Error("Streaming response body is unavailable.");
+          }
           const reader = resp.body.getReader();
           const decoder = new TextDecoder();
           let buffer = "";
@@ -4487,6 +4588,7 @@
           break;
         }
         attempt += 1;
+        showReconnectNote(attempt, maxReconnectAttempts);
         const backoffMs = Math.min(4000, Math.round(800 * Math.pow(1.5, attempt - 1)));
         await waitForReconnect(backoffMs, myController.signal);
       }
@@ -4503,11 +4605,12 @@
         }
       }
     } catch (err) {
-      if (err.name !== "AbortError" && state.currentStory?.id === streamStoryId) {
+      const ownsStream = state.abortController === myController;
+      if (ownsStream && err.name !== "AbortError" && state.currentStory?.id === streamStoryId) {
         showError(err.message);
       }
       // Reload latest persisted state (includes partial tokens if user stopped mid-stream)
-      if (state.currentStory?.id === streamStoryId) {
+      if (ownsStream && state.currentStory?.id === streamStoryId) {
         if (err.name === "AbortError" && state.userStoppedGeneration) {
           await new Promise((r) => setTimeout(r, 250));
         }
@@ -4521,22 +4624,25 @@
               fresh = await api(`/api/stories/${encodeURIComponent(streamStoryId)}`);
             }
           }
-          if (state.currentStory?.id === streamStoryId) {
+          if (state.abortController === myController && state.currentStory?.id === streamStoryId && fresh.story) {
             state.currentStory = fresh.story;
+            populateSettingsPanel();
           }
         } catch {
           // ignore
         }
       }
     } finally {
+      clearReconnectNote();
       els.storyFeed.removeEventListener("scroll", onFeedScroll);
-      if (state.abortController === myController) {
+      const ownsStream = state.abortController === myController;
+      if (ownsStream) {
         state.isGenerating = false;
         state.userStoppedGeneration = false;
         state.abortController = null;
         updateControlsState();
       }
-      if (state.currentStory?.id === streamStoryId) {
+      if (ownsStream && state.currentStory?.id === streamStoryId) {
         renderScriptMessageBanner();
         renderStoryFeed();
         if (isContinuingInline) {
@@ -4557,7 +4663,9 @@
           }
         }
       }
-      refreshStoriesList();
+      if (ownsStream) {
+        refreshStoriesList();
+      }
     }
   }
 
@@ -4869,7 +4977,12 @@
   function abortActiveStream() {
     wakeReconnectWait();
     if (state.abortController) {
-      state.abortController.abort();
+      const prev = state.abortController;
+      state.abortController = null;
+      state.isGenerating = false;
+      state.userStoppedGeneration = false;
+      prev.abort();
+      updateControlsState();
     }
   }
 
@@ -5279,13 +5392,16 @@
 
   let llmPollInFlight = false;
 
-  async function pollLlmStatus() {
+  async function pollLlmStatus({ force = false } = {}) {
     if (llmPollInFlight) return;
+    if (!force && document.hidden) return;
     llmPollInFlight = true;
     try {
       const info = await api("/api/llm/status");
       applyLlmStatusUI(info);
     } catch {
+      state.llmReady = false;
+      updateControlsState();
       [els.llmPill, els.btnEndpoint].forEach((el) => {
         el.classList.remove("ready", "loading");
         el.classList.add("offline");
@@ -5415,8 +5531,17 @@
         closeScenarioModal();
         return true;
       }
+      if (els.drawerChronicle && !els.drawerChronicle.classList.contains("hidden")) {
+        els.drawerChronicle.classList.add("hidden");
+        return true;
+      }
       if (!els.drawerSettings.classList.contains("hidden")) {
         els.drawerSettings.classList.add("hidden");
+        return true;
+      }
+      if (els.homeTagPopover && !els.homeTagPopover.classList.contains("hidden")) {
+        els.homeTagPopover.classList.add("hidden");
+        els.btnHomeTagFilter?.setAttribute("aria-expanded", "false");
         return true;
       }
       if (!els.retryChangesBar.classList.contains("hidden")) {
@@ -5447,6 +5572,7 @@
       }
       const hasOpenModal = [
         els.scenarioModal,
+        els.scenarioPreviewModal,
         els.contextModal,
         els.playSetupModal,
         els.scriptEditorModal,
@@ -5565,6 +5691,7 @@
     });
 
     els.btnHome.addEventListener("click", () => {
+      cancelPendingStoryLoad();
       abortActiveStream();
       flushPendingAdventureSave();
       state.chatSetup = null;
@@ -5845,8 +5972,10 @@
           els.drawerSettings.classList.add("hidden");
           setChronicleTab(state.chronicleTab || "clock");
           renderChronicleDrawer();
-          if (state.currentStory) {
-            refreshChronicle({ storyId: state.currentStory.id }).catch((err) => {
+          const sid = state.currentStory?.id;
+          if (sid) {
+            refreshChronicle({ storyId: sid }).catch((err) => {
+              if (state.currentStory?.id !== sid) return;
               state.chronicleError = err.message || "Could not load Chronicle";
               renderChronicleDrawer();
             });
@@ -5861,13 +5990,15 @@
     }
     if (els.btnChronicleRefresh) {
       els.btnChronicleRefresh.addEventListener("click", async () => {
-        if (!state.currentStory) return;
-        const sid = state.currentStory.id;
+        const sid = state.currentStory?.id;
+        if (!sid) return;
         state.chronicleError = "";
         try {
           await api(`/api/stories/${encodeURIComponent(sid)}/chronicle/update`, { method: "POST", body: "{}" });
+          if (state.currentStory?.id !== sid) return;
           watchChronicleUpdate(sid);
         } catch (err) {
+          if (state.currentStory?.id !== sid) return;
           state.chronicleError = err.message || "Could not trigger update";
           renderChronicleDrawer();
         }
@@ -5880,7 +6011,11 @@
     els.settingsMainTabs.forEach((tab) => {
       tab.addEventListener("click", () => {
         const target = tab.dataset.settingsTab;
-        els.settingsMainTabs.forEach((t) => t.classList.toggle("active", t === tab));
+        els.settingsMainTabs.forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle("active", active);
+          t.setAttribute("aria-selected", String(active));
+        });
         els.settingsPaneAdventure.classList.toggle("hidden", target !== "adventure");
         els.settingsPaneAi.classList.toggle("hidden", target !== "ai");
       });
@@ -5889,7 +6024,11 @@
     els.drawerTabs.forEach((tab) => {
       tab.addEventListener("click", () => {
         const target = tab.dataset.drawerTab;
-        els.drawerTabs.forEach((t) => t.classList.toggle("active", t === tab));
+        els.drawerTabs.forEach((t) => {
+          const active = t === tab;
+          t.classList.toggle("active", active);
+          t.setAttribute("aria-selected", String(active));
+        });
         els.tabPanePlot.classList.toggle("hidden", target !== "plot");
         els.tabPaneCards.classList.toggle("hidden", target !== "cards");
         els.tabPaneScripts.classList.toggle("hidden", target !== "scripts");
@@ -5898,19 +6037,21 @@
     });
 
     els.btnExportCards.addEventListener("click", async () => {
-      if (!state.currentStory) return;
+      const targetId = state.currentStory?.id;
+      const targetTitle = state.currentStory?.title || "story_cards";
+      if (!targetId) return;
       els.btnExportCards.disabled = true;
       try {
-        const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}/cards/export`);
+        const data = await api(`/api/stories/${encodeURIComponent(targetId)}/cards/export`);
         const blob = new Blob([JSON.stringify(data.cards, null, 2)], { type: "application/json" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${(state.currentStory.title || "story_cards").replace(/[^a-z0-9_-]/gi, "_")}_cards.json`;
+        a.download = `${targetTitle.replace(/[^a-z0-9_-]/gi, "_")}_cards.json`;
         a.click();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch (err) {
-        showError(err.message);
+        if (state.currentStory?.id === targetId) showError(err.message);
       } finally {
         els.btnExportCards.disabled = false;
       }
@@ -5924,9 +6065,11 @@
 
     els.importCardsFileInput.addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
-      if (!file || !state.currentStory) return;
+      const targetId = state.currentStory?.id;
+      if (!file || !targetId) return;
       try {
         const parsed = JSON.parse(await file.text());
+        if (state.currentStory?.id !== targetId) return;
         if (!Array.isArray(parsed)) {
           showError("Story Cards import expects a JSON array.");
           return;
@@ -5940,14 +6083,18 @@
         ) {
           return;
         }
+        if (state.currentStory?.id !== targetId) return;
         const res = await api(
-          `/api/stories/${encodeURIComponent(state.currentStory.id)}/cards/import`,
+          `/api/stories/${encodeURIComponent(targetId)}/cards/import`,
           { method: "POST", body: JSON.stringify({ cards: parsed }) }
         );
+        if (state.currentStory?.id !== targetId) return;
         state.currentStory = res.story;
         renderStoryCardsList();
       } catch (err) {
-        showError(`Could not import Story Cards: ${err.message}`);
+        if (state.currentStory?.id === targetId) {
+          showError(`Could not import Story Cards: ${err.message}`);
+        }
       }
     });
 
@@ -6103,17 +6250,19 @@
     });
 
     els.btnClearStoryLogs.addEventListener("click", async () => {
-      if (!state.currentStory) return;
+      const targetId = state.currentStory?.id;
+      if (!targetId) return;
       els.btnClearStoryLogs.disabled = true;
       try {
-        const data = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}`, {
+        const data = await api(`/api/stories/${encodeURIComponent(targetId)}`, {
           method: "PATCH",
           body: JSON.stringify({ clear_logs: true }),
         });
+        if (state.currentStory?.id !== targetId) return;
         state.currentStory = data.story;
         renderStoryScriptsPanel();
       } catch (err) {
-        showError(err.message);
+        if (state.currentStory?.id === targetId) showError(err.message);
       } finally {
         els.btnClearStoryLogs.disabled = false;
       }
@@ -6616,8 +6765,11 @@
 
     const handleReconnectOrResume = async () => {
       wakeReconnectWait();
+      if (document.visibilityState === "hidden") {
+        return;
+      }
+      pollLlmStatus({ force: true }).catch(() => {});
       if (
-        document.visibilityState === "hidden" ||
         state.activeView !== "play" ||
         !state.currentStory ||
         state.isGenerating ||
@@ -6632,14 +6784,16 @@
           return;
         }
         if (data.generating) {
-          if (data.story) {
+          if (data.story && !state.editingSegmentId) {
             state.currentStory = data.story;
             renderStoryFeed();
           }
-          attachToGenerationStream(targetId);
+          if (!state.editingSegmentId) {
+            attachToGenerationStream(targetId);
+          }
           return;
         }
-        if (data.story) {
+        if (data.story && !state.editingSegmentId) {
           const curSegs = state.currentStory.segments || [];
           const nextSegs = data.story.segments || [];
           const curLast = curSegs[curSegs.length - 1];
@@ -6654,6 +6808,13 @@
             renderStoryFeed();
             scrollFeedToBottom();
             refreshStoriesList();
+          }
+        }
+        if (isChronicleAttachedToStory(state.currentStory)) {
+          if (data.chronicle_updating) {
+            watchChronicleUpdate(targetId);
+          } else {
+            refreshChronicle({ storyId: targetId }).catch(() => {});
           }
         }
       } catch {
@@ -6672,7 +6833,9 @@
     const focusableSel =
       'button:not([disabled]):not([tabindex="-1"]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const stack = [];
-    const containers = Array.from(document.querySelectorAll(".modal-backdrop, #settings-drawer"));
+    const containers = Array.from(
+      document.querySelectorAll(".modal-backdrop, #drawer-settings, #drawer-chronicle")
+    );
 
     const getFocusable = (el) =>
       Array.from(el.querySelectorAll(focusableSel)).filter((n) => n.offsetParent !== null);
@@ -6688,7 +6851,7 @@
       if (e.shiftKey && (document.activeElement === first || !active.contains(document.activeElement))) {
         e.preventDefault();
         last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
+      } else if (!e.shiftKey && (document.activeElement === last || !active.contains(document.activeElement))) {
         e.preventDefault();
         first.focus();
       }
@@ -6703,6 +6866,8 @@
           const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
           stack.push({ el, prev });
           requestAnimationFrame(() => {
+            if (el.classList.contains("hidden")) return;
+            if (stack[stack.length - 1]?.el !== el) return;
             const items = getFocusable(el);
             if (items.length) items[0].focus();
           });
@@ -6844,27 +7009,37 @@
     }
   }
 
-  async function patchChronicle(patch) {
+  let chroniclePatchQueue = Promise.resolve();
+  let chroniclePatchSeq = 0;
+
+  function patchChronicle(patch) {
     const sid = state.currentStory?.id;
-    if (!sid) return;
-    state.chronicleError = "";
-    try {
-      const data = await api(`/api/stories/${encodeURIComponent(sid)}/chronicle`, {
-        method: "PATCH",
-        body: JSON.stringify(patch),
-      });
+    if (!sid) return Promise.resolve();
+    const seq = ++chroniclePatchSeq;
+    const run = async () => {
       if (state.currentStory?.id !== sid) return;
-      state.chronicleData = data.chronicle || state.chronicleData;
-      state.chronicleUpdating = Boolean(data.updating);
-      if (data.story) {
-        state.currentStory = data.story;
+      state.chronicleError = "";
+      try {
+        const data = await api(`/api/stories/${encodeURIComponent(sid)}/chronicle`, {
+          method: "PATCH",
+          body: JSON.stringify(patch),
+        });
+        if (state.currentStory?.id !== sid || seq !== chroniclePatchSeq) return;
+        state.chronicleData = data.chronicle || state.chronicleData;
+        state.chronicleUpdating = Boolean(data.updating);
+        if (data.story) {
+          state.currentStory = data.story;
+        }
+        syncChroniclePill();
+        renderChronicleDrawer();
+      } catch (err) {
+        if (state.currentStory?.id !== sid) return;
+        state.chronicleError = err.message || "Could not save Chronicle change";
+        renderChronicleDrawer();
       }
-      syncChroniclePill();
-      renderChronicleDrawer();
-    } catch (err) {
-      state.chronicleError = err.message || "Could not save Chronicle change";
-      renderChronicleDrawer();
-    }
+    };
+    chroniclePatchQueue = chroniclePatchQueue.then(run, run);
+    return chroniclePatchQueue;
   }
 
   function _parseHHMMToMinutes(val) {
@@ -6946,6 +7121,7 @@
       dayInp.type = "number"; dayInp.min = "1"; dayInp.value = String(clk.day || 1);
       const timeInp = document.createElement("input");
       timeInp.type = "text"; timeInp.placeholder = "HH:MM"; timeInp.value = clk.hhmm || "09:00";
+      timeInp.addEventListener("input", () => timeInp.setCustomValidity(""));
       const lblInp = document.createElement("input");
       lblInp.type = "text"; lblInp.placeholder = "e.g. Mon, Oct 14"; lblInp.value = clk.date_label || "";
       const wxInp = document.createElement("input");
@@ -6964,13 +7140,24 @@
       saveClk.type = "button";
       saveClk.addEventListener("click", () => {
         const mins = _parseHHMMToMinutes(timeInp.value);
+        if (mins === null) {
+          state.chronicleError = "Invalid time format. Use 24-hour HH:MM (00:00–23:59).";
+          timeInp.setCustomValidity("Use 24-hour HH:MM (00:00–23:59)");
+          timeInp.reportValidity();
+          if (els.chronicleStatusBar) {
+            els.chronicleStatusBar.className = "chronicle-status-bar error";
+            els.chronicleStatusBar.textContent = state.chronicleError;
+          }
+          return;
+        }
+        timeInp.setCustomValidity("");
         const clockPatch = {
           day: Math.max(1, parseInt(dayInp.value, 10) || 1),
+          minutes: mins,
           date_label: lblInp.value.trim(),
           weather: wxInp.value.trim(),
           location: locInp.value.trim(),
         };
-        if (mins !== null) clockPatch.minutes = mins;
         patchChronicle({ clock: clockPatch });
       });
       clkCard.appendChild(saveClk);
