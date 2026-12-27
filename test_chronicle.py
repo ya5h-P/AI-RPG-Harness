@@ -565,6 +565,67 @@ class TestChronicleCore(unittest.TestCase):
         self.assertEqual(ch["turn_count"], 1)
         self.assertFalse(any(c.id == "auto2" for c in st.story_cards))
 
+    def test_manual_obligations_preserved_across_rewind(self) -> None:
+        st = self._make_story(name="Alex", opening="Morning.")
+        seg1 = harness.Segment(id="a1", kind="ai", text="Turn one.")
+        seg2 = harness.Segment(id="a2", kind="ai", text="Turn two.")
+        seg3 = harness.Segment(id="a3", kind="ai", text="Turn three.")
+        st.segments.extend([seg1, seg2, seg3])
+
+        chronicle.save_checkpoint(st, seg1.id)
+        chronicle.apply_updater_delta(st, {"time": {"set_day": 2, "set_minutes": 480, "delta_minutes": 5}})
+        chronicle.save_checkpoint(st, seg2.id)
+        chronicle.apply_updater_delta(st, {"time": {"delta_minutes": 75}})  # D2 09:20 (inside 09:00-15:00)
+
+        # User manually adds daily College 09:00-15:00 AFTER seg1/seg2 checkpoints exist
+        summary = chronicle.apply_manual_override(
+            st,
+            {
+                "obligation_add": {
+                    "title": "College",
+                    "kind": "routine",
+                    "due_day": 2,
+                    "due_minutes": 540,
+                    "end_minutes": 900,
+                    "repeat": "daily",
+                    "note": "Morning lectures",
+                }
+            },
+        )
+        ob_id = summary["obligations"][0]["id"]
+        self.assertEqual(summary["obligations"][0]["status"], "due_now")
+
+        # Update description before rewinding seg2 -> update should survive rewind, status refreshed to D2 08:05
+        chronicle.apply_manual_override(
+            st,
+            {"obligation_update": {"id": ob_id, "note": "CS lectures"}},
+        )
+        chronicle.rewind_for_removed_segments(st, [seg2.id])
+        ch = chronicle.ensure_chronicle_state(st)
+        self.assertEqual(len(ch["obligations"]), 1)
+        ob = ch["obligations"][0]
+        self.assertEqual(ob["id"], ob_id)
+        self.assertEqual(ob["repeat"], "daily")
+        self.assertEqual(ob["end_minutes"], 900)
+        self.assertEqual(ob["note"], "CS lectures")
+        self.assertEqual(ob["status"], "upcoming")
+
+        # Cancel status manually -> survives rewind
+        chronicle.apply_manual_override(
+            st,
+            {"obligation_status": {"id": ob_id, "status": "cancelled"}},
+        )
+        chronicle.rewind_for_removed_segments(st, [seg2.id])
+        ch = chronicle.ensure_chronicle_state(st)
+        self.assertEqual(ch["obligations"][0]["status"], "cancelled")
+
+        # Delete manual obligation -> rewinding seg1 must NOT resurrect it
+        chronicle.save_checkpoint(st, seg3.id)
+        chronicle.apply_manual_override(st, {"obligation_delete": ob_id})
+        chronicle.rewind_for_removed_segments(st, [seg1.id])
+        ch = chronicle.ensure_chronicle_state(st)
+        self.assertEqual(ch["obligations"], [])
+
 
 class TestChronicleServerIntegration(unittest.TestCase):
     def setUp(self) -> None:

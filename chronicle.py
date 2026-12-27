@@ -1543,6 +1543,7 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
         oid = str(patch["obligation_status"].get("id") or "")
         st = str(patch["obligation_status"].get("status") or "").strip().lower()
         if st in _VALID_OBLIGATION_STATUSES:
+            matched_ob: dict[str, Any] | None = None
             for ob in ch["obligations"]:
                 if ob.get("id") == oid:
                     ob["status"] = st
@@ -1550,12 +1551,16 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                         ob["done_day"] = clock["day"]
                     else:
                         ob.pop("done_day", None)
+                    matched_ob = ob
                     break
             refresh_obligation_statuses(ch["obligations"], clock["day"], clock["minutes"])
+            if matched_ob is not None:
+                _sync_manual_obligation_to_checkpoints(story, upsert=matched_ob)
 
     if isinstance(patch.get("obligation_delete"), str):
         oid = patch["obligation_delete"]
         ch["obligations"] = [o for o in ch["obligations"] if o.get("id") != oid]
+        _sync_manual_obligation_to_checkpoints(story, delete_id=oid)
 
     if isinstance(patch.get("obligation_add"), dict):
         item = patch["obligation_add"]
@@ -1564,7 +1569,7 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
             kind = str(item.get("kind") or "routine").strip().lower()
             if kind not in _VALID_OBLIGATION_KINDS:
                 kind = "routine"
-            ch["obligations"].append({
+            new_ob = {
                 "id": uuid.uuid4().hex[:8],
                 "title": title,
                 "kind": kind,
@@ -1575,8 +1580,10 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                 "due_label": _clean_str(item.get("due_label"), 60),
                 "status": "upcoming",
                 "note": _clean_str(item.get("note"), 140),
-            })
+            }
+            ch["obligations"].append(new_ob)
             refresh_obligation_statuses(ch["obligations"], clock["day"], clock["minutes"])
+            _sync_manual_obligation_to_checkpoints(story, upsert=new_ob)
 
     if isinstance(patch.get("obligation_update"), dict):
         item = patch["obligation_update"]
@@ -1608,6 +1615,7 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                 ob["status"] = "upcoming"
                 ob.pop("done_day", None)
             refresh_obligation_statuses(ch["obligations"], clock["day"], clock["minutes"])
+            _sync_manual_obligation_to_checkpoints(story, upsert=ob)
             break
 
     if isinstance(patch.get("fact_add"), str):
@@ -1624,6 +1632,40 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
 
 _CHECKPOINTS_KEY = "chronicle_checkpoints"
 _MAX_CHECKPOINTS = 25
+
+
+def _sync_manual_obligation_to_checkpoints(
+    story: Any,
+    *,
+    upsert: dict[str, Any] | None = None,
+    delete_id: str | None = None,
+) -> None:
+    """Mirror manual obligation add/update/delete into saved checkpoints so rewinds preserve them."""
+    if not isinstance(getattr(story, "script_state", None), dict):
+        return
+    cps = story.script_state.get(_CHECKPOINTS_KEY)
+    if not isinstance(cps, list):
+        return
+    for item in cps:
+        if not isinstance(item, dict) or not isinstance(item.get("state"), dict):
+            continue
+        obs = item["state"].setdefault("obligations", [])
+        if not isinstance(obs, list):
+            continue
+        if delete_id:
+            item["state"]["obligations"] = [
+                o for o in obs if not (isinstance(o, dict) and o.get("id") == delete_id)
+            ]
+        elif upsert is not None:
+            oid = upsert.get("id")
+            replaced = False
+            for idx, existing in enumerate(obs):
+                if isinstance(existing, dict) and existing.get("id") == oid:
+                    obs[idx] = copy.deepcopy(upsert)
+                    replaced = True
+                    break
+            if not replaced:
+                obs.append(copy.deepcopy(upsert))
 
 
 def save_checkpoint(story: Any, seg_id: str) -> None:
@@ -1682,7 +1724,15 @@ def rewind_for_removed_segments(story: Any, removed_seg_ids: list[str]) -> bool:
         return False
     target = cps[cut_idx]
     if isinstance(target.get("state"), dict):
-        story.script_state["chronicle"] = copy.deepcopy(target["state"])
+        restored = copy.deepcopy(target["state"])
+        clock = restored.get("clock") or {}
+        if isinstance(restored.get("obligations"), list):
+            refresh_obligation_statuses(
+                restored["obligations"],
+                _safe_int(clock.get("day"), 1),
+                _safe_int(clock.get("minutes"), 540),
+            )
+        story.script_state["chronicle"] = restored
     drop_card_ids: set[str] = set()
     for item in cps[cut_idx:]:
         if isinstance(item, dict):
