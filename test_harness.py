@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import shutil
@@ -766,7 +767,6 @@ class _IsolatedStateMixin(unittest.TestCase):
 
     def setUp(self):
         self.tmp = TemporaryDirectory()
-        self.tmpdir = self.tmp
         self.orig_data_dir = harness.DATA_DIR
         self.orig_db_path = harness.DB_PATH
         self.orig_scripts_dir = harness.SCRIPTS_DIR
@@ -1316,7 +1316,7 @@ class TestServerAPI(_IsolatedStateMixin):
 
         _, a1 = self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": "step one"})
         _, a2 = self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": "step two"})
-        _, a3 = self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": "step three"})
+        self._req("POST", f"/api/stories/{story_id}/append", {"mode": "do", "text": "step three"})
         s1_id = a1["segment"]["id"]
         s2_id = a2["segment"]["id"]
 
@@ -1949,7 +1949,7 @@ class TestServerAPI(_IsolatedStateMixin):
         self.assertTrue(story["settings"]["memory_bank_enabled"])
 
         # PATCH /api/stories/<id> with save_as_default updates future stories too
-        st, upd = self._req(
+        st, _ = self._req(
             "PATCH",
             f"/api/stories/{story['id']}",
             {"settings": {"temperature": 0.65, "context_length": 16384}, "save_as_default": True},
@@ -3553,7 +3553,6 @@ class TestServerAPI(_IsolatedStateMixin):
                     release_timeout.wait(timeout=3)
                 elif kind == "mid_stream_drop":
                     import struct
-                    import time
 
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -5423,12 +5422,33 @@ class TestMediumBatch2(_IsolatedStateMixin):
             segments=[harness.Segment(id="s1", kind="ai", text="Prev.")],
         )
         harness.save_story(st)
+        # 1. SSE reasoning_content chunks emit reasoning events and persist on the AI segment
+        chunks = [
+            f'data: {json.dumps({"choices": [{"delta": {"reasoning_content": "Step 1. "}}]})}\n\n'.encode(),
+            f'data: {json.dumps({"choices": [{"delta": {"reasoning": "Step 2."}}]})}\n\n'.encode(),
+            f'data: {json.dumps({"choices": [{"delta": {"content": "The door opens."}, "finish_reason": "stop"}]})}\n\n'.encode(),
+            b"data: [DONE]\n\n",
+        ]
+        job_ok = server._GenerationJob("m2")
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:9999", "model": "m"}), \
+             mock.patch.object(server, "_safe_urlopen", return_value=_FakeStreamResp(chunks)):
+            server._run_generation_job(
+                job=job_ok, story=st, messages=[{"role": "user", "content": "Go"}],
+                settings=st.settings, user_seg=None, retry=False, guide_text="",
+                prior_variants=[], used_memory_ids=set(),
+            )
+        r_tokens = [ev[1]["token"] for ev in job_ok.events if ev[0] == "reasoning"]
+        self.assertEqual("".join(r_tokens), "Step 1. Step 2.")
+        saved = harness.load_story("m2")
+        self.assertEqual(saved.segments[-1].reasoning, "Step 1. Step 2.")
+
+        # 2. Unreachable endpoint reports active_url in error event
         job = server._GenerationJob("m2")
         with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:9999", "model": "m"}), \
              mock.patch.object(server, "_safe_urlopen", side_effect=OSError("connection refused")):
             server._run_generation_job(
-                job=job, story=st, messages=[{"role": "user", "content": "Go"}],
-                settings=st.settings, user_seg=None, retry=False, guide_text="",
+                job=job, story=saved, messages=[{"role": "user", "content": "Go"}],
+                settings=saved.settings, user_seg=None, retry=False, guide_text="",
                 prior_variants=[], used_memory_ids=set(),
             )
         err_ev = next(ev for ev in job.events if ev[0] == "error")
@@ -6654,6 +6674,200 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
         self.assertTrue(sr_res["ok"])
         self.assertEqual(sr_res["text"], "undefined:false")
         self.assertEqual(sr_res["storyCards"][0]["entry"], "updated")
+
+    def test_68_trim_incomplete_sentence_dangling_quotes(self):
+        self.assertEqual(
+            harness.trim_incomplete_sentence('She nods softly.\n\n"Wait, I didn\'t mean'),
+            "She nods softly.",
+        )
+        self.assertEqual(
+            harness.trim_incomplete_sentence('She nods softly.\n\n"'),
+            "She nods softly.",
+        )
+        self.assertEqual(
+            harness.trim_incomplete_sentence("She nods softly.\n\n'"),
+            "She nods softly.",
+        )
+        self.assertEqual(
+            harness.trim_incomplete_sentence("She nods softly.\n\n\u201c"),
+            "She nods softly.",
+        )
+        self.assertEqual(
+            harness.trim_incomplete_sentence('"Hi," she said.\n\n"Wait'),
+            '"Hi," she said.',
+        )
+        # Valid trailing closing quote and possessive apostrophe remain intact
+        self.assertEqual(harness.trim_incomplete_sentence('She smiled. "Hello."'), 'She smiled. "Hello."')
+        self.assertEqual(harness.trim_incomplete_sentence("The dogs'"), "The dogs'")
+
+    def test_67_streaming_think_tag_splitter_and_unclosed_think(self):
+        # 1. Split <think>...</think> across tiny chunks routes to reasoning, not visible text
+        st = harness.Story(
+            id="think67a",
+            title="Think67A",
+            segments=[harness.Segment(id="s1", kind="ai", text="Prev.")],
+        )
+        harness.save_story(st)
+        raw_parts = ["<thi", "nk>Check ", "history.</th", "ink>\n\n", "The lantern flickers."]
+        chunks = [
+            f'data: {json.dumps({"choices": [{"delta": {"content": p}}]})}\n\n'.encode()
+            for p in raw_parts
+        ] + [b"data: [DONE]\n\n"]
+        job = server._GenerationJob("think67a")
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+             mock.patch.object(server, "_safe_urlopen", return_value=_FakeStreamResp(chunks)):
+            server._run_generation_job(
+                job=job, story=st, messages=[{"role": "user", "content": "Continue"}],
+                settings=st.settings, user_seg=None, retry=False, guide_text="",
+                prior_variants=[], used_memory_ids=set(),
+            )
+        r_text = "".join(ev[1]["token"] for ev in job.events if ev[0] == "reasoning")
+        v_text = "".join(ev[1]["token"] for ev in job.events if ev[0] == "token")
+        self.assertEqual(r_text, "Check history.")
+        self.assertEqual(v_text, "The lantern flickers.")
+        saved = harness.load_story("think67a")
+        self.assertEqual(saved.segments[-1].text, "The lantern flickers.")
+        self.assertEqual(saved.segments[-1].reasoning, "Check history.")
+
+        # 2. Unclosed <think> tail cut off at EOF stays in reasoning and never leaks into story text
+        st2 = harness.Story(
+            id="think67b",
+            title="Think67B",
+            segments=[harness.Segment(id="s1", kind="ai", text="Prev.")],
+        )
+        harness.save_story(st2)
+        chunks2 = [
+            f'data: {json.dumps({"choices": [{"delta": {"content": "She pauses.<think>Actually looking at the prompt..."}}]})}\n\n'.encode(),
+            b"data: [DONE]\n\n",
+        ]
+        job2 = server._GenerationJob("think67b")
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+             mock.patch.object(server, "_safe_urlopen", return_value=_FakeStreamResp(chunks2)):
+            server._run_generation_job(
+                job=job2, story=st2, messages=[{"role": "user", "content": "Continue"}],
+                settings=st2.settings, user_seg=None, retry=False, guide_text="",
+                prior_variants=[], used_memory_ids=set(),
+            )
+        saved2 = harness.load_story("think67b")
+        self.assertEqual(saved2.segments[-1].text, "She pauses.")
+        self.assertIn("Actually looking at the prompt", saved2.segments[-1].reasoning)
+
+    def test_33_oneshot_retries_stream_deadline_probes_and_refcounted_locks(self):
+        # 1. Transient 503 retries and succeeds; non-retryable 400 fails immediately
+        calls = {"n": 0}
+
+        class _OkResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n=-1):
+                return json.dumps({"choices": [{"message": {"content": "ok-after-retry"}}]}).encode()
+
+        def _flaky_open(req, timeout=90):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise urllib.error.HTTPError(req.full_url, 503, "Busy", {"Retry-After": "0"}, io.BytesIO(b"busy"))
+            return _OkResp()
+
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+             mock.patch.object(server, "_ONESHOT_RETRY_BASE_DELAY", 0.0), \
+             mock.patch.object(server, "_safe_urlopen", side_effect=_flaky_open):
+            out = server._call_llm_messages_oneshot([{"role": "user", "content": "hi"}])
+        self.assertEqual(out, "ok-after-retry")
+        self.assertEqual(calls["n"], 3)
+
+        calls400 = {"n": 0}
+
+        def _bad_open(req, timeout=90):
+            calls400["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad", {}, io.BytesIO(b"bad"))
+
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+             mock.patch.object(server, "_ONESHOT_RETRY_BASE_DELAY", 0.0), \
+             mock.patch.object(server, "_safe_urlopen", side_effect=_bad_open):
+            with self.assertRaises(urllib.error.HTTPError):
+                server._call_llm_messages_oneshot([{"role": "user", "content": "hi"}])
+        self.assertEqual(calls400["n"], 1)
+
+        # 2. Stream wall-clock deadline terminates continuous keepalive stream
+        st = harness.Story(
+            id="dl33",
+            title="DL33",
+            segments=[harness.Segment(id="s1", kind="ai", text="Prev.")],
+        )
+        harness.save_story(st)
+
+        class _KeepaliveResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def readline(self, limit=-1):
+                time.sleep(0.02)
+                return b": keepalive\n"
+
+        job = server._GenerationJob("dl33")
+        with mock.patch.object(server, "_active_endpoint", return_value={"llm_url": "http://127.0.0.1:8080", "model": "m"}), \
+             mock.patch.object(server, "STREAM_TOTAL_DEADLINE_SECONDS", 0.05), \
+             mock.patch.object(server, "_safe_urlopen", return_value=_KeepaliveResp()):
+            server._run_generation_job(
+                job=job, story=st, messages=[{"role": "user", "content": "Go"}],
+                settings=st.settings, user_seg=None, retry=False, guide_text="",
+                prior_variants=[], used_memory_ids=set(),
+            )
+        err_ev = next(ev for ev in job.events if ev[0] == "error")
+        self.assertIn("duration", err_ev[1]["message"].lower())
+
+        # 3. Discovery probes run outside get_story_lock in _handle_generate_stream
+        probe_locked_states: list[bool] = []
+
+        def _probe_ctx():
+            with server._story_locks_guard:
+                entry = server._story_locks.get("dl33")
+                probe_locked_states.append(bool(entry and entry[0].locked()))
+            return 4096
+
+        with mock.patch.object(server, "get_effective_max_context", side_effect=_probe_ctx), \
+             mock.patch.object(server, "_resolve_model_name", return_value="m"), \
+             mock.patch.object(server, "_run_generation_job", side_effect=lambda **kw: kw["job"].finish()):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/stories/dl33/generate",
+                data=b"{}",
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                st_code = resp.status
+                resp.read()
+        self.assertEqual(st_code, 200)
+        self.assertEqual(probe_locked_states, [False])
+
+        # 4. Ref-counted lock maps evict idle keys (including 404 lookups) without leaks
+        with server.get_story_lock("bogus_404_id"):
+            self.assertIn("bogus_404_id", server._story_locks)
+        self.assertNotIn("bogus_404_id", server._story_locks)
+        with harness.get_script_lock("bogus_script"):
+            with harness.get_script_lock("bogus_script"):
+                self.assertIn("bogus_script", harness._SCRIPT_LOCKS)
+            self.assertIn("bogus_script", harness._SCRIPT_LOCKS)
+        self.assertNotIn("bogus_script", harness._SCRIPT_LOCKS)
+        with harness.get_scenario_lock("bogus_scenario"):
+            self.assertIn("bogus_scenario", harness._SCENARIO_LOCKS)
+        self.assertNotIn("bogus_scenario", harness._SCENARIO_LOCKS)
+
+        # 5. retry-cycle rejects bool and non-int values with HTTP 400
+        for bad_body in ({"direction": True}, {"direction": "nope"}, {"variant_idx": False}):
+            with self.assertRaises(urllib.error.HTTPError) as cm_rc:
+                self._req("POST", "/api/stories/dl33/retry-cycle", bad_body)
+            self.assertEqual(cm_rc.exception.code, 400)
+            cm_rc.exception.close()
 
 
 if __name__ == "__main__":

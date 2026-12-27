@@ -453,24 +453,73 @@ def merge_story_settings(current: StorySettings, patch: dict[str, Any]) -> Story
 
 _SETTINGS_LOCK = threading.RLock()
 _ENTITY_LOCK_GUARD = threading.Lock()
-_SCRIPT_LOCKS: dict[str, threading.RLock] = {}
-_SCENARIO_LOCKS: dict[str, threading.RLock] = {}
+_SCRIPT_LOCKS: dict[str, list[Any]] = {}
+_SCENARIO_LOCKS: dict[str, list[Any]] = {}
 
 
-def _get_keyed_lock(store: dict[str, threading.RLock], key: str) -> threading.RLock:
-    with _ENTITY_LOCK_GUARD:
-        lock = store.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            store[key] = lock
-        return lock
+class _KeyedLockHandle:
+    """Ref-counted keyed lock context manager that evicts idle keys without delete races."""
+
+    def __init__(
+        self,
+        store: dict[str, list[Any]],
+        guard: threading.Lock,
+        key: str,
+        lock_factory: Any = threading.RLock,
+    ) -> None:
+        self._store = store
+        self._guard = guard
+        self._key = key
+        self._lock_factory = lock_factory
+        self._entry: list[Any] | None = None
+
+    def __enter__(self) -> Any:
+        with self._guard:
+            entry = self._store.get(self._key)
+            if entry is None:
+                entry = [self._lock_factory(), 0]
+                self._store[self._key] = entry
+            entry[1] += 1
+        try:
+            entry[0].acquire()
+        except BaseException:
+            with self._guard:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._store.get(self._key) is entry:
+                    self._store.pop(self._key, None)
+            raise
+        self._entry = entry
+        return entry[0]
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        entry = self._entry
+        self._entry = None
+        if entry is None:
+            return
+        try:
+            entry[0].release()
+        finally:
+            with self._guard:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._store.get(self._key) is entry:
+                    self._store.pop(self._key, None)
 
 
-def get_script_lock(script_id: str) -> threading.RLock:
+def _get_keyed_lock(
+    store: dict[str, list[Any]],
+    key: str,
+    *,
+    guard: threading.Lock = _ENTITY_LOCK_GUARD,
+    lock_factory: Any = threading.RLock,
+) -> _KeyedLockHandle:
+    return _KeyedLockHandle(store, guard, key, lock_factory=lock_factory)
+
+
+def get_script_lock(script_id: str) -> _KeyedLockHandle:
     return _get_keyed_lock(_SCRIPT_LOCKS, script_id)
 
 
-def get_scenario_lock(scenario_id: str) -> threading.RLock:
+def get_scenario_lock(scenario_id: str) -> _KeyedLockHandle:
     return _get_keyed_lock(_SCENARIO_LOCKS, scenario_id)
 
 
@@ -1315,8 +1364,9 @@ def trim_incomplete_sentence(text: str) -> str:
     if not s:
         return s
     if s[-1] in '.!?"\'\u201d\u2019)]…\n':
-        # Trailing opening quote (e.g. `He said, "`) is still incomplete.
-        if not (s[-1] in '"\u201c' and not _is_balanced_quotes(s)):
+        trailing_open_double = s[-1] in '"\u201c' and not _is_balanced_quotes(s)
+        trailing_open_single = s[-1] == "'" and (len(s) == 1 or s[-2].isspace() or s[-2] in "([")
+        if not trailing_open_double and not trailing_open_single:
             return s
 
     min_cut = len(s) // 4
@@ -2506,9 +2556,9 @@ def build_context_plan(
             anchor_tail = _extract_continuation_tail(trailing_ai or (turn_entries[-1]["content"] if turn_entries else ""))
             if anchor_tail:
                 prompt_msg = (
-                    "Continue seamlessly from the exact trailing text below. Output ONLY the next words "
-                    "that come directly after it (do NOT repeat the trailing words, and do NOT reopen "
-                    "a quotation mark if one is already open):\n"
+                    "Continue the story prose seamlessly from the exact trailing text below. "
+                    "Output ONLY the next story words directly after it (no repetition, "
+                    "no reopening an already-open quote, no meta-commentary):\n"
                     f"{anchor_tail}"
                 )
             else:

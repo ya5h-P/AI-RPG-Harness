@@ -64,6 +64,7 @@ from harness import (
     export_story_cards_aidungeon,
     fetch_aidungeon_url_payload,
     format_player_text,
+    _KeyedLockHandle,
     get_scenario_lock,
     get_script_lock,
     import_aidungeon_json,
@@ -370,10 +371,16 @@ def _normalize_effort(effort: Any, enable_thinking: bool) -> str:
     return norm
 
 
-def _resolve_story_reasoning_effort(settings: StorySettings, cfg: dict[str, Any]) -> tuple[str, bool]:
+def _resolve_story_reasoning_effort(
+    settings: StorySettings,
+    cfg: dict[str, Any],
+    *,
+    model_id: str | None = None,
+) -> tuple[str, bool]:
     active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
     eff = _normalize_effort(settings.reasoning_effort, settings.enable_thinking)
-    eff = _resolve_supported_effort(eff, active_url, model_id=_resolve_model_name(cfg))
+    resolved_model = model_id if model_id is not None else _resolve_model_name(cfg)
+    eff = _resolve_supported_effort(eff, active_url, model_id=resolved_model)
     return eff, eff != "off"
 
 
@@ -525,7 +532,7 @@ APP_PORT = int(os.environ.get("PORT", "7860"))
 
 _llm_lock = threading.RLock()
 _llm_proc: subprocess.Popen[bytes] | None = None
-_story_locks: dict[str, threading.Lock] = {}
+_story_locks: dict[str, list[Any]] = {}
 _story_locks_guard = threading.Lock()
 _maintenance_lock = threading.Lock()
 _maintenance_inflight: set[str] = set()
@@ -534,6 +541,12 @@ _url_import_semaphore = threading.BoundedSemaphore(
     max(1, int(os.environ.get("MAX_CONCURRENT_URL_IMPORTS", "2") or 2))
 )
 MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
+STREAM_TOTAL_DEADLINE_SECONDS = max(
+    30.0, float(os.environ.get("LLM_STREAM_DEADLINE_SECONDS", "600") or 600)
+)
+_ONESHOT_RETRY_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
+_ONESHOT_MAX_RETRIES: int = 2
+_ONESHOT_RETRY_BASE_DELAY: float = 0.5
 
 _GENERATION_JOB_TTL_SECONDS = 120.0
 
@@ -682,13 +695,13 @@ def _release_generation_job(story_id: str, job: _GenerationJob) -> None:
             _generation_jobs.pop(story_id, None)
 
 
-def get_story_lock(story_id: str) -> threading.Lock:
-    with _story_locks_guard:
-        lock = _story_locks.get(story_id)
-        if lock is None:
-            lock = threading.Lock()
-            _story_locks[story_id] = lock
-        return lock
+def get_story_lock(story_id: str) -> _KeyedLockHandle:
+    return _KeyedLockHandle(
+        _story_locks,
+        _story_locks_guard,
+        story_id,
+        lock_factory=threading.Lock,
+    )
 
 
 def _infer_thinking_mode_from_model(
@@ -2070,8 +2083,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if action == "retry-cycle":
                 try:
                     raw_idx = body.get("variant_idx")
+                    raw_dir = body.get("direction", 1)
+                    if isinstance(raw_idx, bool) or isinstance(raw_dir, bool):
+                        raise ValueError("bool not allowed")
                     v_idx = int(raw_idx) if raw_idx is not None else None
-                    direction = int(body.get("direction", 1))
+                    direction = int(raw_dir)
                 except (TypeError, ValueError):
                     self._send_error_json(400, "direction and variant_idx must be integers")
                     return
@@ -2395,10 +2411,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     _chronicle_deleted.add(story_id)
                 else:
                     _chronicle_epochs.pop(story_id, None)
-            with _story_locks_guard:
-                lock = _story_locks.get(story_id)
-                if lock is not None and not lock.locked():
-                    _story_locks.pop(story_id, None)
             self._send_json(200, {"deleted": True})
             return
 
@@ -2736,7 +2748,19 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             raw_text = str(body.get("text") or "")
             retry = bool(body.get("retry", False))
             retry_instructions = str(body.get("retry_instructions") or "").strip()
+            if mode is not None and mode not in ("say", "do", "story", "guide"):
+                self._send_error_json(400, "Mode must be one of: say, do, story, guide")
+                return
+            if mode == "guide" and not raw_text.strip():
+                self._send_error_json(400, "Guide text cannot be empty")
+                return
 
+            user_seg: Segment | None = None
+            popped_retry_seg: Segment | None = None
+            input_stopped = False
+            guide_text = ""
+            previous_draft = ""
+            prior_variants: list[str] = []
             with get_story_lock(story_id):
                 story = load_story(story_id)
                 if story is None:
@@ -2744,18 +2768,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return
                 self._dismiss_prior_script_message(story)
 
-                user_seg: Segment | None = None
-                popped_retry_seg: Segment | None = None
-                input_stopped = False
-                guide_text = ""
-                previous_draft = ""
-                prior_variants: list[str] = []
-                if mode is not None and mode not in ("say", "do", "story", "guide"):
-                    self._send_error_json(400, "Mode must be one of: say, do, story, guide")
-                    return
-                if mode == "guide" and not raw_text.strip():
-                    self._send_error_json(400, "Guide text cannot be empty")
-                    return
                 if mode is not None and raw_text.strip():
                     if mode == "guide":
                         hook_res = run_story_scripts(story, "input", raw_text.strip())
@@ -2781,17 +2793,27 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         else ([popped_retry_seg.text] if popped_retry_seg.text.strip() else [])
                     )
                     save_story(story)
-
-                context_stopped = False
-                replaced_wholesale = False
-                has_inline_script_prefix = False
-                used_memory_ids: set[str] = set()
-                messages: list[dict[str, str]] = []
                 settings = story.settings
-                if not input_stopped:
-                    max_ctx = get_effective_max_context()
+
+            context_stopped = False
+            replaced_wholesale = False
+            has_inline_script_prefix = False
+            used_memory_ids: set[str] = set()
+            messages: list[dict[str, str]] = []
+            if not input_stopped:
+                # Run endpoint discovery probes outside get_story_lock (#33).
+                active_cfg = _active_endpoint()
+                max_ctx = get_effective_max_context()
+                resolved_model = _resolve_model_name(active_cfg)
+
+                with get_story_lock(story_id):
+                    latest_story = load_story(story_id)
+                    if latest_story is None:
+                        self._send_error_json(404, "Story not found")
+                        return
+                    story = latest_story
                     eff_for_plan, thinking_for_plan = _resolve_story_reasoning_effort(
-                        story.settings, _active_endpoint()
+                        story.settings, active_cfg, model_id=resolved_model
                     )
                     plan = build_context_plan(
                         story,
@@ -2866,6 +2888,88 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 _release_generation_job(story_id, job)
 
         self._stream_job_sse(job)
+
+
+class _ThinkTagStreamSplitter:
+    """Split inline <think>...</think> blocks out of streamed content into reasoning (#67)."""
+
+    _OPEN = "<think>"
+    _CLOSE = "</think>"
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self._buf = ""
+        self._had_visible = False
+        self._just_closed = False
+
+    def _emit_visible(self, text: str, out: list[str]) -> None:
+        if not text:
+            return
+        if self._just_closed and not self._had_visible:
+            text = text.lstrip()
+            if not text:
+                return
+        self._had_visible = True
+        self._just_closed = False
+        out.append(text)
+
+    @staticmethod
+    def _trailing_prefix_len(text: str, tag: str) -> int:
+        low = text.lower()
+        max_k = min(len(low), len(tag) - 1)
+        for k in range(max_k, 0, -1):
+            if tag.startswith(low[-k:]):
+                return k
+        return 0
+
+    def feed(self, chunk: str) -> tuple[str, str]:
+        if not chunk:
+            return "", ""
+        self._buf += chunk
+        vis_parts: list[str] = []
+        think_parts: list[str] = []
+        while self._buf:
+            low = self._buf.lower()
+            if not self.in_think:
+                idx = low.find(self._OPEN)
+                if idx != -1:
+                    self._emit_visible(self._buf[:idx], vis_parts)
+                    self._buf = self._buf[idx + len(self._OPEN):]
+                    self.in_think = True
+                    continue
+                hold = self._trailing_prefix_len(self._buf, self._OPEN)
+                cut = len(self._buf) - hold
+                if cut > 0:
+                    self._emit_visible(self._buf[:cut], vis_parts)
+                    self._buf = self._buf[cut:]
+                break
+            else:
+                idx = low.find(self._CLOSE)
+                if idx != -1:
+                    if idx > 0:
+                        think_parts.append(self._buf[:idx])
+                    self._buf = self._buf[idx + len(self._CLOSE):]
+                    self.in_think = False
+                    self._just_closed = True
+                    continue
+                hold = self._trailing_prefix_len(self._buf, self._CLOSE)
+                cut = len(self._buf) - hold
+                if cut > 0:
+                    think_parts.append(self._buf[:cut])
+                    self._buf = self._buf[cut:]
+                break
+        return "".join(vis_parts), "".join(think_parts)
+
+    def flush(self) -> tuple[str, str]:
+        if not self._buf:
+            return "", ""
+        rem = self._buf
+        self._buf = ""
+        if self.in_think:
+            return "", rem
+        vis_parts: list[str] = []
+        self._emit_visible(rem, vis_parts)
+        return "".join(vis_parts), ""
 
 
 def _run_generation_job(
@@ -2977,6 +3081,85 @@ def _run_generation_job(
             prefix_chars_skipped = 0
             _SCRIPT_PREFIX_RE = re.compile(r"^\(\s*(?:\(|[a-zA-Z_][\w-]*\s*[=:])")
             _SCRIPT_PREFIX_PENDING_RE = re.compile(r"^\(\s*(?:[a-zA-Z_][\w-]*)?\s*$")
+            think_splitter = (
+                _ThinkTagStreamSplitter()
+                if (not settings.raw_model_output and not replaced_wholesale)
+                else None
+            )
+            stream_deadline = time.monotonic() + STREAM_TOTAL_DEADLINE_SECONDS
+
+            def _accept_visible_token(vis_tok: str) -> bool:
+                nonlocal collected_chars, content_quarters_seen, prefix_mode_decided
+                nonlocal in_script_prefix, prefix_paren_depth, prefix_chars_skipped
+                nonlocal turn_finish_reason
+                collected_tokens.append(vis_tok)
+                collected_chars += len(vis_tok)
+                if not prefix_mode_decided:
+                    stripped_so_far = "".join(collected_tokens).lstrip()
+                    if stripped_so_far:
+                        if stripped_so_far.startswith("("):
+                            if _SCRIPT_PREFIX_RE.match(stripped_so_far):
+                                prefix_mode_decided = True
+                                in_script_prefix = True
+                                for idx_ch, ch in enumerate(stripped_so_far):
+                                    if ch == "(":
+                                        prefix_paren_depth += 1
+                                    elif ch == ")":
+                                        prefix_paren_depth -= 1
+                                        if prefix_paren_depth <= 0:
+                                            in_script_prefix = False
+                                            content_quarters_seen += _token_quarters(
+                                                stripped_so_far[idx_ch + 1:]
+                                            )
+                                            break
+                                if in_script_prefix:
+                                    prefix_chars_skipped = len(stripped_so_far)
+                            elif (
+                                len(stripped_so_far) >= 24
+                                or ")" in stripped_so_far
+                                or not _SCRIPT_PREFIX_PENDING_RE.match(stripped_so_far)
+                            ):
+                                prefix_mode_decided = True
+                                content_quarters_seen += _token_quarters(stripped_so_far)
+                        else:
+                            prefix_mode_decided = True
+                            content_quarters_seen += _token_quarters(stripped_so_far)
+                elif in_script_prefix:
+                    for idx_ch, ch in enumerate(vis_tok):
+                        prefix_chars_skipped += 1
+                        if ch == "(":
+                            prefix_paren_depth += 1
+                        elif ch == ")":
+                            prefix_paren_depth -= 1
+                            if prefix_paren_depth <= 0:
+                                in_script_prefix = False
+                                content_quarters_seen += _token_quarters(vis_tok[idx_ch + 1:])
+                                break
+                        elif prefix_chars_skipped >= 2048:
+                            in_script_prefix = False
+                            content_quarters_seen += _token_quarters(vis_tok[idx_ch + 1:])
+                            break
+                else:
+                    content_quarters_seen += _token_quarters(vis_tok)
+                if not prefix_flushed:
+                    if collected_chars >= 100:
+                        _flush_continue_prefix()
+                else:
+                    streamed_parts.append(vis_tok)
+                    job.emit("token", {"token": vis_tok})
+                if (
+                    max_content_tokens is not None
+                    and max_content_tokens > 0
+                    and prefix_mode_decided
+                    and not in_script_prefix
+                ):
+                    est_tokens = (content_quarters_seen + 3) // 4 if content_quarters_seen > 0 else 0
+                    eff_usage = 0 if defer_count_until_prefix_closed else usage_content_tokens
+                    if max(est_tokens, eff_usage) >= max_content_tokens:
+                        turn_finish_reason = "length"
+                        return True
+                return False
+
             _thread_generation_job.job = job
             try:
                 req = urllib.request.Request(
@@ -2998,12 +3181,31 @@ def _run_generation_job(
                     while True:
                         if job.cancel_event.is_set():
                             return False, turn_finish_reason, True
+                        remaining_s = stream_deadline - time.monotonic()
+                        if remaining_s <= 0:
+                            job.emit(
+                                "error",
+                                {"message": "LLM stream exceeded maximum total duration"},
+                            )
+                            return False, turn_finish_reason, False
+                        sock = job._active_sock
+                        if sock is not None and remaining_s < 180.0:
+                            try:
+                                sock.settimeout(max(0.05, remaining_s))
+                            except Exception:
+                                pass
                         try:
                             raw_line = resp.readline(_MAX_SSE_LINE_BYTES + 1)
                         except TypeError:
                             raw_line = resp.readline()
                         if job.cancel_event.is_set():
                             return False, turn_finish_reason, True
+                        if time.monotonic() >= stream_deadline:
+                            job.emit(
+                                "error",
+                                {"message": "LLM stream exceeded maximum total duration"},
+                            )
+                            return False, turn_finish_reason, False
                         if not raw_line:
                             break
                         if len(raw_line) > _MAX_SSE_LINE_BYTES:
@@ -3070,72 +3272,22 @@ def _run_generation_job(
 
                         tok = delta.get("content")
                         if isinstance(tok, str) and tok:
-                            collected_tokens.append(tok)
-                            collected_chars += len(tok)
-                            if not prefix_mode_decided:
-                                stripped_so_far = "".join(collected_tokens).lstrip()
-                                if stripped_so_far:
-                                    if stripped_so_far.startswith("("):
-                                        if _SCRIPT_PREFIX_RE.match(stripped_so_far):
-                                            prefix_mode_decided = True
-                                            in_script_prefix = True
-                                            for idx_ch, ch in enumerate(stripped_so_far):
-                                                if ch == "(":
-                                                    prefix_paren_depth += 1
-                                                elif ch == ")":
-                                                    prefix_paren_depth -= 1
-                                                    if prefix_paren_depth <= 0:
-                                                        in_script_prefix = False
-                                                        content_quarters_seen += _token_quarters(
-                                                            stripped_so_far[idx_ch + 1:]
-                                                        )
-                                                        break
-                                            if in_script_prefix:
-                                                prefix_chars_skipped = len(stripped_so_far)
-                                        elif (
-                                            len(stripped_so_far) >= 24
-                                            or ")" in stripped_so_far
-                                            or not _SCRIPT_PREFIX_PENDING_RE.match(stripped_so_far)
-                                        ):
-                                            prefix_mode_decided = True
-                                            content_quarters_seen += _token_quarters(stripped_so_far)
-                                    else:
-                                        prefix_mode_decided = True
-                                        content_quarters_seen += _token_quarters(stripped_so_far)
-                            elif in_script_prefix:
-                                for idx_ch, ch in enumerate(tok):
-                                    prefix_chars_skipped += 1
-                                    if ch == "(":
-                                        prefix_paren_depth += 1
-                                    elif ch == ")":
-                                        prefix_paren_depth -= 1
-                                        if prefix_paren_depth <= 0:
-                                            in_script_prefix = False
-                                            content_quarters_seen += _token_quarters(tok[idx_ch + 1:])
-                                            break
-                                    elif prefix_chars_skipped >= 2048:
-                                        in_script_prefix = False
-                                        content_quarters_seen += _token_quarters(tok[idx_ch + 1:])
-                                        break
-                            else:
-                                content_quarters_seen += _token_quarters(tok)
-                            if not prefix_flushed:
-                                if collected_chars >= 100:
-                                    _flush_continue_prefix()
-                            else:
-                                streamed_parts.append(tok)
-                                job.emit("token", {"token": tok})
-                            if (
-                                max_content_tokens is not None
-                                and max_content_tokens > 0
-                                and prefix_mode_decided
-                                and not in_script_prefix
-                            ):
-                                est_tokens = (content_quarters_seen + 3) // 4 if content_quarters_seen > 0 else 0
-                                eff_usage = 0 if defer_count_until_prefix_closed else usage_content_tokens
-                                if max(est_tokens, eff_usage) >= max_content_tokens:
-                                    turn_finish_reason = "length"
+                            if think_splitter is not None:
+                                vis_tok, think_tok = think_splitter.feed(tok)
+                                if think_tok:
+                                    collected_reasoning.append(think_tok)
+                                    job.emit("reasoning", {"token": think_tok})
+                                if vis_tok and _accept_visible_token(vis_tok):
                                     break
+                            elif _accept_visible_token(tok):
+                                break
+                    if think_splitter is not None:
+                        rem_vis, rem_think = think_splitter.flush()
+                        if rem_think:
+                            collected_reasoning.append(rem_think)
+                            job.emit("reasoning", {"token": rem_think})
+                        if rem_vis:
+                            _accept_visible_token(rem_vis)
                     return True, turn_finish_reason, False
             except urllib.error.HTTPError as e:
                 with e:
@@ -3458,6 +3610,7 @@ def _call_llm_messages_oneshot(
     max_tokens: int = 1200,
     temperature: float = 0.2,
     timeout: int = 90,
+    max_retries: int | None = None,
 ) -> str:
     cfg = _active_endpoint()
     active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
@@ -3471,19 +3624,45 @@ def _call_llm_messages_oneshot(
         enable_thinking=False,
         reasoning_effort="off",
     )
-    req = urllib.request.Request(
-        _v1_url(active_url, "/chat/completions"),
-        data=json.dumps(payload).encode("utf-8"),
-        headers=_llm_headers(api_key),
-        method="POST",
-    )
-    try:
-        with _safe_urlopen(req, timeout=timeout) as resp:
-            data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
-            return _extract_chat_content(data)
-    except urllib.error.HTTPError as e:
-        e.close()
-        raise
+    body_bytes = json.dumps(payload).encode("utf-8")
+    url = _v1_url(active_url, "/chat/completions")
+    headers = _llm_headers(api_key)
+    retries = _ONESHOT_MAX_RETRIES if max_retries is None else max(0, int(max_retries))
+
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with _safe_urlopen(req, timeout=timeout) as resp:
+                data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
+                return _extract_chat_content(data)
+        except urllib.error.HTTPError as e:
+            code = e.code
+            retry_after_raw = e.headers.get("Retry-After") if e.headers else None
+            e.close()
+            if code in _ONESHOT_RETRY_STATUSES and attempt < retries:
+                delay = _ONESHOT_RETRY_BASE_DELAY * (2 ** attempt)
+                if retry_after_raw:
+                    try:
+                        delay = min(5.0, max(0.0, float(retry_after_raw)))
+                    except (TypeError, ValueError):
+                        pass
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if attempt < retries:
+                delay = _ONESHOT_RETRY_BASE_DELAY * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+    return ""
 
 
 def _call_llm_oneshot(
