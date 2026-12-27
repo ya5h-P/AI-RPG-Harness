@@ -946,14 +946,6 @@
     els.storyScriptLogs.textContent = logs.length > 0 ? logs.join("\n") : "(No logs yet)";
   }
 
-  const MMS_V5_BUNDLED_IDS = new Set([
-    "community-inner-self",
-    "community-inner-self-ac",
-    "community-auto-cards",
-    "community-living-characters",
-    "community-sce",
-  ]);
-
   function renderScenarioScriptsPanel() {
     els.scenarioScriptStatus.textContent = hasAnyScriptCode(state.editingScenarioBuiltinScript)
       ? "Configured"
@@ -967,7 +959,7 @@
       if (hasId && isOverridden) {
         els.scenarioScriptsBadge.textContent = "Manual override";
         els.scenarioScriptsBadge.className = "script-origin-badge manual";
-      } else if (list.length > 0) {
+      } else if (!isOverridden && list.length > 0) {
         els.scenarioScriptsBadge.textContent = "Auto-detected";
         els.scenarioScriptsBadge.className = "script-origin-badge auto";
       } else {
@@ -2193,6 +2185,9 @@
   function openScenarioModal() {
     showScenarioError("");
     els.scenarioModal.classList.remove("hidden");
+    if (!state.scripts.length) {
+      refreshScriptsList().catch(() => {});
+    }
   }
 
   function closeScenarioModal() {
@@ -5922,15 +5917,15 @@
     els.btnAttachScenarioScript.addEventListener("click", () => {
       const scriptId = els.scenarioAttachScriptSelect.value;
       if (!scriptId) {
-        showError("Select a script to attach.");
+        showScenarioError("Select a script to attach.");
         return;
       }
       if (state.editingScenarioAttachedScripts.some((x) => x.script_id === scriptId)) {
-        showError("That script is already attached.");
+        showScenarioError("That script is already attached.");
         return;
       }
       if (state.editingScenarioAttachedScripts.length >= 10) {
-        showError("Maximum of 10 scripts can be attached to a scenario.");
+        showScenarioError("Maximum of 10 scripts can be attached to a scenario.");
         return;
       }
       const conflicts = findEnabledConflicts(state.editingScenarioAttachedScripts, scriptId);
@@ -5940,6 +5935,7 @@
         );
         return;
       }
+      showScenarioError("");
       state.editingScenarioAttachedScripts.push({ script_id: scriptId, enabled: true });
       state.editingScenarioScriptsOverridden = true;
       renderScenarioScriptsPanel();

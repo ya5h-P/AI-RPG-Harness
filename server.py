@@ -1992,6 +1992,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 story_cards=body.get("story_cards") if isinstance(body.get("story_cards"), list) else None,
                 builtin_script=body.get("builtin_script") if isinstance(body.get("builtin_script"), dict) else None,
                 attached_scripts=body.get("attached_scripts") if isinstance(body.get("attached_scripts"), list) else None,
+                scripts_overridden=bool(body.get("scripts_overridden", False)),
             )
             self._send_json(201, {"scenario": sc.to_dict()})
             return

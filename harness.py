@@ -3846,6 +3846,7 @@ def create_scenario(
     story_cards: list[dict[str, Any]] | None = None,
     builtin_script: dict[str, Any] | None = None,
     attached_scripts: list[dict[str, Any]] | None = None,
+    scripts_overridden: bool = False,
 ) -> Scenario:
     ensure_scenarios_dir()
     clean_name = name.strip() or "Untitled Scenario"
@@ -3868,6 +3869,7 @@ def create_scenario(
         story_cards=[StoryCard.from_dict(c) for c in (story_cards or [])],
         builtin_script=_normalize_builtin_script(builtin_script),
         attached_scripts=_normalize_attached_scripts(attached_scripts),
+        scripts_overridden=bool(scripts_overridden),
     )
     return save_scenario(sc)
 
