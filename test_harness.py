@@ -3277,44 +3277,6 @@ class TestServerAPI(_IsolatedStateMixin):
             secondary.shutdown()
             secondary.server_close()
 
-    def test_start_llm_server_no_deadlock(self):
-        class DummyAliveProc:
-            def poll(self):
-                return None
-
-        tmp_script = Path(self.tmp.name) / "serve.sh"
-        tmp_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-
-        orig_proc = server._llm_proc
-        orig_script = server.SERVE_SCRIPT
-        orig_llm_url = server.LLM_URL
-        result_box = {}
-        err_box = []
-
-        def run_start():
-            try:
-                result_box["res"] = server.start_llm_server()
-            except Exception as e:
-                err_box.append(e)
-
-        server._llm_proc = DummyAliveProc()
-        server.SERVE_SCRIPT = tmp_script
-        server.LLM_URL = "http://127.0.0.1:1"  # unreachable port so check_llm_status sees offline & alive proc
-        try:
-            with mock.patch("server._safe_urlopen", side_effect=ConnectionRefusedError("refused")):
-                t = threading.Thread(target=run_start, daemon=True)
-                t.start()
-                t.join(timeout=3.0)
-            self.assertFalse(t.is_alive(), "start_llm_server() deadlocked!")
-            self.assertEqual(err_box, [])
-            self.assertIn("res", result_box)
-            self.assertFalse(result_box["res"]["started"])
-            self.assertEqual(result_box["res"]["status"]["state"], "loading")
-        finally:
-            server._llm_proc = orig_proc
-            server.SERVE_SCRIPT = orig_script
-            server.LLM_URL = orig_llm_url
-
     def test_delete_settings_returns_404(self):
         with self.assertRaises(urllib.error.HTTPError) as cm:
             self._req("DELETE", "/api/settings")
@@ -6440,57 +6402,10 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
             st_info = server.check_llm_status()
             self.assertNotIn("INTERNAL_SOCK_ERR_SECRET", st_info["detail"])
 
-    def test_76_serve_script_validation_and_community_sha_pinning(self):
+    def test_76_community_sha_pinning(self):
         import hashlib
-        import stat as stat_mod
 
-        tmp_script = Path(self.tmp.name) / "serve_check.sh"
-        tmp_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-
-        orig_proc = server._llm_proc
-        orig_script = server.SERVE_SCRIPT
-        orig_logs = server.LOGS_DIR
-        try:
-            server._llm_proc = None
-            server.SERVE_SCRIPT = tmp_script
-            server.LOGS_DIR = Path(self.tmp.name) / "private_logs"
-
-            with mock.patch.object(server, "check_llm_status", return_value={"state": "offline", "detail": "offline"}):
-                # 1. Reject group-writable and world-writable serve scripts
-                os.chmod(tmp_script, 0o770)
-                res_grp = server.start_llm_server()
-                self.assertFalse(res_grp["started"])
-                self.assertIn("group- or world-writable", res_grp["message"])
-
-                os.chmod(tmp_script, 0o757)
-                res_world = server.start_llm_server()
-                self.assertFalse(res_world["started"])
-                self.assertIn("group- or world-writable", res_world["message"])
-
-                # 2. Respect DISABLE_LLM_START / ALLOW_LLM_START
-                os.chmod(tmp_script, 0o700)
-                with mock.patch.dict(os.environ, {"DISABLE_LLM_START": "1"}):
-                    res_dis = server.start_llm_server()
-                    self.assertFalse(res_dis["started"])
-                    self.assertIn("disabled", res_dis["message"])
-
-                # 3. Safe 0o700 script launches and creates private 0o700 dir + 0o600 log file
-                class FakeProc:
-                    def poll(self):
-                        return 0
-
-                with mock.patch("subprocess.Popen", return_value=FakeProc()) as popen_mock:
-                    res_ok = server.start_llm_server()
-                self.assertTrue(res_ok["started"])
-                self.assertEqual(popen_mock.call_count, 1)
-                self.assertEqual(stat_mod.S_IMODE(os.stat(server.LOGS_DIR).st_mode), 0o700)
-                self.assertEqual(stat_mod.S_IMODE(os.stat(server.LOGS_DIR / "llama-server.log").st_mode), 0o600)
-        finally:
-            server._llm_proc = orig_proc
-            server.SERVE_SCRIPT = orig_script
-            server.LOGS_DIR = orig_logs
-
-        # 4. COMMUNITY_SCRIPTS pinned to immutable 40-hex commit SHA + 64-hex SHA-256 digests
+        # COMMUNITY_SCRIPTS pinned to immutable 40-hex commit SHA + 64-hex SHA-256 digests
         for kind, meta in harness.COMMUNITY_SCRIPTS.items():
             commit = meta.get("commit", "")
             self.assertRegex(commit, r"^[0-9a-f]{40}$", kind)

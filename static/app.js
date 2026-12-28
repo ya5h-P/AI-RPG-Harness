@@ -48,7 +48,6 @@
     homeBrand: document.getElementById("home-brand"),
     btnHome: document.getElementById("btn-home"),
     llmPill: document.getElementById("llm-pill"),
-    btnStartLlm: document.getElementById("btn-start-llm"),
     communityStatusPill: document.getElementById("community-status-pill"),
     playToolbar: document.getElementById("play-toolbar"),
     btnChronicle: document.getElementById("btn-chronicle"),
@@ -4206,10 +4205,12 @@
           scrollStreamingFeed(contentSpan);
         } else if (eventName === "error") {
           clearReconnectNote();
+          contentSpan.classList.remove("streaming-cursor");
           sseHadError = true;
           showError(data.message || "LLM generation error");
         } else if (eventName === "done" && data.story) {
           clearReconnectNote();
+          contentSpan.classList.remove("streaming-cursor");
           receivedDone = true;
           state.currentStory = data.story;
           populateSettingsPanel();
@@ -4411,6 +4412,7 @@
       }
     } finally {
       clearReconnectNote();
+      contentSpan.classList.remove("streaming-cursor");
       els.storyFeed.removeEventListener("scroll", onFeedScroll);
       const ownsStream = state.abortController === myController;
       if (ownsStream) {
@@ -4982,13 +4984,9 @@
     if (info.state === "ready") {
       statusClass = "ready";
       statusTitle = info.model ? `LLM Ready (${info.model})` : "LLM Ready";
-      els.btnStartLlm.classList.add("hidden");
     } else if (info.state === "loading") {
       statusClass = "loading";
       statusTitle = "Loading LLM...";
-      els.btnStartLlm.classList.add("hidden");
-    } else {
-      els.btnStartLlm.classList.remove("hidden");
     }
     statusTargets.forEach((el) => {
       el.classList.add(statusClass);
@@ -6467,20 +6465,6 @@
       } finally {
         els.btnSaveEndpoint.disabled = false;
         els.btnSaveEndpoint.textContent = prev;
-      }
-    });
-
-    els.btnStartLlm.addEventListener("click", async () => {
-      els.btnStartLlm.disabled = true;
-      els.btnStartLlm.textContent = "Starting...";
-      try {
-        await api("/api/llm/start", { method: "POST", body: "{}" });
-        await pollLlmStatus();
-      } catch (err) {
-        showError(err.message);
-      } finally {
-        els.btnStartLlm.disabled = false;
-        els.btnStartLlm.textContent = "Start LLM";
       }
     });
 

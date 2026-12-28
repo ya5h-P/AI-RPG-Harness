@@ -518,20 +518,9 @@ def _build_chat_payload(
     return payload
 
 
-def _resolve_serve_script() -> Path | None:
-    env_val = os.environ.get("LLAMA_SERVE_SCRIPT", "").strip()
-    if env_val:
-        return Path(env_val)
-    sibling = BASE_DIR.parent / "llama.cpp" / "serve-gemma4-26b-96k.sh"
-    return sibling if sibling.exists() else None
-
-
-SERVE_SCRIPT = _resolve_serve_script()
 APP_HOST = os.environ.get("HOST", "127.0.0.1")
 APP_PORT = int(os.environ.get("PORT", "7860"))
 
-_llm_lock = threading.RLock()
-_llm_proc: subprocess.Popen[bytes] | None = None
 _story_locks: dict[str, list[Any]] = {}
 _story_locks_guard = threading.Lock()
 _maintenance_lock = threading.Lock()
@@ -941,7 +930,6 @@ def check_llm_status() -> dict[str, Any]:
         "thinking_mode": "none",
         "thinking_levels": [],
         "detail": "Server not reachable",
-        "process_running": _is_managed_proc_alive(),
         "config": public_endpoint_config(cfg),
     }
 
@@ -980,11 +968,9 @@ def check_llm_status() -> dict[str, Any]:
                 status_info["detail"] = f"Upstream returned HTTP {e.code}"
                 return status_info
         except Exception as e:
-            if _is_managed_proc_alive():
-                status_info["state"] = "loading"
-                status_info["detail"] = f"Starting LLM on {host}:{port}..."
-                return status_info
-            _log_server_error("check_llm_status /health", e)
+            reason = e.reason if isinstance(e, urllib.error.URLError) else e
+            if not (isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == 111):
+                _log_server_error("check_llm_status /health", e)
             status_info["detail"] = "Endpoint unreachable"
             return status_info
 
@@ -1064,110 +1050,6 @@ def check_llm_status() -> dict[str, Any]:
         _clear_llm_caches(active_url)
 
     return status_info
-
-
-def _is_managed_proc_alive() -> bool:
-    global _llm_proc
-    with _llm_lock:
-        if _llm_proc is None:
-            return False
-        if _llm_proc.poll() is not None:
-            _llm_proc = None
-            return False
-        return True
-
-
-def _is_llm_start_disabled() -> bool:
-    if os.environ.get("DISABLE_LLM_START", "").strip().lower() in ("1", "true", "yes", "on"):
-        return True
-    allow_val = os.environ.get("ALLOW_LLM_START", "").strip().lower()
-    if allow_val in ("0", "false", "no", "off"):
-        return True
-    return False
-
-
-def _validate_serve_script(script_path: Path | None) -> tuple[Path | None, str | None]:
-    if script_path is None:
-        return None, "Set LLAMA_SERVE_SCRIPT or start an OpenAI-compatible LLM server at LLM_URL."
-    try:
-        resolved = script_path.resolve(strict=True)
-        st = os.stat(resolved)
-    except OSError:
-        return None, "Set LLAMA_SERVE_SCRIPT or start an OpenAI-compatible LLM server at LLM_URL."
-    if not stat.S_ISREG(st.st_mode):
-        return None, "Configured serve script must be a regular file."
-    if hasattr(os, "getuid"):
-        if st.st_uid != os.getuid():
-            return None, "Refusing to execute serve script not owned by the current user."
-        if (st.st_mode & 0o022) != 0:
-            return None, "Refusing to execute group- or world-writable serve script."
-    return resolved, None
-
-
-def _open_private_log(log_path: Path):
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(log_path.parent, 0o700)
-    except OSError:
-        pass
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(log_path), flags, 0o600)
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-    except OSError:
-        pass
-    return os.fdopen(fd, "ab")
-
-
-def start_llm_server() -> dict[str, Any]:
-    global _llm_proc
-    status = check_llm_status()
-    if _is_llm_start_disabled():
-        return {
-            "started": False,
-            "message": "LLM server start is disabled by configuration.",
-            "status": status,
-        }
-    if status["state"] in ("ready", "loading"):
-        return {"started": False, "message": "LLM server is already running", "status": status}
-
-    resolved_script, err_msg = _validate_serve_script(SERVE_SCRIPT)
-    if resolved_script is None:
-        return {
-            "started": False,
-            "message": err_msg or "Serve script unavailable.",
-            "status": status,
-        }
-
-    already_starting = False
-    with _llm_lock:
-        if _llm_proc is not None and _llm_proc.poll() is None:
-            already_starting = True
-        else:
-            log_path = LOGS_DIR / "llama-server.log"
-            with _open_private_log(log_path) as log_file:
-                _llm_proc = subprocess.Popen(
-                    ["bash", str(resolved_script)],
-                    cwd=str(resolved_script.parent),
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-
-    if already_starting:
-        return {
-            "started": False,
-            "message": "LLM server process is already starting",
-            "status": check_llm_status(),
-        }
-
-    return {
-        "started": True,
-        "message": f"Launched {resolved_script.name}",
-        "log_path": str(LOGS_DIR / "llama-server.log"),
-        "status": check_llm_status(),
-    }
 
 
 class RPGHTTPServer(ThreadingHTTPServer):
@@ -1773,10 +1655,6 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         )
         body, ok_body = self._read_json_or_error(allow_list=allow_list_body, context="POST _read_json_body")
         if not ok_body:
-            return
-
-        if path == "/api/llm/start":
-            self._send_json(200, start_llm_server())
             return
 
         if path == "/api/llm/config":

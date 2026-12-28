@@ -266,7 +266,6 @@ Everything runs on **Python's standard library** (`ThreadingHTTPServer` + `sqlit
 | `LLM_API_KEY` | *(optional)* | Default Bearer API key |
 | `LLM_MODEL` | *(auto)* | Default model ID override |
 | `LLM_PORT` | `8080` | Port checked by `start.sh status` for default `LLM_URL` |
-| `LLAMA_SERVE_SCRIPT` | *(optional)* | Bash script triggered by the UI's `Start LLM` button |
 | `TAILSCALE` | `0` | Set to `1` / `true` to bind your Tailscale IPv4 |
 | `APP_AUTH_TOKEN` | *(optional)* | Bearer token required on state-changing `/api/*` routes |
 | `IMPORT_TIMEOUT_MS` | `65000` | URL import timeout budget (ms) |

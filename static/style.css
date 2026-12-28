@@ -3089,6 +3089,19 @@ button:disabled {
     overflow: hidden;
   }
 
+  .home-brand {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: stretch;
+    line-height: 1.05;
+    width: fit-content;
+  }
+
+  .home-brand-top {
+    display: flex;
+    justify-content: space-between;
+  }
+
   .topbar-right {
     flex: 0 0 auto;
     justify-content: flex-end;
@@ -3103,12 +3116,6 @@ button:disabled {
   .topbar .icon-btn {
     padding: 5px 7px;
     font-size: 0.85rem;
-  }
-
-  #btn-start-llm {
-    padding: 5px 8px;
-    font-size: 0.76rem;
-    white-space: nowrap;
   }
 
   .community-status-pill {
