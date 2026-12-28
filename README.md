@@ -57,7 +57,7 @@ chmod +x start.sh
 Open **`http://127.0.0.1:7860`**. That's it.
 
 > [!TIP]
-> **On your phone?** Connect [Tailscale](https://tailscale.com/) on both devices and run `./start.sh --tailscale`. It prints a direct link like `http://100.x.y.z:7860` (and your MagicDNS URL) so you can keep playing from the couch.
+> **On your phone?** Connect [Tailscale](https://tailscale.com/) on both devices and run `APP_AUTH_TOKEN=your-secret ./start.sh --tailscale` (or pass `--allow-unauthenticated` for trusted private networks). It prints a direct link like `http://100.x.y.z:7860` (and your MagicDNS URL) so you can keep playing from the couch.
 
 <br />
 
@@ -156,8 +156,8 @@ Every turn gives you four voices—switch anytime with the pill or keyboard:
 </table>
 
 - **Fix anything mid-scene:** Click any paragraph to edit it **right in place** (the input box steps out of the way). Drop your cursor anywhere inside a paragraph and press **`↶ Rewind`** to cut the story cleanly to that exact word.
-- **Never fight the AI's pacing:** Stack several beats with **`+ Add`** before hitting **Continue**, use **Retry with changes** to say *"make the innkeeper suspicious"*, or swipe sideways (`‹` / `›` on desktop) to compare alternate drafts.
-- **Shortcuts that feel natural:** <kbd>Enter</kbd> sends · <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a newline · <kbd>Esc</kbd> closes whatever you opened.
+- **Never fight the AI's pacing:** The primary action button switches automatically between **Send** (with input) and **Continue** (empty). Stack several beats with **`+ Add`** before hitting **Continue**, use **Retry with changes** to say *"make the innkeeper suspicious"*, or swipe sideways (`‹` / `›` on desktop) to compare alternate drafts.
+- **Shortcuts that feel natural:** <kbd>Enter</kbd> sends non-empty input (ignored when empty so you don't trigger Continue by accident) · <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a newline · <kbd>Esc</kbd> closes whatever you opened.
 
 ---
 
@@ -207,9 +207,9 @@ Alongside Chronicle, you also get:
         <li><strong>Model-aware thinking controls</strong> automatically detect your model's context ceiling and reasoning mode (stepped effort or on/off toggle), with a configurable thinking budget.</li>
         <li><strong>Nothing gets lost.</strong> Every setting auto-saves to SQLite, and any campaign exports as a single <code>.zip</code> backup.</li>
       </ul>
-      <pre><code>./start.sh --bg --tailscale  # run in background
-./start.sh status            # health + phone URL
-./start.sh stop              # shut it down</code></pre>
+      <pre><code>APP_AUTH_TOKEN=secret ./start.sh --bg --tailscale  # or --allow-unauthenticated
+./start.sh status                                  # health + phone URL
+./start.sh stop                                    # shut it down</code></pre>
     </td>
     <td width="22.5%" align="center" valign="middle">
       <img src="docs/screenshots/gameplay-mobile.png" alt="Mobile gameplay screen" width="185" />
@@ -267,7 +267,13 @@ Everything runs on **Python's standard library** (`ThreadingHTTPServer` + `sqlit
 | `LLM_MODEL` | *(auto)* | Default model ID override |
 | `LLM_PORT` | `8080` | Port checked by `start.sh status` for default `LLM_URL` |
 | `TAILSCALE` | `0` | Set to `1` / `true` to bind your Tailscale IPv4 |
-| `APP_AUTH_TOKEN` | *(optional)* | Bearer token required on state-changing `/api/*` routes |
+| `APP_AUTH_TOKEN` | *(optional)* | Bearer token required on non-loopback binds & state-changing `/api/*` routes |
+| `ALLOW_UNAUTHENTICATED_NON_LOOPBACK` | `0` | Opt-in bypass for non-loopback binds without `APP_AUTH_TOKEN` (`start.sh`) |
+| `ALLOWED_HOSTS` | *(optional)* | Comma-separated extra `Host` header values allowed by the server |
+| `LLM_STREAM_DEADLINE_SECONDS` | `600` | Max duration (s) for a single streamed LLM generation (min `30`) |
+| `REQUEST_BODY_TIMEOUT_SECONDS` | `15` | Socket read timeout (s) for incoming HTTP request bodies (min `1`) |
+| `MAX_CONCURRENT_REQUESTS` | `64` | Global concurrent HTTP request cap (min `8`) |
+| `MAX_CONCURRENT_SSE` | `16` | Global concurrent SSE stream cap (min `4`) |
 | `IMPORT_TIMEOUT_MS` | `65000` | URL import timeout budget (ms) |
 | `MAX_CONCURRENT_URL_IMPORTS` | `2` | Max concurrent Playwright URL imports |
 
@@ -289,7 +295,7 @@ python3 -m unittest discover -v -p "test_*.py" # test_harness.py + test_chronicl
 <details>
 <summary><strong>Security & Trust Model</strong></summary>
 
-- **No TLS or login UI:** Bind to `127.0.0.1` or a private overlay network like Tailscale, and set `APP_AUTH_TOKEN` if exposing mutations beyond localhost.
+- **No TLS or login UI:** Bind to `127.0.0.1` or a private overlay network like Tailscale. Non-loopback binds via `start.sh` require `APP_AUTH_TOKEN` (or explicit `--allow-unauthenticated`), and `ALLOWED_HOSTS` lets you whitelist additional `Host` headers.
 - **API & SSRF protections:** State-changing routes enforce same-origin CSRF checks (`Origin`/`Host`, `Sec-Fetch-Site`), `Content-Type: application/json`, and a `10 MB` body cap. LLM URLs permit only `http://`/`https://` without embedded credentials, pin validated resolved IPs against DNS rebinding, block link-local, multicast, unspecified, IPv6 ULA (`fc00::/7`), IPv4-mapped unsafe, and cloud metadata addresses, and re-validate redirects (stripping `Authorization` cross-origin). Saved API keys are origin-scoped in plaintext inside `data/ai_dungeon.db` (gitignored; POSIX `0700` on `data/` and `0600` on the DB and `-wal`/`-shm` sidecars), or supplied via `LLM_API_KEY` without writing them to SQLite.
 - **JS script caveat:** Node.js `vm` runs with `--permission`, empty `env={}`, `--max-old-space-size=128`, and `8 MB` stdin/stdout caps as guardrails—not a hardened security boundary against hostile JS. Only run scripts you trust.
 
