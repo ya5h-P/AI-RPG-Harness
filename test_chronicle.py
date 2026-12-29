@@ -1379,9 +1379,30 @@ class TestChronicleServerIntegration(unittest.TestCase):
         )
         self.assertEqual(llama["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(llama["reasoning_effort"], "none")
+        self.assertEqual(llama["messages"][-1], {"role": "assistant", "content": "\n"})
         self.assertNotIn("reasoning_budget_tokens", llama)
         self.assertNotIn("reasoning_format", llama)
         self.assertNotIn("response_format", llama)
+
+        llama_no_prefill = server._build_chat_payload(
+            {"provider_type": "llama_cpp", "llm_url": "http://127.0.0.1:8080", "model": "test"},
+            msgs,
+            stream=False,
+            enable_thinking=False,
+            reasoning_effort="off",
+            allow_assistant_prefill=False,
+        )
+        self.assertEqual(llama_no_prefill["messages"], msgs)
+
+        asst_msgs = [*msgs, {"role": "assistant", "content": "{"}]
+        llama_existing_asst = server._build_chat_payload(
+            {"provider_type": "llama_cpp", "llm_url": "http://127.0.0.1:8080", "model": "test"},
+            asst_msgs,
+            stream=False,
+            enable_thinking=False,
+            reasoning_effort="off",
+        )
+        self.assertEqual(llama_existing_asst["messages"], asst_msgs)
 
         openrouter = server._build_chat_payload(
             {"provider_type": "openai_compat", "llm_url": "https://openrouter.ai/api/v1", "model": "test"},
@@ -1391,6 +1412,7 @@ class TestChronicleServerIntegration(unittest.TestCase):
             reasoning_effort="off",
         )
         self.assertEqual(openrouter["reasoning"], {"enabled": False})
+        self.assertEqual(openrouter["messages"], msgs)
         self.assertNotIn("reasoning_effort", openrouter)
         self.assertNotIn("reasoning_format", openrouter)
         self.assertNotIn("response_format", openrouter)
@@ -1403,6 +1425,7 @@ class TestChronicleServerIntegration(unittest.TestCase):
             reasoning_effort="off",
         )
         self.assertEqual(generic["reasoning_effort"], "none")
+        self.assertEqual(generic["messages"], msgs)
         self.assertNotIn("chat_template_kwargs", generic)
         self.assertNotIn("reasoning_format", generic)
         self.assertNotIn("response_format", generic)
@@ -1454,6 +1477,7 @@ class TestChronicleServerIntegration(unittest.TestCase):
         self.assertEqual(calls[0][0][-1], {"role": "assistant", "content": "{"})
         self.assertNotEqual(calls[1][0][-1], {"role": "assistant", "content": "{"})
         self.assertEqual(calls[1][1].get("max_retries"), 0)
+        self.assertIs(calls[1][1].get("allow_assistant_prefill"), False)
         reloaded2 = harness.load_story(st.id)
         self.assertEqual(chronicle.ensure_chronicle_state(reloaded2)["clock"]["minutes"], t1 + 7)
         self.assertIsNone(server._chronicle_last_error.get(st.id))

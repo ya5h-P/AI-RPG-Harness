@@ -457,6 +457,7 @@ def _build_chat_payload(
     available_context_tokens: int | None = None,
     exact_max_tokens: bool = False,
     reasoning_budget_tokens: int | None = None,
+    allow_assistant_prefill: bool = True,
 ) -> dict[str, Any]:
     effort = _normalize_effort(reasoning_effort, enable_thinking)
     thinking_on = effort != "off"
@@ -505,6 +506,8 @@ def _build_chat_payload(
             )
         else:
             payload["reasoning_effort"] = "none"
+            if allow_assistant_prefill and messages and messages[-1].get("role") != "assistant":
+                payload["messages"] = [*messages, {"role": "assistant", "content": "\n"}]
     elif thinking_on:
         if _is_openrouter(cfg):
             if reasoning_budget_tokens is not None:
@@ -3497,6 +3500,7 @@ def _call_llm_messages_oneshot(
     temperature: float = 0.2,
     timeout: int = 90,
     max_retries: int | None = None,
+    allow_assistant_prefill: bool = True,
 ) -> str:
     cfg = _active_endpoint()
     active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
@@ -3509,6 +3513,7 @@ def _call_llm_messages_oneshot(
         max_tokens=max_tokens,
         enable_thinking=False,
         reasoning_effort="off",
+        allow_assistant_prefill=allow_assistant_prefill,
     )
     body_bytes = json.dumps(payload).encode("utf-8")
     url = _v1_url(active_url, "/chat/completions")
@@ -3929,6 +3934,7 @@ def _run_chronicle_update(
                 temperature=0.2,
                 timeout=90,
                 max_retries=0,
+                allow_assistant_prefill=False,
             )
         if request_msgs is not updater_msgs and isinstance(raw, str) and raw.strip() and not raw.lstrip().startswith("{"):
             raw = "{" + raw
