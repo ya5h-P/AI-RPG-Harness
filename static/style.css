@@ -46,6 +46,7 @@ select,
 textarea,
 button {
   font-family: inherit;
+  touch-action: manipulation;
 }
 
 .hidden {
@@ -802,6 +803,11 @@ button:disabled {
   border-radius: 10px;
   padding: 2px;
   gap: 2px;
+  touch-action: manipulation;
+}
+
+.mode-switcher:not(.expanded) {
+  cursor: pointer;
 }
 
 .mode-collapse-btn {
@@ -3155,6 +3161,7 @@ button:disabled {
 
   .mode-switcher {
     flex: 0 0 auto;
+    min-height: 42px;
   }
 
   .mode-switcher.expanded {
@@ -3162,15 +3169,23 @@ button:disabled {
     justify-content: space-between;
   }
 
+  .mode-collapse-btn {
+    min-width: 36px;
+    min-height: 36px;
+    padding: 8px 10px;
+  }
+
   .mode-btn {
-    padding: 5px 8px;
+    min-height: 36px;
+    padding: 8px 12px;
     font-size: 0.78rem;
   }
 
   .mode-switcher.expanded .mode-btn {
     flex: 1;
     justify-content: center;
-    padding: 6px 4px;
+    min-height: 36px;
+    padding: 8px 4px;
     font-size: 0.78rem;
   }
 

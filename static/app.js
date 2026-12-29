@@ -5215,6 +5215,13 @@
       els.composer.addEventListener("click", restoreComposerFocus);
     }
 
+    els.modeSwitcher.addEventListener("click", (e) => {
+      if (els.modeSwitcher.classList.contains("expanded")) return;
+      e.stopPropagation();
+      composerTapHadInputFocus = false;
+      setModeExpanded(true);
+    });
+
     els.btnModeCollapse.addEventListener("click", (e) => {
       e.stopPropagation();
       setModeExpanded(false);
@@ -5225,8 +5232,8 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         if (!els.modeSwitcher.classList.contains("expanded")) {
+          composerTapHadInputFocus = false;
           setModeExpanded(true);
-          restoreComposerFocus();
           return;
         }
         composerTapHadInputFocus = false;
