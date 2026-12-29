@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import gzip
 import hmac
 import http.client
@@ -4312,7 +4313,21 @@ def main() -> None:
 
     servers: list[ThreadingHTTPServer] = []
     for host in bind_hosts:
-        srv = RPGHTTPServer((host, APP_PORT), RPGRequestHandler)
+        try:
+            srv = RPGHTTPServer((host, APP_PORT), RPGRequestHandler)
+        except OSError as exc:
+            for already in servers:
+                already.server_close()
+            if exc.errno == errno.EADDRINUSE:
+                print(
+                    f"Error: Port {APP_PORT} on {host} is already in use. "
+                    "An instance of AI RPG Harness may already be running "
+                    f"(try `./start.sh status`, `./start.sh stop`, or `PORT={APP_PORT + 1} ./start.sh`).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                sys.exit(1)
+            raise
         srv.allowed_hosts = set(server_allowed_hosts)
         servers.append(srv)
         print(f"AI RPG Harness listening on http://{host}:{APP_PORT}", flush=True)

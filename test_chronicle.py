@@ -1368,6 +1368,96 @@ class TestChronicleServerIntegration(unittest.TestCase):
         self.assertEqual(slot["memory"], orig_mem)
         self.assertGreater(slot.get("compress_skip_until_len", 0), len(orig_mem))
 
+    def test_thinking_disabled_payload_across_providers(self) -> None:
+        msgs = [{"role": "user", "content": "hi"}]
+        llama = server._build_chat_payload(
+            {"provider_type": "llama_cpp", "llm_url": "http://127.0.0.1:8080", "model": "test"},
+            msgs,
+            stream=False,
+            enable_thinking=False,
+            reasoning_effort="off",
+        )
+        self.assertEqual(llama["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(llama["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_budget_tokens", llama)
+        self.assertNotIn("reasoning_format", llama)
+        self.assertNotIn("response_format", llama)
+
+        openrouter = server._build_chat_payload(
+            {"provider_type": "openai_compat", "llm_url": "https://openrouter.ai/api/v1", "model": "test"},
+            msgs,
+            stream=False,
+            enable_thinking=False,
+            reasoning_effort="off",
+        )
+        self.assertEqual(openrouter["reasoning"], {"enabled": False})
+        self.assertNotIn("reasoning_effort", openrouter)
+        self.assertNotIn("reasoning_format", openrouter)
+        self.assertNotIn("response_format", openrouter)
+
+        generic = server._build_chat_payload(
+            {"provider_type": "openai_compat", "llm_url": "https://api.example.com/v1", "model": "test"},
+            msgs,
+            stream=False,
+            enable_thinking=False,
+            reasoning_effort="off",
+        )
+        self.assertEqual(generic["reasoning_effort"], "none")
+        self.assertNotIn("chat_template_kwargs", generic)
+        self.assertNotIn("reasoning_format", generic)
+        self.assertNotIn("response_format", generic)
+
+    def test_chronicle_updater_prefill_and_400_fallback(self) -> None:
+        st = harness.Story(
+            id="ch_prefill",
+            title="Prefill Test",
+            character_name="Alex",
+            segments=[harness.Segment(id="o1", kind="opening", text="Opening.")],
+            attached_scripts=[{"script_id": chronicle.NATIVE_CHRONICLE_ID, "enabled": True}],
+        )
+        chronicle.apply_updater_delta(st, {"time": {"set_day": 1, "set_minutes": 600}})
+        harness.save_story(st)
+
+        calls: list[tuple[list[dict], dict]] = []
+
+        def fake_oneshot_prefill(messages, **kwargs):
+            calls.append((messages, kwargs))
+            return '"time": {"delta_minutes": 5}}'
+
+        epoch = server._bump_chronicle_epoch(st.id)
+        with server._chronicle_lock:
+            server._chronicle_inflight[st.id] = epoch
+        with patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_oneshot_prefill):
+            server._run_chronicle_update(st.id, epoch, "Opening.")
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][-1], {"role": "assistant", "content": "{"})
+        self.assertEqual(calls[0][1].get("max_retries"), 0)
+        reloaded = harness.load_story(st.id)
+        t1 = chronicle.ensure_chronicle_state(reloaded)["clock"]["minutes"]
+
+        calls.clear()
+
+        def fake_oneshot_400(messages, **kwargs):
+            calls.append((messages, kwargs))
+            if len(calls) == 1:
+                raise urllib.error.HTTPError("http://127.0.0.1:8080/v1/chat/completions", 400, "Bad Request", {}, None)
+            return '{"time": {"delta_minutes": 7}}'
+
+        epoch2 = server._bump_chronicle_epoch(st.id)
+        with server._chronicle_lock:
+            server._chronicle_inflight[st.id] = epoch2
+        with patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_oneshot_400):
+            server._run_chronicle_update(st.id, epoch2, "Opening.")
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0][-1], {"role": "assistant", "content": "{"})
+        self.assertNotEqual(calls[1][0][-1], {"role": "assistant", "content": "{"})
+        self.assertEqual(calls[1][1].get("max_retries"), 0)
+        reloaded2 = harness.load_story(st.id)
+        self.assertEqual(chronicle.ensure_chronicle_state(reloaded2)["clock"]["minutes"], t1 + 7)
+        self.assertIsNone(server._chronicle_last_error.get(st.id))
+
 
 if __name__ == "__main__":
     unittest.main()
