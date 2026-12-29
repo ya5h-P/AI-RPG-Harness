@@ -1482,6 +1482,51 @@ class TestChronicleServerIntegration(unittest.TestCase):
         self.assertEqual(chronicle.ensure_chronicle_state(reloaded2)["clock"]["minutes"], t1 + 7)
         self.assertIsNone(server._chronicle_last_error.get(st.id))
 
+    def test_turn1_prompt_compaction_and_skip_card_scan(self) -> None:
+        st = harness.Story(
+            id="ch_turn1_compact",
+            title="Compact Turn 1",
+            character_name="Alex",
+            segments=[
+                harness.Segment(id="o1", kind="opening", text="Mara waves from behind the counter at the Red Lantern."),
+                harness.Segment(id="a1", kind="ai", text="Rain taps against the inn window."),
+            ],
+            story_cards=[
+                harness.StoryCard(id="c1", title="Mara", card_type="Character", keys="Mara", entry="Mara owns the inn."),
+                harness.StoryCard(id="c2", title="Bellhaven", card_type="Location", keys="Bellhaven", entry="Distant harbor town."),
+                harness.StoryCard(id="c3", title="Kael", card_type="Character", keys="Kael", entry="Offscreen mercenary."),
+                harness.StoryCard(id="c4", title="Voss", card_type="Character", keys="Voss", entry="Offscreen headmistress."),
+            ],
+            attached_scripts=[{"script_id": chronicle.NATIVE_CHRONICLE_ID, "enabled": True}],
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        ch["config"]["card_cooldown"] = 1
+        harness.save_story(st)
+
+        msgs = chronicle.build_updater_messages(st, ch, "Rain taps against the inn window.")
+        user_msg = msgs[1]["content"]
+        self.assertIn("Mara owns the inn.", user_msg)
+        self.assertNotIn("Distant harbor town.", user_msg)
+        self.assertNotIn("Offscreen mercenary.", user_msg)
+        self.assertNotIn("Offscreen headmistress.", user_msg)
+        self.assertIn('"title": "Bellhaven"', user_msg)
+        self.assertNotIn('"facts_remove"', user_msg)
+        self.assertNotIn('"card_memory_adds"', user_msg)
+        self.assertNotIn('"timeline_entry"', user_msg)
+        self.assertNotIn('"new_card_requests"', user_msg)
+
+        # Turn 1 must populate opening_banned without calling scan_card_candidates even if cooldown=1
+        epoch = server._bump_chronicle_epoch(st.id)
+        with server._chronicle_lock:
+            server._chronicle_inflight[st.id] = epoch
+        with (
+            patch.object(chronicle, "scan_card_candidates", side_effect=AssertionError("must not scan on Turn 1")),
+            patch.object(server, "_call_llm_messages_oneshot", return_value='{"time":{"delta_minutes":2,"set_day":1,"set_minutes":600}}'),
+        ):
+            server._run_chronicle_update(st.id, epoch, "Rain taps against the inn window.")
+        reloaded = harness.load_story(st.id)
+        self.assertTrue(chronicle.ensure_chronicle_state(reloaded)["opening_banned"])
+
 
 if __name__ == "__main__":
     unittest.main()

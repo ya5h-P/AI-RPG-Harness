@@ -3888,8 +3888,9 @@ def _run_chronicle_update(
                 preview = copy.deepcopy(story)
                 chronicle.rewind_for_removed_segments(preview, [target_seg_id])
                 ch = chronicle.ensure_chronicle_state(preview)
+                chronicle.ensure_opening_banned(preview, ch)
                 candidates: list[str] = []
-                if ch["turns_since_card"] + 1 >= ch["config"]["card_cooldown"]:
+                if ch.get("initialized") and ch["turns_since_card"] + 1 >= ch["config"]["card_cooldown"]:
                     candidates = chronicle.scan_card_candidates(preview, ch)
                 updater_msgs = chronicle.build_updater_messages(
                     preview,
@@ -3900,12 +3901,11 @@ def _run_chronicle_update(
                 )
             else:
                 ch = chronicle.ensure_chronicle_state(story)
-                had_opening_banned = bool(ch.get("opening_banned"))
-                candidates = []
-                if ch["turns_since_card"] + 1 >= ch["config"]["card_cooldown"]:
-                    candidates = chronicle.scan_card_candidates(story, ch)
-                if not had_opening_banned and ch.get("opening_banned"):
+                if chronicle.ensure_opening_banned(story, ch):
                     save_story(story)
+                candidates = []
+                if ch.get("initialized") and ch["turns_since_card"] + 1 >= ch["config"]["card_cooldown"]:
+                    candidates = chronicle.scan_card_candidates(story, ch)
                 updater_msgs = chronicle.build_updater_messages(
                     story,
                     ch,
@@ -3913,12 +3913,14 @@ def _run_chronicle_update(
                     recent_user_text=recent_user_text,
                     card_candidates=candidates,
                 )
+            ch_initialized = bool(ch.get("initialized"))
 
+        updater_max_tokens = 1100 if ch_initialized else 1600
         request_msgs = [*updater_msgs, {"role": "assistant", "content": "{"}]
         try:
             raw = _call_llm_messages_oneshot(
                 request_msgs,
-                max_tokens=1100,
+                max_tokens=updater_max_tokens,
                 temperature=0.2,
                 timeout=90,
                 max_retries=0,
@@ -3930,7 +3932,7 @@ def _run_chronicle_update(
             request_msgs = updater_msgs
             raw = _call_llm_messages_oneshot(
                 request_msgs,
-                max_tokens=1100,
+                max_tokens=updater_max_tokens,
                 temperature=0.2,
                 timeout=90,
                 max_retries=0,

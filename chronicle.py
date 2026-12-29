@@ -654,6 +654,20 @@ def prune_orphaned_card_state(story: Any) -> None:
         cfg["locked_card_ids"] = [cid for cid in cfg["locked_card_ids"] if cid in valid_ids]
 
 
+def ensure_opening_banned(story: Any, chronicle: dict[str, Any]) -> bool:
+    """Populate opening_banned from the opening segment once. Returns True if updated."""
+    raw_cfg = chronicle.get("config")
+    cfg = raw_cfg if isinstance(raw_cfg, dict) and "banned_titles" in raw_cfg else _normalize_config(raw_cfg)
+    segs = getattr(story, "segments", None) or []
+    if cfg["ban_opening_titles"] and not chronicle.get("opening_banned") and segs:
+        if segs[0].kind == "opening" and segs[0].text.strip():
+            chronicle["opening_banned"] = _extract_title_candidates(
+                segs[0].text, ignore_all_caps=cfg["ignore_all_caps"]
+            )[:80]
+            return True
+    return False
+
+
 def scan_card_candidates(
     story: Any,
     chronicle: dict[str, Any],
@@ -668,11 +682,7 @@ def scan_card_candidates(
     if len(segs) <= cfg["min_lookback"]:
         return []
 
-    if cfg["ban_opening_titles"] and not chronicle.get("opening_banned") and segs:
-        if segs[0].kind == "opening" and segs[0].text.strip():
-            chronicle["opening_banned"] = _extract_title_candidates(
-                segs[0].text, ignore_all_caps=cfg["ignore_all_caps"]
-            )[:80]
+    ensure_opening_banned(story, chronicle)
 
     explicit_banned = {b.strip().lower() for b in cfg["banned_titles"] if b.strip()}
     banned = set(explicit_banned)
@@ -1265,7 +1275,7 @@ def build_updater_messages(
     locked_ids = set(cfg.get("locked_card_ids") or [])
     card_mems = chronicle.get("card_memories") or {}
     cur_loc_lower = str(clock.get("location") or "").strip().lower()
-    ranked_cards: list[tuple[tuple[int, int, int], Any]] = []
+    ranked_cards: list[tuple[tuple[int, int, int], bool, Any]] = []
     for idx, c in enumerate(story.story_cards or []):
         title_l = str(getattr(c, "title", "") or "").strip().lower()
         keys_l = [k.strip().lower() for k in str(getattr(c, "keys", "") or "").split(",") if k.strip()]
@@ -1274,18 +1284,19 @@ def build_updater_messages(
             _match_word(recent_blob_lower, k) for k in keys_l
         )
         has_mem = bool(isinstance(card_mems.get(c.id), dict) and card_mems[c.id].get("memory"))
-        ranked_cards.append(((1 if mentioned else 0, 1 if has_mem else 0, -idx), c))
+        ranked_cards.append(((1 if mentioned else 0, 1 if has_mem else 0, -idx), mentioned, c))
     ranked_cards.sort(key=lambda row: row[0], reverse=True)
 
+    include_unmentioned_lore = not is_init and len(ranked_cards) <= 3
     cards_summary: list[dict[str, Any]] = []
-    for _, c in ranked_cards[:_MAX_CARDS_IN_UPDATER]:
+    for _, mentioned, c in ranked_cards[:_MAX_CARDS_IN_UPDATER]:
         item: dict[str, Any] = {
             "id": c.id,
             "title": c.title,
             "type": c.card_type,
             "locked": c.id in locked_ids,
         }
-        if not is_init:
+        if not is_init and (mentioned or include_unmentioned_lore):
             entry_text = _clean_str(getattr(c, "entry", ""), 280)
             desc_text = _clean_str(getattr(c, "description", ""), 200)
             if entry_text:
@@ -1308,7 +1319,7 @@ def build_updater_messages(
         else ""
     )
     turn1_card_rule = (
-        "9. EXISTING CARDS ON INIT: When `initialized=false`, `Existing cards` may include `entry`/`description` lore. Use them to seed accurate roles, voices, relationships, routines/obligations, and settled facts — but only set `present: true` for NPCs actually present in the opening or latest turn.\n"
+        "9. EXISTING CARDS ON INIT: When `initialized=false`, active/mentioned cards include `entry`/`description` lore. Use them to seed accurate roles, voices, relationships, routines/obligations, and settled facts for the key NPCs in the scene (max 4 on Turn 1) — only set `present: true` for NPCs actually present in the opening or latest turn.\n"
         if not is_init
         else ""
     )
@@ -1325,7 +1336,7 @@ def build_updater_messages(
         "2. OBLIGATIONS (natural routines/deadlines): Track real commitments mentioned or implied — e.g. 'work tomorrow at 7am' -> `due_day=2, due_minutes=420`, 'work every day 9-5' -> `due_day=1, due_minutes=540, end_minutes=1020, repeat=\"daily\"`, 'moving in tomorrow' -> `due_day=2`, 'class at 9' -> `due_minutes=540`. Keep active if skipped/delayed so lateness causes natural consequences.\n"
         "   - `due_minutes` / `end_minutes` are minutes since midnight (07:00 = 420, 09:00 = 540, 17:00 = 1020, 21:30 = 1290). Leave `end_minutes: null` for point-in-time events and `repeat: \"\"` for one-offs.\n"
         "3. PLAYER: Keep light-touch & genre-agnostic. Only fill fields that are actually notable right now (omit generic fluff).\n"
-        "4. CHARACTERS (Inner Self++): Track named NPCs (never the protagonist). Record `voice` (1 short line), `goal`, `mood`, private `thought`, `relationship` to protagonist, `knows` vs `does_not_know` (enforce anti-omniscience!), `present` (true/false), `location`, `offscreen_status`, and brief `memory_add` (1 crisp NEW fact only; leave empty if nothing meaningfully new happened). Do NOT repeat facts already in `knows` or prior memories. Use `op`: `upsert`, `rename` (with `old_name`), or `delete`. **CRITICAL**: If a previously unnamed NPC (e.g. 'Unknown', 'Stranger', generic descriptor) reveals their real name, use `op: \"rename\"` with `old_name` set to the existing entry's name to preserve their history, memories, and relationship — do NOT create a duplicate via `upsert`.\n"
+        "4. CHARACTERS (Inner Self++): Track named NPCs (never the protagonist). On Turn 1, include at most 4 key NPCs (prioritize those speaking/acting in the scene); on later turns, include only NPCs who changed or acted. Omit empty/unchanged fields (`\"\"`, `[]`, `null`) to keep JSON compact. Record `voice` (1 short line), `goal`, `mood`, private `thought`, `relationship` to protagonist, `knows` vs `does_not_know` (enforce anti-omniscience!), `present` (true/false), `location`, `offscreen_status`, and brief `memory_add` (1 crisp NEW fact only; leave empty if nothing meaningfully new happened). Do NOT repeat facts already in `knows` or prior memories. Use `op`: `upsert`, `rename` (with `old_name`), or `delete`. **CRITICAL**: If a previously unnamed NPC (e.g. 'Unknown', 'Stranger', generic descriptor) reveals their real name, use `op: \"rename\"` with `old_name` set to the existing entry's name to preserve their history, memories, and relationship — do NOT create a duplicate via `upsert`.\n"
         "5. FACTS: Add ONLY settled hard truths (deaths, unique item ownership, revealed secrets, major status changes). Remove invalidated ones via `facts_remove`.\n"
         "6. LIVING-WORLD NUDGE: Assess `tempo` (`calm|rising|tense|climax|aftermath|stalling`) and an optional 1-sentence `nudge` ONLY when useful (e.g. stalling scene, overdue obligation, offscreen ripple). Leave empty if the scene flows naturally.\n"
         "7. TIMELINE: Add `timeline_entry` (1 sentence) only when a scene ends, location changes notably, a relationship milestone occurs, or a big time skip happens.\n"
@@ -1334,23 +1345,32 @@ def build_updater_messages(
     )
 
     time_schema = (
-        '"time":{"delta_minutes":3,"reason":"brief conversation","set_day":null,"set_minutes":null,'
+        '"time":{"delta_minutes":3,"reason":"short","set_day":null,"set_minutes":null},'
         if not is_init
-        else '"time":{"delta_minutes":3,"reason":"brief conversation",'
+        else '"time":{"delta_minutes":3,"reason":"short"},'
     )
+    schema_fields = [
+        time_schema.rstrip(","),
+        '"obligations_upsert":[{"id":"","title":"","kind":"routine|appointment|duty|deadline|promise","due_day":1,"due_minutes":540,"status":"upcoming"}]',
+        '"player":{}',
+        '"characters":[{"name":"","role":"","mood":"","goal":"","relationship":"","present":true}]',
+        '"facts_add":[]',
+    ]
+    if is_init:
+        schema_fields.append('"facts_remove":[]')
+        schema_fields.append('"card_memory_adds":[{"card_title":"","note":""}]')
+    if card_candidates:
+        schema_fields.append('"new_card_requests":[{"title":"","type":"Character|Location|Faction|Item|Lore"}]')
+    if is_init:
+        schema_fields.append('"timeline_entry":""')
+    schema_fields.append('"director":{"tempo":"calm","nudge":""}')
     schema_hint = (
-        "{"
-        + time_schema
-        + '"date_label":"","weather":"","location":"","world_note":""},'
-        '"obligations_upsert":[{"id":"","title":"","kind":"routine|appointment|duty|deadline|promise",'
-        '"due_day":1,"due_minutes":540,"end_minutes":null,"repeat":"|daily","due_label":"","status":"upcoming|due_now|late|missed|done|cancelled","note":""}],'
-        '"player":{"attire":"","condition":"","carrying":[],"focus":""},'
-        '"characters":[{"op":"upsert|rename|delete","old_name":"","name":"","aliases":[],"role":"","voice":"",'
-        '"goal":"","mood":"","thought":"","relationship":"","knows_add":[],"does_not_know_add":[],'
-        '"present":true,"location":"","offscreen_status":"","memory_add":""}],'
-        '"facts_add":[],"facts_remove":[],"card_memory_adds":[{"card_title":"","note":""}],'
-        '"new_card_requests":[{"title":"","type":"Character|Location|Faction|Item|Lore"}],'
-        '"timeline_entry":"","director":{"tempo":"calm","nudge":""}}'
+        "{" + ",".join(schema_fields) + "}\n"
+        "Omit empty/unchanged keys (do NOT emit \"\", [], or null placeholders). "
+        "Optional keys: time(date_label,weather,location,world_note), "
+        "obligation(end_minutes,repeat,due_label,note), "
+        "player(attire,condition,carrying,focus), "
+        "character(op=upsert|rename|delete,old_name,aliases,voice,thought,knows_add,does_not_know_add,location,offscreen_status,memory_add)."
     )
 
     other_npcs_line = ""
