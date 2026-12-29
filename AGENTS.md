@@ -4,8 +4,9 @@ Local self-hosted interactive RPG engine (Python stdlib HTTP server + SQLite + v
 
 ## Release & Git Policy (Mandatory)
 
-- **Push to GitHub ONLY as a numbered release on Mondays.**
-  - Do **not** run `git push` mid-week or for individual feature/fix commits unless the user explicitly overrides this rule.
+- **Push to `main` on GitHub ONLY as a numbered release on Mondays.**
+  - This restriction applies **only to `main`**; non-`main` branches (e.g., `preview`) may be pushed without waiting for Monday.
+  - On `main`, do **not** run `git push` mid-week or for individual feature/fix commits unless the user explicitly overrides this rule.
   - Commit completed work locally on `main` throughout the week.
   - Weekly reminder: `.github/workflows/release-reminder.yml` runs Mondays `03:30 UTC` (`09:00 IST`), computes the next sequential hex tag (`0x00`, `0x01`, `0x02`, ...; first release is `0x00` when no tags exist), and opens an issue if new commits exist.
   - On Monday release:
