@@ -502,6 +502,8 @@ def _build_chat_payload(
             payload["reasoning_budget_tokens"] = (
                 reasoning_budget_tokens if reasoning_budget_tokens is not None else -1
             )
+        else:
+            payload["reasoning_effort"] = "none"
     elif thinking_on:
         if _is_openrouter(cfg):
             if reasoning_budget_tokens is not None:
@@ -515,6 +517,10 @@ def _build_chat_payload(
                 payload["enable_thinking"] = True
             else:
                 payload["reasoning_effort"] = effort
+    elif _is_openrouter(cfg):
+        payload["reasoning"] = {"enabled": False}
+    else:
+        payload["reasoning_effort"] = "none"
     return payload
 
 
@@ -3902,7 +3908,29 @@ def _run_chronicle_update(
                     card_candidates=candidates,
                 )
 
-        raw = _call_llm_messages_oneshot(updater_msgs, max_tokens=1100, temperature=0.2, timeout=90)
+        request_msgs = [*updater_msgs, {"role": "assistant", "content": "{"}]
+        try:
+            raw = _call_llm_messages_oneshot(
+                request_msgs,
+                max_tokens=1100,
+                temperature=0.2,
+                timeout=90,
+                max_retries=0,
+            )
+        except urllib.error.HTTPError as e:
+            if e.code != 400:
+                raise
+            e.close()
+            request_msgs = updater_msgs
+            raw = _call_llm_messages_oneshot(
+                request_msgs,
+                max_tokens=1100,
+                temperature=0.2,
+                timeout=90,
+                max_retries=0,
+            )
+        if request_msgs is not updater_msgs and isinstance(raw, str) and raw.strip() and not raw.lstrip().startswith("{"):
+            raw = "{" + raw
         delta = chronicle.parse_json_object(raw)
         if delta is None:
             with _chronicle_lock:

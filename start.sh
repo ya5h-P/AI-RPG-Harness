@@ -193,7 +193,7 @@ _start_bg_unlocked() {
     umask 077
     : >>"$log_file"
     chmod 600 "$log_file" 2>/dev/null || true
-    nohup env PORT="$APP_PORT" LLM_URL="$LLM_URL" python3 "$ROOT/server.py" "${SERVER_ARGS[@]}" >>"$log_file" 2>&1 </dev/null &
+    nohup env PORT="$APP_PORT" LLM_URL="$LLM_URL" python3 "$ROOT/server.py" "${SERVER_ARGS[@]}" >>"$log_file" 2>&1 </dev/null 9>&- &
     echo $! >"$PID_FILE"
     chmod 600 "$PID_FILE" 2>/dev/null || true
   )
