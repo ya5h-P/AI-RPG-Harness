@@ -139,6 +139,9 @@ _discovered_max_ctx_cache: dict[str, int] = {}
 _discovered_model_max_ctx: dict[str, dict[str, int]] = {}
 _discovered_thinking_levels_cache: dict[str, list[str]] = {}
 _discovered_model_thinking_cache: dict[str, dict[str, str]] = {}
+_llama_slot_count_cache: dict[str, tuple[int, float]] = {}
+_chronicle_schema_support: dict[tuple[str, str], bool] = {}
+_LLAMA_SLOT_CACHE_TTL = 60.0
 
 
 def _clear_llm_caches(url: str | None = None) -> None:
@@ -151,6 +154,8 @@ def _clear_llm_caches(url: str | None = None) -> None:
             _discovered_model_max_ctx.clear()
             _discovered_thinking_levels_cache.clear()
             _discovered_model_thinking_cache.clear()
+            _llama_slot_count_cache.clear()
+            _chronicle_schema_support.clear()
         else:
             base = url.rstrip("/")
             _detected_llama_urls.discard(base)
@@ -159,6 +164,9 @@ def _clear_llm_caches(url: str | None = None) -> None:
             _discovered_model_max_ctx.pop(base, None)
             _discovered_thinking_levels_cache.pop(base, None)
             _discovered_model_thinking_cache.pop(base, None)
+            _llama_slot_count_cache.pop(base, None)
+            for k in [key for key in _chronicle_schema_support if key[0] == base]:
+                _chronicle_schema_support.pop(k, None)
 
 
 def _active_endpoint() -> dict[str, Any]:
@@ -172,6 +180,77 @@ def _active_endpoint() -> dict[str, Any]:
             "presets": [],
         }
     return load_endpoint_config()
+
+
+def _chronicle_endpoint() -> dict[str, Any]:
+    """Return auxiliary Chronicle endpoint if configured, otherwise inherit main endpoint."""
+    cfg = _active_endpoint()
+    ch_url = str(cfg.get("chronicle_llm_url") or "").strip().rstrip("/")
+    ch_model = str(cfg.get("chronicle_model") or "").strip()
+    if ch_url:
+        return {
+            "llm_url": ch_url,
+            "api_key": str(cfg.get("chronicle_api_key") or "").strip(),
+            "model": ch_model,
+            "provider_type": str(cfg.get("chronicle_provider_type") or "auto").strip() or "auto",
+            "presets": [],
+        }
+    if ch_model:
+        out = dict(cfg)
+        out["model"] = ch_model
+        return out
+    return cfg
+
+
+def _probe_llama_slot_count(cfg: dict[str, Any], *, timeout: float = 1.5) -> int:
+    """Return llama-server /slots count (>=2 enables story=slot0 / Chronicle=slot1 KV pinning).
+
+    Safe for -np 1 (returns 1, leaving payloads untouched without id_slot).
+    """
+    if not _is_llama_cpp(cfg):
+        return 1
+    base = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
+    now = time.monotonic()
+    with _llm_cache_lock:
+        cached = _llama_slot_count_cache.get(base)
+        if cached is not None and (now - cached[1]) < _LLAMA_SLOT_CACHE_TTL:
+            return cached[0]
+    count = 1
+    try:
+        req = urllib.request.Request(
+            f"{base}/slots",
+            headers=_llm_headers(str(cfg.get("api_key") or "")),
+            method="GET",
+        )
+        with _safe_urlopen(req, timeout=timeout) as resp:
+            data = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
+        if isinstance(data, list) and len(data) >= 1:
+            count = len(data)
+    except Exception:
+        count = 1
+    with _llm_cache_lock:
+        _llama_slot_count_cache[base] = (count, now)
+    return count
+
+
+def _should_use_json_schema(cfg: dict[str, Any], model_id: str) -> bool:
+    """Decide Tier 1 (json_schema GBNF/structured output) vs Tier 2 ('{' prefill) for Chronicle."""
+    url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
+    mid = str(model_id or "").strip()
+    key = (url, mid.lower())
+    with _llm_cache_lock:
+        cached = _chronicle_schema_support.get(key)
+    if cached is not None:
+        return cached
+    mid_l = mid.lower()
+    # Soft-only thinking models like Inkling need '{' assistant prefill to suppress CoT reliably.
+    if "inkling" in mid_l:
+        return False
+    # Cloud endpoints (OpenAI, OpenRouter, etc.) support structured json_schema natively.
+    if not _is_llama_cpp(cfg):
+        return bool(mid_l or _is_openai_api(cfg) or _is_openrouter(cfg))
+    # On llama.cpp, enable Tier 1 GBNF json_schema only when model identity is discovered & non-Inkling.
+    return bool(mid_l and mid_l != "local")
 
 
 def _v1_url(base_url: str, endpoint: str) -> str:
@@ -458,6 +537,8 @@ def _build_chat_payload(
     exact_max_tokens: bool = False,
     reasoning_budget_tokens: int | None = None,
     allow_assistant_prefill: bool = True,
+    response_format: dict[str, Any] | None = None,
+    id_slot: int | None = None,
 ) -> dict[str, Any]:
     effort = _normalize_effort(reasoning_effort, enable_thinking)
     thinking_on = effort != "off"
@@ -468,6 +549,8 @@ def _build_chat_payload(
         "messages": messages,
         "stream": stream,
     }
+    if response_format is not None:
+        payload["response_format"] = response_format
     if not openai_reasoning:
         payload["temperature"] = temperature
     if max_tokens is not None:
@@ -493,6 +576,8 @@ def _build_chat_payload(
             payload["frequency_penalty"] = frequency_penalty
     if _is_llama_cpp(cfg):
         payload["cache_prompt"] = True
+        if id_slot is not None and id_slot >= 0:
+            payload["id_slot"] = int(id_slot)
         if top_k is not None:
             payload["top_k"] = top_k
         if repeat_penalty is not None:
@@ -506,7 +591,12 @@ def _build_chat_payload(
             )
         else:
             payload["reasoning_effort"] = "none"
-            if allow_assistant_prefill and messages and messages[-1].get("role") != "assistant":
+            if (
+                allow_assistant_prefill
+                and response_format is None
+                and messages
+                and messages[-1].get("role") != "assistant"
+            ):
                 payload["messages"] = [*messages, {"role": "assistant", "content": "\n"}]
     elif thinking_on:
         if _is_openrouter(cfg):
@@ -658,11 +748,25 @@ def _reserve_generation_job(story_id: str) -> _GenerationJob | None:
         return job
 
 
+def _can_run_chronicle_concurrently() -> bool:
+    """True when Chronicle uses a separate endpoint or llama-server has >= 2 parallel slots."""
+    main_cfg = _active_endpoint()
+    ch_cfg = _chronicle_endpoint()
+    main_url = str(main_cfg.get("llm_url") or LLM_URL).rstrip("/")
+    ch_url = str(ch_cfg.get("llm_url") or LLM_URL).rstrip("/")
+    if ch_url and ch_url != main_url:
+        return True
+    return _is_llama_cpp(main_cfg) and _probe_llama_slot_count(main_cfg) >= 2
+
+
 def _reserve_generation_job_for_stream(story_id: str) -> tuple[_GenerationJob | None, str]:
+    with _chronicle_lock:
+        ch_busy = story_id in _chronicle_inflight
+    allow_concurrent = _can_run_chronicle_concurrently() if ch_busy else False
     now = time.time()
     with _generation_jobs_lock:
         with _chronicle_lock:
-            if story_id in _chronicle_inflight:
+            if story_id in _chronicle_inflight and not allow_concurrent:
                 return None, "chronicle"
             _prune_generation_jobs_locked(now)
             existing = _generation_jobs.get(story_id)
@@ -1607,14 +1711,26 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return
                 with _chronicle_lock:
                     last_err = _chronicle_last_error.get(story.id, "")
+                    last_meta = copy.deepcopy(_chronicle_last_meta.get(story.id) or {})
+                summary = chronicle.build_chronicle_summary(
+                    story, include_spoilers=include_spoilers
+                )
+                if not last_meta and isinstance(summary.get("last_update_meta"), dict):
+                    last_meta = summary["last_update_meta"]
+                ch_cfg = _chronicle_endpoint()
+                main_cfg = _active_endpoint()
+                aux_active = bool(
+                    ch_cfg.get("llm_url") != main_cfg.get("llm_url")
+                    or (ch_cfg.get("model") and ch_cfg.get("model") != main_cfg.get("model"))
+                )
                 self._send_json(
                     200,
                     {
-                        "chronicle": chronicle.build_chronicle_summary(
-                            story, include_spoilers=include_spoilers
-                        ),
+                        "chronicle": summary,
                         "updating": _is_chronicle_updating(story.id),
                         "last_error": last_err,
+                        "last_meta": last_meta,
+                        "aux_endpoint_active": aux_active,
                     },
                 )
                 return
@@ -1927,7 +2043,24 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if "plot_essentials" in body and body["plot_essentials"] is not None:
                 story.plot_essentials = str(body["plot_essentials"])
             save_story(story)
-            self._send_json(201, {"story": story.to_client_dict()})
+            preinit_started = False
+            if chronicle.is_chronicle_active(story) and body.get("preinit_chronicle", True):
+                opening_seg = next(
+                    (s for s in (story.segments or []) if s.kind == "opening" and s.text.strip()),
+                    None,
+                )
+                if opening_seg is not None:
+                    preinit_started = _schedule_chronicle_update(
+                        story.id,
+                        opening_seg.text,
+                        "",
+                        target_seg_id=opening_seg.id,
+                        is_preinit=True,
+                    )
+            self._send_json(
+                201,
+                {"story": story.to_client_dict(), "chronicle_updating": preinit_started},
+            )
             return
 
         parts = [p for p in path.split("/") if p]
@@ -2090,14 +2223,35 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 4 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "chronicle":
             story_id = parts[2]
+            trigger_tick = False
+            tick_ai_text = ""
+            tick_seg_id = ""
             with get_story_lock(story_id):
                 story = load_story(story_id)
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
                 summary = chronicle.apply_manual_override(story, body)
-                _bump_chronicle_epoch(story_id)
+                if _chronicle_patch_needs_epoch_bump(body):
+                    _bump_chronicle_epoch(story_id)
                 save_story(story)
+                if body.get("trigger_offscreen_tick") and chronicle.is_chronicle_active(story):
+                    last_ai_seg = next(
+                        (s for s in reversed(story.segments) if s.kind in ("ai", "opening") and s.text.strip()),
+                        None,
+                    )
+                    if last_ai_seg is not None:
+                        trigger_tick = True
+                        tick_ai_text = last_ai_seg.text
+                        tick_seg_id = last_ai_seg.id
+            if trigger_tick:
+                _schedule_chronicle_update(
+                    story_id,
+                    tick_ai_text,
+                    "",
+                    target_seg_id=tick_seg_id,
+                    offscreen_tick_hint=True,
+                )
             self._send_json(
                 200,
                 {
@@ -2296,6 +2450,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             with _chronicle_lock:
                 _chronicle_epochs[story_id] = _chronicle_epochs.get(story_id, 0) + 1
                 _chronicle_last_error.pop(story_id, None)
+                _chronicle_last_meta.pop(story_id, None)
+                _chronicle_pending.pop(story_id, None)
                 if story_id in _chronicle_inflight:
                     _chronicle_deleted.add(story_id)
                 else:
@@ -3208,6 +3364,8 @@ def _run_generation_job(
             p_est = sum(estimate_tokens(str(m.get("content") or "")) + _MESSAGE_FRAMING_TOKENS for m in messages)
             return c_limit, max(settings.max_tokens, c_limit - p_est)
 
+        story_slot = 0 if (_is_llama_cpp(cfg) and _probe_llama_slot_count(cfg) >= 2) else None
+
         if replaced_wholesale:
             # Wholesale script turns (e.g., Auto-Cards card/memory generation) use a separate/unlimited budget (#11)
             payload = _build_chat_payload(
@@ -3225,6 +3383,7 @@ def _run_generation_job(
                 reasoning_effort=effort,
                 reasoning_budget_tokens=settings.thinking_max_tokens,
                 exact_max_tokens=True,
+                id_slot=story_slot,
             )
             ok, finish_reason, cancelled = _stream_llm_turn(
                 payload,
@@ -3234,13 +3393,22 @@ def _run_generation_job(
             # Single-turn generation keeps token-0 reasoning_effort constant for KV prompt caching
             # while enforcing Thinking Limit (reasoning_budget_tokens) and Response Length independently.
             ctx_limit, available_ctx = _available_ctx()
+            raw_req_eff = (settings.reasoning_effort or "").strip().lower()
+            budget_effort = (
+                raw_req_eff
+                if (effort == "on" and raw_req_eff in THINKING_HEADROOM and raw_req_eff != "on")
+                else effort
+            )
             upstream_max_tokens = _effective_upstream_max_tokens(
                 settings.max_tokens,
-                effort,
+                budget_effort,
                 available_context_tokens=available_ctx,
                 thinking_max_tokens=settings.thinking_max_tokens,
                 ctx_limit=ctx_limit,
             )
+            effective_thinking_budget = settings.thinking_max_tokens
+            if effective_thinking_budget is None and _is_llama_cpp(cfg):
+                effective_thinking_budget = max(1, upstream_max_tokens - settings.max_tokens)
             payload = _build_chat_payload(
                 cfg,
                 messages,
@@ -3254,8 +3422,9 @@ def _run_generation_job(
                 frequency_penalty=settings.frequency_penalty,
                 enable_thinking=thinking_on,
                 reasoning_effort=effort,
-                reasoning_budget_tokens=settings.thinking_max_tokens,
+                reasoning_budget_tokens=effective_thinking_budget,
                 exact_max_tokens=True,
+                id_slot=story_slot,
             )
             ok, finish_reason, cancelled = _stream_llm_turn(
                 payload,
@@ -3288,6 +3457,7 @@ def _run_generation_job(
                 enable_thinking=False,
                 reasoning_effort="off",
                 exact_max_tokens=True,
+                id_slot=story_slot,
             )
             ok, finish_reason, cancelled = _stream_llm_turn(
                 payload,
@@ -3308,6 +3478,7 @@ def _run_generation_job(
                 frequency_penalty=settings.frequency_penalty,
                 enable_thinking=False,
                 reasoning_effort="off",
+                id_slot=story_slot,
             )
             ok, finish_reason, cancelled = _stream_llm_turn(payload)
 
@@ -3451,12 +3622,25 @@ def _run_generation_job(
 
         chronicle_updating = False
         if not cancelled and ai_seg is not None and chronicle.is_chronicle_active(story) and not replaced_wholesale:
-            chronicle_updating = _schedule_chronicle_update(
-                story_id,
-                ai_seg.text,
-                user_seg.text if user_seg is not None else _preceding_user_text(story, ai_seg.id),
-                target_seg_id=ai_seg.id,
-            )
+            should_run_ch = True
+            with get_story_lock(story_id):
+                latest_ch_story = load_story(story_id)
+                if latest_ch_story is not None:
+                    ch_state = chronicle.ensure_chronicle_state(latest_ch_story)
+                    cadence = int(ch_state["config"].get("update_every_n_turns") or 1)
+                    if ch_state.get("initialized") and cadence > 1:
+                        skipped = int(ch_state.get("pending_turns_skipped") or 0) + 1
+                        if skipped < cadence:
+                            ch_state["pending_turns_skipped"] = skipped
+                            save_story(latest_ch_story)
+                            should_run_ch = False
+            if should_run_ch:
+                chronicle_updating = _schedule_chronicle_update(
+                    story_id,
+                    ai_seg.text,
+                    user_seg.text if user_seg is not None else _preceding_user_text(story, ai_seg.id),
+                    target_seg_id=ai_seg.id,
+                )
 
         job.emit(
             "done",
@@ -3493,6 +3677,45 @@ def _extract_chat_content(data: Any) -> str:
     return content.strip() if isinstance(content, str) else ""
 
 
+def _extract_chat_meta(data: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "finish_reason": "",
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "reasoning_tokens": 0,
+        "model": "",
+    }
+    if not isinstance(data, dict):
+        return meta
+    if isinstance(data.get("model"), str):
+        meta["model"] = data["model"]
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        first = choices[0]
+        fr = first.get("finish_reason")
+        if isinstance(fr, str):
+            meta["finish_reason"] = fr
+        msg = first.get("message")
+        if isinstance(msg, dict):
+            rc = msg.get("reasoning_content") or msg.get("reasoning") or ""
+            if isinstance(rc, str) and rc.strip():
+                meta["reasoning_chars"] = len(rc.strip())
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        meta["prompt_tokens"] = int(usage.get("prompt_tokens") or 0)
+        meta["completion_tokens"] = int(usage.get("completion_tokens") or 0)
+        comp_details = usage.get("completion_tokens_details")
+        if isinstance(comp_details, dict):
+            meta["reasoning_tokens"] = int(comp_details.get("reasoning_tokens") or 0)
+    timings = data.get("timings")
+    if isinstance(timings, dict):
+        if not meta["prompt_tokens"] and timings.get("prompt_n"):
+            meta["prompt_tokens"] = int(timings.get("prompt_n") or 0)
+        if not meta["completion_tokens"] and timings.get("predicted_n"):
+            meta["completion_tokens"] = int(timings.get("predicted_n") or 0)
+    return meta
+
+
 def _call_llm_messages_oneshot(
     messages: list[dict[str, str]],
     *,
@@ -3501,8 +3724,12 @@ def _call_llm_messages_oneshot(
     timeout: int = 90,
     max_retries: int | None = None,
     allow_assistant_prefill: bool = True,
+    endpoint_cfg: dict[str, Any] | None = None,
+    response_format: dict[str, Any] | None = None,
+    id_slot: int | None = None,
+    meta_out: dict[str, Any] | None = None,
 ) -> str:
-    cfg = _active_endpoint()
+    cfg = endpoint_cfg if endpoint_cfg is not None else _active_endpoint()
     active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
     api_key = str(cfg.get("api_key") or "")
     payload = _build_chat_payload(
@@ -3514,11 +3741,14 @@ def _call_llm_messages_oneshot(
         enable_thinking=False,
         reasoning_effort="off",
         allow_assistant_prefill=allow_assistant_prefill,
+        response_format=response_format,
+        id_slot=id_slot,
     )
     body_bytes = json.dumps(payload).encode("utf-8")
     url = _v1_url(active_url, "/chat/completions")
     headers = _llm_headers(api_key)
     retries = _ONESHOT_MAX_RETRIES if max_retries is None else max(0, int(max_retries))
+    t0 = time.monotonic()
 
     for attempt in range(retries + 1):
         req = urllib.request.Request(
@@ -3530,7 +3760,13 @@ def _call_llm_messages_oneshot(
         try:
             with _safe_urlopen(req, timeout=timeout) as resp:
                 data = json.loads(_read_bounded_bytes(resp).decode("utf-8"))
-                return _extract_chat_content(data)
+                content = _extract_chat_content(data)
+                if meta_out is not None:
+                    meta_out.update(_extract_chat_meta(data))
+                    meta_out["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+                    meta_out["max_tokens"] = max_tokens
+                    meta_out["raw_len"] = len(content)
+                return content
         except urllib.error.HTTPError as e:
             code = e.code
             retry_after_raw = e.headers.get("Retry-After") if e.headers else None
@@ -3781,8 +4017,28 @@ _chronicle_lock = threading.Lock()
 _chronicle_cond = threading.Condition(_chronicle_lock)
 _chronicle_epochs: dict[str, int] = {}
 _chronicle_inflight: dict[str, int] = {}
+_chronicle_pending: dict[str, dict[str, Any]] = {}
 _chronicle_last_error: dict[str, str] = {}
+_chronicle_last_meta: dict[str, dict[str, Any]] = {}
 _chronicle_deleted: set[str] = set()
+
+
+def _chronicle_patch_needs_epoch_bump(patch: dict[str, Any]) -> bool:
+    """Only invalidate in-flight Chronicle work when a manual patch mutates core narrative state."""
+    if not isinstance(patch, dict):
+        return False
+    core_keys = (
+        "clock", "advance_minutes", "next_morning",
+        "obligation_add", "obligation_update", "obligation_status", "obligation_delete",
+        "delete_character", "fact_add", "fact_remove", "fact_pin",
+        "memory_pin", "thread_add", "thread_update", "thread_delete",
+    )
+    if any(k in patch for k in core_keys):
+        return True
+    cfg_patch = patch.get("config")
+    if isinstance(cfg_patch, dict) and cfg_patch.get("paused") is True:
+        return True
+    return False
 
 
 def _is_chronicle_updating(story_id: str) -> bool:
@@ -3799,6 +4055,7 @@ def _bump_chronicle_epoch(story_id: str) -> int:
     with _chronicle_lock:
         epoch = _chronicle_epochs.get(story_id, 0) + 1
         _chronicle_epochs[story_id] = epoch
+        _chronicle_pending.pop(story_id, None)
         return epoch
 
 
@@ -3821,6 +4078,9 @@ def _try_schedule_chronicle_update(
     *,
     reject_if_generating: bool = False,
     rewind_before_apply: bool = False,
+    queue_if_busy: bool = False,
+    offscreen_tick_hint: bool = False,
+    is_preinit: bool = False,
 ) -> tuple[bool, str]:
     now = time.time()
     if reject_if_generating:
@@ -3835,18 +4095,37 @@ def _try_schedule_chronicle_update(
                 epoch = _chronicle_epochs.get(story_id, 0) + 1
                 _chronicle_epochs[story_id] = epoch
                 _chronicle_inflight[story_id] = epoch
+                _chronicle_pending.pop(story_id, None)
                 _chronicle_last_error.pop(story_id, None)
     else:
         with _chronicle_lock:
             if story_id in _chronicle_inflight:
+                if queue_if_busy:
+                    _chronicle_pending[story_id] = {
+                        "latest_ai_text": latest_ai_text,
+                        "recent_user_text": recent_user_text,
+                        "target_seg_id": target_seg_id,
+                        "offscreen_tick_hint": offscreen_tick_hint,
+                    }
+                    return True, ""
                 return False, "chronicle"
             epoch = _chronicle_epochs.get(story_id, 0) + 1
             _chronicle_epochs[story_id] = epoch
             _chronicle_inflight[story_id] = epoch
+            _chronicle_pending.pop(story_id, None)
             _chronicle_last_error.pop(story_id, None)
     threading.Thread(
         target=_run_chronicle_update,
-        args=(story_id, epoch, latest_ai_text, recent_user_text, target_seg_id, rewind_before_apply),
+        args=(
+            story_id,
+            epoch,
+            latest_ai_text,
+            recent_user_text,
+            target_seg_id,
+            rewind_before_apply,
+            offscreen_tick_hint,
+            is_preinit,
+        ),
         daemon=True,
     ).start()
     return True, ""
@@ -3859,6 +4138,8 @@ def _schedule_chronicle_update(
     target_seg_id: str = "",
     *,
     rewind_before_apply: bool = False,
+    offscreen_tick_hint: bool = False,
+    is_preinit: bool = False,
 ) -> bool:
     started, _ = _try_schedule_chronicle_update(
         story_id,
@@ -3867,8 +4148,56 @@ def _schedule_chronicle_update(
         target_seg_id=target_seg_id,
         reject_if_generating=False,
         rewind_before_apply=rewind_before_apply,
+        queue_if_busy=not is_preinit,
+        offscreen_tick_hint=offscreen_tick_hint,
+        is_preinit=is_preinit,
     )
     return started
+
+
+def _coalesce_missed_ai_text(story: Any, last_tracked_seg_id: str, target_seg_id: str, fallback_text: str) -> str:
+    """When fast turns queued or cadence skipped turns, coalesce missed AI beats since last_tracked_seg_id."""
+    if not last_tracked_seg_id or not target_seg_id or last_tracked_seg_id == target_seg_id:
+        return fallback_text
+    segs = getattr(story, "segments", None) or []
+    start_idx = -1
+    end_idx = -1
+    for idx, s in enumerate(segs):
+        if getattr(s, "id", "") == last_tracked_seg_id:
+            start_idx = idx
+        if getattr(s, "id", "") == target_seg_id:
+            end_idx = idx
+    if start_idx == -1 or end_idx <= start_idx:
+        return fallback_text
+    missed = [
+        s.text.strip()
+        for s in segs[start_idx + 1 : end_idx + 1]
+        if getattr(s, "kind", "") == "ai" and getattr(s, "text", "").strip()
+    ]
+    if len(missed) <= 1:
+        return fallback_text
+    combined = "\n\n---\n\n".join(missed[-4:])
+    return combined[-2600:] if len(combined) > 2600 else combined
+
+
+def _format_chronicle_parse_error(meta: dict[str, Any], parse_info: dict[str, Any], max_tokens: int) -> str:
+    fr = str(meta.get("finish_reason") or "").lower()
+    comp = int(meta.get("completion_tokens") or 0)
+    reas = int(meta.get("reasoning_tokens") or 0)
+    reas_chars = int(meta.get("reasoning_chars") or 0)
+    raw_len = int(meta.get("raw_len") or 0)
+    if raw_len == 0 and (reas > 0 or reas_chars > 0):
+        detail = f"{reas} tokens" if reas > 0 else f"{reas_chars} chars"
+        return f"Empty output (model spent {detail} in reasoning)"
+    if fr == "length":
+        tok_txt = f"{comp}/{max_tokens}" if comp > 0 else f"cap {max_tokens}"
+        return f"Hit token cap ({tok_txt}) — truncated"
+    err = str(parse_info.get("error") or "").strip()
+    if err and err != "empty output":
+        return f"Malformed JSON ({err})"
+    if raw_len == 0:
+        return "Empty output from Chronicle updater"
+    return "Chronicle updater returned invalid JSON"
 
 
 def _run_chronicle_update(
@@ -3878,7 +4207,10 @@ def _run_chronicle_update(
     recent_user_text: str = "",
     target_seg_id: str = "",
     rewind_before_apply: bool = False,
+    offscreen_tick_hint: bool = False,
+    is_preinit: bool = False,
 ) -> None:
+    next_queued: dict[str, Any] | None = None
     try:
         with get_story_lock(story_id):
             story = load_story(story_id)
@@ -3889,64 +4221,166 @@ def _run_chronicle_update(
                 chronicle.rewind_for_removed_segments(preview, [target_seg_id])
                 ch = chronicle.ensure_chronicle_state(preview)
                 chronicle.ensure_opening_banned(preview, ch)
+                effective_ai_text = latest_ai_text
                 candidates: list[str] = []
                 if ch.get("initialized") and ch["turns_since_card"] + 1 >= ch["config"]["card_cooldown"]:
                     candidates = chronicle.scan_card_candidates(preview, ch)
                 updater_msgs = chronicle.build_updater_messages(
                     preview,
                     ch,
-                    latest_ai_text,
+                    effective_ai_text,
                     recent_user_text=recent_user_text,
                     card_candidates=candidates,
+                    offscreen_tick_hint=offscreen_tick_hint,
                 )
             else:
                 ch = chronicle.ensure_chronicle_state(story)
+                if is_preinit and ch.get("initialized"):
+                    return
                 if chronicle.ensure_opening_banned(story, ch):
                     save_story(story)
+                effective_ai_text = (
+                    _coalesce_missed_ai_text(story, str(ch.get("last_tracked_seg_id") or ""), target_seg_id, latest_ai_text)
+                    if ch.get("initialized") and not is_preinit
+                    else latest_ai_text
+                )
                 candidates = []
                 if ch.get("initialized") and ch["turns_since_card"] + 1 >= ch["config"]["card_cooldown"]:
                     candidates = chronicle.scan_card_candidates(story, ch)
                 updater_msgs = chronicle.build_updater_messages(
                     story,
                     ch,
-                    latest_ai_text,
+                    effective_ai_text,
                     recent_user_text=recent_user_text,
                     card_candidates=candidates,
+                    offscreen_tick_hint=offscreen_tick_hint,
                 )
             ch_initialized = bool(ch.get("initialized"))
+            ch_snapshot = copy.deepcopy(ch)
 
+        ch_cfg = _chronicle_endpoint()
+        ch_url = str(ch_cfg.get("llm_url") or LLM_URL).rstrip("/")
+        ch_model = _resolve_model_name(ch_cfg)
+        ch_slot = 1 if (_is_llama_cpp(ch_cfg) and _probe_llama_slot_count(ch_cfg) >= 2) else None
         updater_max_tokens = 1100 if ch_initialized else 1600
-        request_msgs = [*updater_msgs, {"role": "assistant", "content": "{"}]
-        try:
-            raw = _call_llm_messages_oneshot(
-                request_msgs,
-                max_tokens=updater_max_tokens,
-                temperature=0.2,
-                timeout=90,
-                max_retries=0,
+        call_meta: dict[str, Any] = {}
+        used_schema = False
+        raw = ""
+        use_tier1 = _should_use_json_schema(ch_cfg, ch_model)
+
+        def _invoke_oneshot(msgs: list[dict[str, str]], **kw: Any) -> str:
+            # Keep mock-friendly kwargs: only pass extra v2 kwargs when non-default
+            if ch_cfg != _active_endpoint():
+                kw["endpoint_cfg"] = ch_cfg
+            if ch_slot is not None:
+                kw["id_slot"] = ch_slot
+            kw["meta_out"] = call_meta
+            return _call_llm_messages_oneshot(msgs, **kw)
+
+        if use_tier1:
+            schema = chronicle.build_updater_json_schema(
+                is_init=ch_initialized,
+                has_candidates=bool(candidates),
             )
-        except urllib.error.HTTPError as e:
-            if e.code != 400:
-                raise
-            e.close()
-            request_msgs = updater_msgs
-            raw = _call_llm_messages_oneshot(
-                request_msgs,
-                max_tokens=updater_max_tokens,
-                temperature=0.2,
-                timeout=90,
-                max_retries=0,
-                allow_assistant_prefill=False,
+            resp_fmt = {
+                "type": "json_schema",
+                "json_schema": {"name": "chronicle_delta", "schema": schema},
+            }
+            try:
+                raw = _invoke_oneshot(
+                    updater_msgs,
+                    max_tokens=updater_max_tokens,
+                    temperature=0.2,
+                    timeout=90,
+                    max_retries=0,
+                    allow_assistant_prefill=False,
+                    response_format=resp_fmt,
+                )
+                used_schema = True
+                if not (isinstance(raw, str) and raw.strip()):
+                    with _llm_cache_lock:
+                        _chronicle_schema_support[(ch_url, ch_model.lower())] = False
+                    use_tier1 = False
+                    used_schema = False
+            except urllib.error.HTTPError as e:
+                if e.code not in (400, 422, 501):
+                    raise
+                e.close()
+                with _llm_cache_lock:
+                    _chronicle_schema_support[(ch_url, ch_model.lower())] = False
+                use_tier1 = False
+                used_schema = False
+
+        if not use_tier1:
+            request_msgs = [*updater_msgs, {"role": "assistant", "content": "{"}]
+            try:
+                raw = _invoke_oneshot(
+                    request_msgs,
+                    max_tokens=updater_max_tokens,
+                    temperature=0.2,
+                    timeout=90,
+                    max_retries=0,
+                )
+            except urllib.error.HTTPError as e:
+                if e.code != 400:
+                    raise
+                e.close()
+                request_msgs = updater_msgs
+                raw = _invoke_oneshot(
+                    request_msgs,
+                    max_tokens=updater_max_tokens,
+                    temperature=0.2,
+                    timeout=90,
+                    max_retries=0,
+                    allow_assistant_prefill=False,
+                )
+            if request_msgs is not updater_msgs and isinstance(raw, str) and raw.strip() and not raw.lstrip().startswith("{"):
+                raw = "{" + raw
+
+        delta, parse_info = chronicle.parse_json_object_with_info(raw)
+
+        # Adaptive single-shot emergency retry if truncated and unrepairable
+        if delta is None and str(call_meta.get("finish_reason") or "").lower() == "length":
+            em_msgs = chronicle.build_emergency_updater_messages(
+                ch_snapshot,
+                effective_ai_text,
+                recent_user_text=recent_user_text,
             )
-        if request_msgs is not updater_msgs and isinstance(raw, str) and raw.strip() and not raw.lstrip().startswith("{"):
-            raw = "{" + raw
-        delta = chronicle.parse_json_object(raw)
+            em_meta: dict[str, Any] = {}
+            try:
+                em_raw = _call_llm_messages_oneshot(
+                    [*em_msgs, {"role": "assistant", "content": "{"}],
+                    max_tokens=700,
+                    temperature=0.1,
+                    timeout=60,
+                    max_retries=0,
+                    endpoint_cfg=ch_cfg if ch_cfg != _active_endpoint() else None,
+                    id_slot=ch_slot,
+                    meta_out=em_meta,
+                )
+                if isinstance(em_raw, str) and em_raw.strip() and not em_raw.lstrip().startswith("{"):
+                    em_raw = "{" + em_raw
+                em_delta, em_info = chronicle.parse_json_object_with_info(em_raw)
+                if em_delta is not None:
+                    delta = em_delta
+                    parse_info = {**em_info, "repaired": True, "repair_kind": "emergency_retry"}
+                    call_meta = em_meta
+            except Exception:
+                pass
+
         if delta is None:
+            err_detail = _format_chronicle_parse_error(call_meta, parse_info, updater_max_tokens)
             with _chronicle_lock:
                 if _chronicle_epochs.get(story_id) == epoch:
-                    _chronicle_last_error[story_id] = "Chronicle updater returned invalid JSON"
+                    _chronicle_last_error[story_id] = err_detail
+                    _chronicle_last_meta[story_id] = {
+                        **call_meta,
+                        "used_schema": used_schema,
+                        "error": err_detail,
+                    }
             return
 
+        repaired_kind = str(parse_info.get("repair_kind") or "") if parse_info.get("repaired") else ""
         with get_story_lock(story_id):
             with _chronicle_lock:
                 if _chronicle_epochs.get(story_id) != epoch:
@@ -3958,12 +4392,39 @@ def _run_chronicle_update(
                 chronicle.rewind_for_removed_segments(latest, [target_seg_id])
             if target_seg_id:
                 chronicle.save_checkpoint(latest, target_seg_id)
-            follow_up = chronicle.apply_updater_delta(latest, delta)
+            follow_up = chronicle.apply_updater_delta(
+                latest,
+                delta,
+                latest_ai_text=effective_ai_text,
+                target_seg_id=target_seg_id,
+                repaired_kind=repaired_kind,
+            )
+            ch_saved = chronicle.ensure_chronicle_state(latest)
+            meta_record = {
+                "elapsed_ms": int(call_meta.get("elapsed_ms") or 0),
+                "prompt_tokens": int(call_meta.get("prompt_tokens") or 0),
+                "completion_tokens": int(call_meta.get("completion_tokens") or 0),
+                "reasoning_tokens": int(call_meta.get("reasoning_tokens") or 0),
+                "finish_reason": str(call_meta.get("finish_reason") or ""),
+                "model": str(call_meta.get("model") or ch_model or ""),
+                "used_schema": used_schema,
+                "repaired": repaired_kind,
+                "changes": list(follow_up.get("changes") or [])[:8],
+            }
+            ch_saved["last_update_meta"] = meta_record
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) == epoch:
+                    _chronicle_last_meta[story_id] = meta_record
             save_story(latest)
 
         followup_deadline = time.monotonic() + 60.0
+        extra_call_kw: dict[str, Any] = {}
+        if ch_cfg != _active_endpoint():
+            extra_call_kw["endpoint_cfg"] = ch_cfg
+        if ch_slot is not None:
+            extra_call_kw["id_slot"] = ch_slot
 
-        # Follow-up Auto-Cards generation (only when cooldown ready & LLM picked a worthy entity)
+        # Follow-up Auto-Cards generation (KEYS:/ENTRY: with Chronicle dossier seeding + card_id linking)
         for req in (follow_up.get("new_card_requests") or [])[:1]:
             rem = followup_deadline - time.monotonic()
             if rem <= 1.0:
@@ -3980,9 +4441,10 @@ def _run_chronicle_update(
                     latest, ch, req["title"], req.get("type", "Lore")
                 )
             entry_text = _call_llm_messages_oneshot(
-                gen_msgs, max_tokens=220, temperature=0.45, timeout=max(5, int(min(30, rem)))
+                gen_msgs, max_tokens=260, temperature=0.45, timeout=max(5, int(min(30, rem))), **extra_call_kw
             )
-            if not entry_text:
+            keys_str, entry_clean = chronicle.parse_card_generation_output(entry_text, req["title"])
+            if not entry_clean:
                 continue
             with get_story_lock(story_id):
                 with _chronicle_lock:
@@ -3998,13 +4460,16 @@ def _run_chronicle_update(
                             id=new_card_id,
                             title=req["title"],
                             card_type=req.get("type", "Lore"),
-                            keys=req["title"],
-                            entry=entry_text.strip(),
+                            keys=keys_str,
+                            entry=entry_clean,
                         )
                     )
                     if target_seg_id:
                         chronicle.record_checkpoint_created_card(latest, target_seg_id, new_card_id)
                     ch = chronicle.ensure_chronicle_state(latest)
+                    ckey = chronicle._find_char_key(ch.get("characters") or {}, req["title"])
+                    if ckey and isinstance(ch["characters"].get(ckey), dict):
+                        ch["characters"][ckey]["card_id"] = new_card_id
                     ch["turns_since_card"] = 0
                     chronicle.append_log(ch, f"card:+{req['title']}")
                     save_story(latest)
@@ -4028,7 +4493,7 @@ def _run_chronicle_update(
                 ratio = int(ch["config"].get("card_compression_ratio", 25))
                 comp_msgs = chronicle.build_card_compression_messages(comp["title"], slot["memory"], ratio)
             compressed = _call_llm_messages_oneshot(
-                comp_msgs, max_tokens=300, temperature=0.2, timeout=max(5, int(min(30, rem)))
+                comp_msgs, max_tokens=300, temperature=0.2, timeout=max(5, int(min(30, rem))), **extra_call_kw
             )
             compressed_clean = (compressed or "").strip()
             if not compressed_clean:
@@ -4054,12 +4519,109 @@ def _run_chronicle_update(
                         slot["compress_skip_until_len"] = len(old_mem) + 400
                         chronicle.append_log(ch, f"compress-skip:{comp['title']}")
                     save_story(latest)
+
+        # Follow-up NPC memory reflection (distill aging memories into core_memories)
+        for refl in (follow_up.get("reflect_npcs") or [])[:2]:
+            rem = followup_deadline - time.monotonic()
+            if rem <= 2.0:
+                break
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) != epoch:
+                    return
+            with get_story_lock(story_id):
+                latest = load_story(story_id)
+                if latest is None or not chronicle.is_chronicle_active(latest):
+                    return
+                ch = chronicle.ensure_chronicle_state(latest)
+                npc = (ch.get("characters") or {}).get(refl["char_key"])
+                if not isinstance(npc, dict):
+                    continue
+                refl_msgs = chronicle.build_npc_reflection_messages(
+                    refl["name"],
+                    refl["old_memories"],
+                    npc.get("core_memories") or [],
+                )
+            refl_out = _call_llm_messages_oneshot(
+                refl_msgs, max_tokens=160, temperature=0.25, timeout=max(5, int(min(25, rem))), **extra_call_kw
+            )
+            lines = [
+                re.sub(r"^[-*•\d.)\s]+", "", ln).strip()[:140]
+                for ln in (refl_out or "").splitlines()
+                if ln.strip()
+            ][:2]
+            if not lines:
+                continue
+            with get_story_lock(story_id):
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) != epoch:
+                        return
+                latest = load_story(story_id)
+                if latest is None or not chronicle.is_chronicle_active(latest):
+                    return
+                ch = chronicle.ensure_chronicle_state(latest)
+                npc = (ch.get("characters") or {}).get(refl["char_key"])
+                if isinstance(npc, dict):
+                    core = list(npc.get("core_memories") or [])
+                    for ln in lines:
+                        if ln and not chronicle._is_near_duplicate(ln, core, threshold=0.60):
+                            core.append(ln)
+                    npc["core_memories"] = core[-5:]
+                    chronicle.append_log(ch, f"reflected:{refl['name']}")
+                    save_story(latest)
+
+        # Follow-up Timeline chapter compression
+        if follow_up.get("compress_timeline") and (followup_deadline - time.monotonic()) > 2.0:
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) != epoch:
+                    return
+            with get_story_lock(story_id):
+                latest = load_story(story_id)
+                if latest is None or not chronicle.is_chronicle_active(latest):
+                    return
+                ch = chronicle.ensure_chronicle_state(latest)
+                tl = ch.get("timeline") or []
+                if len(tl) > chronicle._MAX_TIMELINE_ENTRIES:
+                    batch = tl[:15]
+                    tl_msgs = chronicle.build_timeline_compression_messages(batch)
+                else:
+                    batch = []
+                    tl_msgs = []
+            if batch and tl_msgs:
+                rem = followup_deadline - time.monotonic()
+                chap_sum = _call_llm_messages_oneshot(
+                    tl_msgs, max_tokens=160, temperature=0.2, timeout=max(5, int(min(25, rem))), **extra_call_kw
+                )
+                chap_clean = (chap_sum or "").strip()[:280]
+                if chap_clean:
+                    with get_story_lock(story_id):
+                        with _chronicle_lock:
+                            if _chronicle_epochs.get(story_id) != epoch:
+                                return
+                        latest = load_story(story_id)
+                        if latest is None or not chronicle.is_chronicle_active(latest):
+                            return
+                        ch = chronicle.ensure_chronicle_state(latest)
+                        if len(ch.get("timeline") or []) > chronicle._MAX_TIMELINE_ENTRIES:
+                            first_d = batch[0].get("day", 1)
+                            last_d = batch[-1].get("day", first_d)
+                            rng = f"D{first_d}" if first_d == last_d else f"D{first_d}-D{last_d}"
+                            ch.setdefault("chapter_summaries", []).append({"range": rng, "summary": chap_clean})
+                            ch["chapter_summaries"] = ch["chapter_summaries"][-8:]
+                            ch["timeline"] = ch["timeline"][15:]
+                            chronicle.append_log(ch, f"chapter:{rng}")
+                            save_story(latest)
     except Exception as e:
         _log_server_error("Chronicle updater", e)
-        err_msg = f"Chronicle update failed (HTTP {e.code})" if isinstance(e, urllib.error.HTTPError) else "Chronicle update failed"
-        with _chronicle_lock:
-            if _chronicle_epochs.get(story_id) == epoch:
-                _chronicle_last_error[story_id] = err_msg
+        if not is_preinit:
+            if isinstance(e, urllib.error.HTTPError):
+                err_msg = f"Chronicle update failed (HTTP {e.code})"
+            elif isinstance(e, TimeoutError):
+                err_msg = "Chronicle update timed out (90s)"
+            else:
+                err_msg = f"Chronicle update failed ({type(e).__name__})"
+            with _chronicle_lock:
+                if _chronicle_epochs.get(story_id) == epoch:
+                    _chronicle_last_error[story_id] = err_msg
     finally:
         with _chronicle_cond:
             if _chronicle_inflight.get(story_id) == epoch:
@@ -4067,7 +4629,30 @@ def _run_chronicle_update(
                 if story_id in _chronicle_deleted:
                     _chronicle_deleted.discard(story_id)
                     _chronicle_epochs.pop(story_id, None)
+                    _chronicle_pending.pop(story_id, None)
+                elif _chronicle_epochs.get(story_id) == epoch:
+                    next_queued = _chronicle_pending.pop(story_id, None)
+                    if next_queued is not None:
+                        next_epoch = _chronicle_epochs.get(story_id, 0) + 1
+                        _chronicle_epochs[story_id] = next_epoch
+                        _chronicle_inflight[story_id] = next_epoch
+                        next_queued["_epoch"] = next_epoch
             _chronicle_cond.notify_all()
+        if next_queued is not None:
+            threading.Thread(
+                target=_run_chronicle_update,
+                args=(
+                    story_id,
+                    next_queued["_epoch"],
+                    next_queued["latest_ai_text"],
+                    next_queued["recent_user_text"],
+                    next_queued["target_seg_id"],
+                    False,
+                    bool(next_queued.get("offscreen_tick_hint", False)),
+                    False,
+                ),
+                daemon=True,
+            ).start()
 
 
 def _schedule_memory_maintenance(story_id: str) -> None:

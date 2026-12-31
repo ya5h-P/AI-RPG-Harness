@@ -49,13 +49,13 @@ DEFAULT_AI_INSTRUCTIONS = (
 )
 
 THINKING_HEADROOM: dict[str, int] = {
-    "on": 2048,
-    "minimal": 512,
-    "low": 1024,
-    "medium": 2048,
-    "high": 4096,
-    "xhigh": 8192,
-    "max": 8192,
+    "on": 768,
+    "minimal": 256,
+    "low": 512,
+    "medium": 1024,
+    "high": 2048,
+    "xhigh": 4096,
+    "max": 4096,
 }
 
 _MESSAGE_FRAMING_TOKENS = 4
@@ -76,7 +76,7 @@ def compute_thinking_headroom(
     if thinking_max_tokens is not None:
         headroom = max(0, int(thinking_max_tokens))
     else:
-        headroom = max(THINKING_HEADROOM.get(eff, 2048), out_toks)
+        headroom = max(THINKING_HEADROOM.get(eff, 768), out_toks)
     if ctx_limit is not None:
         overhead = min(160, max(32, ctx_limit // 8))
         max_safe = max(0, ctx_limit - out_toks - overhead - 64)
@@ -701,6 +701,10 @@ def default_endpoint_config() -> dict[str, Any]:
         "model": os.environ.get("LLM_MODEL", "").strip(),
         "provider_type": "auto",
         "presets": [],
+        "chronicle_llm_url": os.environ.get("CHRONICLE_LLM_URL", "").strip().rstrip("/"),
+        "chronicle_api_key": os.environ.get("CHRONICLE_API_KEY", "").strip(),
+        "chronicle_model": os.environ.get("CHRONICLE_MODEL", "").strip(),
+        "chronicle_provider_type": "auto",
     }
 
 
@@ -747,12 +751,19 @@ def load_endpoint_config() -> dict[str, Any]:
     ptype = str(raw.get("provider_type") or base["provider_type"]).strip()
     if ptype not in ("auto", "llama_cpp", "openai_compat"):
         ptype = "auto"
+    ch_ptype = str(raw.get("chronicle_provider_type") or base["chronicle_provider_type"]).strip()
+    if ch_ptype not in ("auto", "llama_cpp", "openai_compat"):
+        ch_ptype = "auto"
     return {
         "llm_url": url or base["llm_url"],
         "api_key": str(raw.get("api_key") if "api_key" in raw else base["api_key"]).strip(),
         "model": str(raw.get("model") if "model" in raw else base["model"]).strip(),
         "provider_type": ptype,
         "presets": _normalize_presets(raw.get("presets")),
+        "chronicle_llm_url": str(raw.get("chronicle_llm_url") if "chronicle_llm_url" in raw else base["chronicle_llm_url"]).strip().rstrip("/"),
+        "chronicle_api_key": str(raw.get("chronicle_api_key") if "chronicle_api_key" in raw else base["chronicle_api_key"]).strip(),
+        "chronicle_model": str(raw.get("chronicle_model") if "chronicle_model" in raw else base["chronicle_model"]).strip(),
+        "chronicle_provider_type": ch_ptype,
     }
 
 
@@ -812,12 +823,32 @@ def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 presets.append(entry)
                 presets = presets[-20:]
 
+        raw_ch_url = str(cfg.get("chronicle_llm_url") if "chronicle_llm_url" in cfg else cur.get("chronicle_llm_url", "")).strip().rstrip("/")
+        ch_url = validate_llm_url(raw_ch_url) if raw_ch_url else ""
+        ch_ptype = str(cfg.get("chronicle_provider_type") or cur.get("chronicle_provider_type", "auto")).strip()
+        if ch_ptype not in ("auto", "llama_cpp", "openai_compat"):
+            ch_ptype = "auto"
+        ch_same_origin = bool(ch_url and cur.get("chronicle_llm_url") and url_origin(ch_url) == url_origin(cur["chronicle_llm_url"]))
+        if cfg.get("clear_chronicle_api_key") or not ch_url:
+            ch_api_key = ""
+        elif "chronicle_api_key" in cfg and str(cfg["chronicle_api_key"]).strip():
+            ch_api_key = str(cfg["chronicle_api_key"]).strip()
+        elif ch_same_origin:
+            ch_api_key = str(cur.get("chronicle_api_key") or "")
+        else:
+            ch_api_key = ""
+        ch_model = str(cfg["chronicle_model"]).strip() if "chronicle_model" in cfg else str(cur.get("chronicle_model") or "")
+
         saved = {
             "llm_url": url,
             "api_key": api_key,
             "model": model,
             "provider_type": ptype,
             "presets": presets,
+            "chronicle_llm_url": ch_url,
+            "chronicle_api_key": ch_api_key,
+            "chronicle_model": ch_model,
+            "chronicle_provider_type": ch_ptype,
         }
         doc = _read_settings_doc()
         doc["endpoint"] = saved
@@ -840,6 +871,11 @@ def public_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
         "provider_type": cfg.get("provider_type", "auto"),
         "has_api_key": bool(cfg.get("api_key")),
         "api_key_preview": mask(str(cfg.get("api_key") or "")),
+        "chronicle_llm_url": cfg.get("chronicle_llm_url", ""),
+        "chronicle_model": cfg.get("chronicle_model", ""),
+        "chronicle_provider_type": cfg.get("chronicle_provider_type", "auto"),
+        "chronicle_has_api_key": bool(cfg.get("chronicle_api_key")),
+        "chronicle_api_key_preview": mask(str(cfg.get("chronicle_api_key") or "")),
         "presets": [
             {
                 "id": p["id"],
@@ -2221,13 +2257,24 @@ def build_context_plan(
             ]
             t_max = story.settings.thinking_max_tokens
             if t_max is not None and int(t_max) > 0:
+                eff_t_max = int(t_max)
+            else:
+                eff_t_max = compute_thinking_headroom(
+                    out_toks,
+                    story.settings.reasoning_effort,
+                    thinking_max_tokens=None,
+                    ctx_limit=ctx_limit,
+                )
+            if eff_t_max > 0:
                 budget_lines.append(
-                    f"Thinking limit: ~{int(t_max)} tokens. Keep reasoning brief (3-5 short notes covering the next beat, continuity/NPC limits, and tone). "
-                    "Do not draft prose, count words, or rewrite lines while thinking—leave room for the response."
+                    f"Thinking limit: ~{eff_t_max} tokens. Keep reasoning concise (3–5 short bullet notes, under 120 words total) covering only: "
+                    "(1) immediate beat/reaction, (2) NPC motives & knowledge limits, (3) continuity/tone. "
+                    "Do NOT draft prose, quote planned dialogue, count words, or rewrite/polish lines while thinking—close thinking and write the story directly."
                 )
             else:
                 budget_lines.append(
-                    "Thinking limit: unlimited. Keep reasoning brief (next beat, continuity/NPC limits, and tone) without pre-drafting or rewriting prose."
+                    "Keep reasoning concise (3–5 short bullet notes, under 120 words total). "
+                    "Do NOT draft prose, quote planned dialogue, count words, or rewrite/polish lines while thinking—close thinking and write the story directly."
                 )
         else:
             budget_lines = [
@@ -2576,7 +2623,7 @@ def build_context_plan(
 
     memories_text = "\n".join(f"- {_sanitize_section_text(m['text'])}" for m in used_memories)
 
-    # Structured prompt slots (eliminates fragile .replace(..., 1) mutations on flat strings)
+    # Structured prompt slots (chronicle_static lives in tail_slots to keep Message 0 KV-cache prefix stable)
     sys_slots: dict[str, str] = {
         "instructions": used_instructions,
         "perspective": perspective_block,
@@ -2584,12 +2631,12 @@ def build_context_plan(
         "summary": used_summary,
         "world_desc": used_world_desc,
         "plot": used_plot,
-        "chronicle_static": chron_static,
     }
     tail_slots: dict[str, str] = {
         "world_lore": f"World Lore:\n{cards_text}" if cards_text else "",
         "memories": f"## Memories\n{memories_text}" if memories_text else "",
         "authors_note": f"[Author's Note: {used_authors}]" if used_authors else "",
+        "chronicle_static": chron_static,
         "chronicle_volatile": chron_volatile,
         "guide": guide_block,
         "retry": retry_block,
@@ -2612,8 +2659,6 @@ def build_context_plan(
             parts.append(f"## World Description\n{sys_slots['world_desc']}")
         if sys_slots["plot"]:
             parts.append(f"## Plot Essentials\n{sys_slots['plot']}")
-        if sys_slots["chronicle_static"]:
-            parts.append(sys_slots["chronicle_static"])
         return "\n\n".join(parts)
 
     def _build_tail_context() -> str:
@@ -2621,6 +2666,7 @@ def build_context_plan(
             tail_slots["world_lore"],
             tail_slots["memories"],
             tail_slots["authors_note"],
+            tail_slots["chronicle_static"],
             tail_slots["chronicle_volatile"],
             tail_slots["guide"],
             tail_slots["retry"],
@@ -2641,7 +2687,10 @@ def build_context_plan(
                     content = content + script_suffix_added
                 tail_ctx = _build_tail_context()
                 if tail_ctx:
-                    content = f"{tail_ctx}\n\n{content}"
+                    if t["role"] == "user" and not t.get("only_story") and not t.get("synthetic"):
+                        content = f"{content}\n\n---\n{tail_ctx}"
+                    else:
+                        content = f"{tail_ctx}\n\n{content}"
             assembled.append({"role": t["role"], "content": content})
         return assembled
 
@@ -2846,7 +2895,7 @@ def build_context_plan(
 
             # 2. Trim optional tail context blocks before ever touching the active player turn/anchor
             if _prompt_total_tokens(messages) > prompt_budget:
-                for slot_key in ("chronicle_volatile", "memories", "world_lore", "front_memory", "authors_note"):
+                for slot_key in ("chronicle_static", "chronicle_volatile", "memories", "world_lore", "front_memory", "authors_note"):
                     excess = _prompt_total_tokens(messages) - prompt_budget
                     if excess <= 0:
                         break
@@ -2856,7 +2905,10 @@ def build_context_plan(
                     cur_toks = estimate_tokens(val)
                     if cur_toks <= excess + 2:
                         tail_slots[slot_key] = ""
-                        if slot_key == "chronicle_volatile":
+                        if slot_key == "chronicle_static":
+                            chron_static = ""
+                            chronicle_trimmed = True
+                        elif slot_key == "chronicle_volatile":
                             chron_volatile = ""
                             chronicle_trimmed = True
                         elif slot_key == "world_lore":
@@ -2875,7 +2927,10 @@ def build_context_plan(
                     else:
                         new_val = _trim_to_token_budget(val, cur_toks - excess - 2)
                         tail_slots[slot_key] = new_val
-                        if slot_key == "chronicle_volatile":
+                        if slot_key == "chronicle_static":
+                            chron_static = new_val
+                            chronicle_trimmed = True
+                        elif slot_key == "chronicle_volatile":
                             chron_volatile = new_val
                             chronicle_trimmed = True
                         elif slot_key == "front_memory":
@@ -2884,7 +2939,7 @@ def build_context_plan(
 
             # 3. Trim optional system slots if still over budget (preserving AI Instructions floor)
             if _prompt_total_tokens(messages) > prompt_budget:
-                for slot_key in ("chronicle_static", "summary", "world_desc", "plot"):
+                for slot_key in ("summary", "world_desc", "plot"):
                     excess = _prompt_total_tokens(messages) - prompt_budget
                     if excess <= 0:
                         break
@@ -2894,10 +2949,7 @@ def build_context_plan(
                     cur_toks = estimate_tokens(val)
                     if cur_toks <= excess + 2:
                         sys_slots[slot_key] = ""
-                        if slot_key == "chronicle_static":
-                            chron_static = ""
-                            chronicle_trimmed = True
-                        elif slot_key == "summary":
+                        if slot_key == "summary":
                             used_summary = ""
                         elif slot_key == "world_desc":
                             used_world_desc = ""
@@ -2906,10 +2958,7 @@ def build_context_plan(
                     else:
                         new_val = _trim_to_token_budget(val, cur_toks - excess - 2)
                         sys_slots[slot_key] = new_val
-                        if slot_key == "chronicle_static":
-                            chron_static = new_val
-                            chronicle_trimmed = True
-                        elif slot_key == "summary":
+                        if slot_key == "summary":
                             used_summary = new_val
                         elif slot_key == "world_desc":
                             used_world_desc = new_val

@@ -2574,7 +2574,11 @@ class TestServerAPI(_IsolatedStateMixin):
                 self.assertEqual(len(captured_payloads), 1)
                 self.assertEqual(captured_payloads[0]["reasoning_effort"], "low")
                 self.assertTrue(captured_payloads[0]["cache_prompt"])
-                self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+                self.assertGreater(captured_payloads[0]["reasoning_budget_tokens"], 0)
+                self.assertEqual(
+                    captured_payloads[0]["reasoning_budget_tokens"],
+                    captured_payloads[0]["max_tokens"] - 320,
+                )
                 self.assertGreater(captured_payloads[0]["max_tokens"], 320)
             finally:
                 server._detected_llama_urls.discard(mock_url)
@@ -2735,7 +2739,11 @@ class TestServerAPI(_IsolatedStateMixin):
                 self.assertTrue(captured_payloads[0]["cache_prompt"])
                 self.assertTrue(captured_payloads[0]["chat_template_kwargs"]["enable_thinking"])
                 self.assertEqual(captured_payloads[0]["reasoning_effort"], "medium")
-                self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+                self.assertGreater(captured_payloads[0]["reasoning_budget_tokens"], 0)
+                self.assertEqual(
+                    captured_payloads[0]["reasoning_budget_tokens"],
+                    captured_payloads[0]["max_tokens"] - 6,
+                )
                 self.assertGreater(captured_payloads[0]["max_tokens"], 6)
 
                 self.assertIn("event: reasoning", raw_sse)
@@ -2782,7 +2790,11 @@ class TestServerAPI(_IsolatedStateMixin):
                 with urllib.request.urlopen(req3, timeout=5) as resp3:
                     resp3.read()
                 self.assertEqual(len(captured_payloads), 1)
-                self.assertEqual(captured_payloads[0]["reasoning_budget_tokens"], -1)
+                self.assertGreater(captured_payloads[0]["reasoning_budget_tokens"], 0)
+                self.assertEqual(
+                    captured_payloads[0]["reasoning_budget_tokens"],
+                    captured_payloads[0]["max_tokens"] - 12,
+                )
                 self.assertGreater(captured_payloads[0]["max_tokens"], 12)
 
                 # Multi-char (>16 chars) chunk exercises len//4 token counting + persisted segment
@@ -4738,7 +4750,8 @@ class QuickWinsTests(_IsolatedStateMixin):
 
         story.settings.thinking_max_tokens = None
         plan_unlim = harness.build_context_plan(story, thinking_active=True)
-        self.assertIn("Thinking limit: unlimited.", plan_unlim["messages"][0]["content"])
+        self.assertIn("Thinking limit: ~1024 tokens.", plan_unlim["messages"][0]["content"])
+        self.assertNotIn("unlimited", plan_unlim["messages"][0]["content"].lower())
 
         plan_off = harness.build_context_plan(story, thinking_active=False)
         self.assertNotIn("Thinking limit:", plan_off["messages"][0]["content"])
@@ -5449,19 +5462,6 @@ class TestMediumBatch3(_IsolatedStateMixin):
             harness.apply_placeholders("Hi ${a} ${b} ${c}", {"a": None, "b": "", "c": "Aria"}),
             "Hi ${a} ${b} Aria",
         )
-        raw = {
-            "adventure": {
-                "title": "Echoes",
-                "description": "A tale of ${hero}.",
-                "characterName": "Kael",
-                "storyCards": [
-                    {
-                        "title": "Companion",
-                        "keys": "ally",
-                        "entry": "Loyal to ${hero}.",
-                        "description": "Notes for ${hero}.",
-                        "type": "character",
-                    }
         # Nested inside-out template resolution (AI Dungeon live-card pattern)
         surname_q = "Card|Surname:_|Name:_"
         name_q = f"Card|Surname:${{{surname_q}}}|Name:_"
@@ -5478,6 +5478,19 @@ class TestMediumBatch3(_IsolatedStateMixin):
             harness.apply_placeholders("${x}", {"x": "${y}", "y": "${x}"}),
             ("${x}", "${y}"),
         )
+        raw = {
+            "adventure": {
+                "title": "Echoes",
+                "description": "A tale of ${hero}.",
+                "characterName": "Kael",
+                "storyCards": [
+                    {
+                        "title": "Companion",
+                        "keys": "ally",
+                        "entry": "Loyal to ${hero}.",
+                        "description": "Notes for ${hero}.",
+                        "type": "character",
+                    }
                 ],
             },
             "scenario": {

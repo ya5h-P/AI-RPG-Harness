@@ -309,8 +309,11 @@ class TestChronicleCore(unittest.TestCase):
             },
         )
         plan = harness.build_context_plan(st)
-        self.assertIn("Established Facts", plan["messages"][0]["content"])
-        self.assertIn("Timeline", plan["messages"][0]["content"])
+        # Chronicle facts & timeline stay out of Message 0 (system) for KV-cache prefix stability
+        self.assertNotIn("Established Facts", plan["messages"][0]["content"])
+        self.assertNotIn("Timeline", plan["messages"][0]["content"])
+        self.assertIn("Established Facts", plan["messages"][-1]["content"])
+        self.assertIn("Timeline", plan["messages"][-1]["content"])
         self.assertIn("Chronicle Scene", plan["messages"][-1]["content"])
         section_keys = {s["key"] for s in plan["sections"]}
         self.assertIn("chronicle_static", section_keys)
@@ -592,7 +595,7 @@ class TestChronicleCore(unittest.TestCase):
         later_user = next(m["content"] for m in later_msgs if m["role"] == "user")
         self.assertNotIn("Mara owns the Red Lantern tavern", later_user)
         self.assertNotIn("Alex's older sister", later_user)
-        self.assertIn('"title": "Mara"', later_user)
+        self.assertIn('"Mara" (Character)', later_user)
 
     def test_prompt_limits_scale_with_budget_and_keep_newest_knowledge(self) -> None:
         st = self._make_story(name="Alex", opening="Opening.")
@@ -620,10 +623,18 @@ class TestChronicleCore(unittest.TestCase):
         self.assertNotIn("Mem 0", small["volatile_tail"])
 
         large = chronicle.build_prompt_blocks(st, prompt_budget=32768)
-        self.assertIn("Know 0", large["volatile_tail"])
-        self.assertIn("Unknown 0", large["volatile_tail"])
-        self.assertIn("Event 0", large["static_prefix"])
-        self.assertIn("Mem 0", large["volatile_tail"])
+        self.assertIn("Know 11", large["volatile_tail"])
+        self.assertIn("Know 4", large["volatile_tail"])
+        self.assertNotIn("Know 3;", large["volatile_tail"])
+        self.assertIn("Unknown 11", large["volatile_tail"])
+        self.assertIn("Unknown 4", large["volatile_tail"])
+        self.assertNotIn("Unknown 3;", large["volatile_tail"])
+        self.assertIn("Event 39", large["static_prefix"])
+        self.assertIn("Event 32", large["static_prefix"])
+        self.assertNotIn("Event 31]", large["static_prefix"])
+        self.assertIn("Mem 11", large["volatile_tail"])
+        self.assertIn("Mem 6", large["volatile_tail"])
+        self.assertNotIn("Mem 5 /", large["volatile_tail"])
 
     def test_manual_obligations_preserved_across_rewind(self) -> None:
         st = self._make_story(name="Alex", opening="Morning.")
@@ -789,11 +800,17 @@ class TestChronicleCore(unittest.TestCase):
         }
         msgs = chronicle.build_updater_messages(st, ch, "MentionedNPC waves from across the street.")
         user_msg = msgs[1]["content"]
-        tracked_line = next(line for line in user_msg.splitlines() if line.startswith("Tracked NPCs: "))
-        tracked_json = json.loads(tracked_line.split("Tracked NPCs: ", 1)[1])
-        self.assertLessEqual(len(tracked_json), chronicle._MAX_CHARACTERS_IN_UPDATER)
-        self.assertIn("PresentNPC", tracked_json)
-        self.assertIn("MentionedNPC", tracked_json)
+        lines = user_msg.splitlines()
+        start_i = lines.index("Tracked NPCs:") + 1
+        tracked_lines = []
+        for ln in lines[start_i:]:
+            if not ln.startswith("- "):
+                break
+            tracked_lines.append(ln)
+        self.assertLessEqual(len(tracked_lines), chronicle._MAX_CHARACTERS_IN_UPDATER)
+        tracked_blob = "\n".join(tracked_lines)
+        self.assertIn("PresentNPC", tracked_blob)
+        self.assertIn("MentionedNPC", tracked_blob)
         self.assertIn("Other tracked NPCs (names only):", user_msg)
 
         chronicle.apply_updater_delta(st, {"time": {"delta_minutes": 5}})
@@ -1096,6 +1113,96 @@ class TestChronicleCore(unittest.TestCase):
         self.assertEqual(priv["characters"][0]["offscreen_status"], "Hiding in cellar")
         self.assertEqual(priv["characters"][0]["knows"], ["Secret A"])
 
+    def test_long_story_continuity_hygiene(self) -> None:
+        st = self._make_story(name="Freya", opening="Rain falls.")
+        st.story_cards.append(harness.StoryCard(id="c_al", title="Alessandra", entry="Boss.", keys="Alessandra"))
+        ch = chronicle.ensure_chronicle_state(st)
+        ch["initialized"] = True
+        ch["clock"].update({"day": 2, "minutes": 554, "location": "Chambers"})
+        ch["characters"]["al"] = {
+            "name": "Alessandra",
+            "card_id": "c_al",
+            "location": "Chambers",
+            "offscreen_status": "offscreen",
+            "last_seen_day": 2,
+            "last_seen_minutes": 544,
+            "present": False,
+            "memories": ["[D2 09:00] Freya surrendered verbally in the chambers."],
+            "core_memories": [],
+            "knows": [],
+            "does_not_know": [],
+        }
+        ch["card_memories"]["c_al"] = {
+            "memory": "[D2 09:00] Freya surrendered verbally in the chambers. [D1 21:00] Hired Freya as a live-in maid."
+        }
+        blocks = chronicle.build_prompt_blocks(st, triggered_card_ids={"c_al"}, prompt_budget=32768)
+        self.assertIn("**Alessandra**", blocks["volatile_tail"])
+        self.assertNotIn("## Elsewhere / Offscreen", blocks["volatile_tail"])
+        self.assertIn("Hired Freya as a live-in maid.", blocks["volatile_tail"])
+        self.assertEqual(blocks["volatile_tail"].count("Freya surrendered verbally in the chambers."), 1)
+        self.assertLessEqual(chronicle._compute_prompt_limits(32768)["card_memories"], 10)
+
+        ch["timeline"] = [
+            {"day": 2, "minutes": 590, "stamp": "D2 09:50", "location": "Quarters", "summary": "Later beat."},
+            {"day": 2, "minutes": 294, "stamp": "D2 04:54", "location": "Quarters", "summary": "Sleeps."},
+        ]
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"delta_minutes": 0},
+                "timeline_entry": "Navigates dark corridors.",
+                "obligations_upsert": [
+                    {"id": "drills", "title": "Morning Drills", "kind": "duty", "due_day": 2, "due_minutes": 300, "due_label": "09:00"}
+                ],
+                "characters": [{"op": "upsert", "name": "Alessandra", "present": True}],
+            },
+        )
+        self.assertEqual([e["stamp"] for e in ch["timeline"]], ["D2 04:54", "D2 09:14", "D2 09:50"])
+        self.assertEqual(ch["obligations"][0]["due_label"], "")
+        self.assertEqual(ch["characters"]["al"]["offscreen_status"], "")
+
+        # Opening explicit clock overrides HHMM-concatenated updater mistake (12:43 AM -> 43, not 1243)
+        st2 = self._make_story(name="Freya", opening="New York — 12:43 AM.\n\nRain hammers the window.")
+        ch2 = chronicle.ensure_chronicle_state(st2)
+        chronicle.apply_updater_delta(
+            st2,
+            {
+                "time": {"set_day": 1, "set_minutes": 1243, "delta_minutes": 1},
+                "threads_upsert": [{"id": "T1", "title": "Debt Collection", "progress": 6, "max": 6, "status": "active"}],
+            },
+        )
+        self.assertEqual(ch2["clock"]["minutes"], 44)
+        self.assertEqual(ch2["threads"][0]["status"], "triggered")
+
+        # Same-timestamp Card Memory entry skipped even when worded differently
+        st2.story_cards.append(harness.StoryCard(id="c_a", title="Alessandra", entry="Boss.", keys="Alessandra"))
+        ch2["initialized"] = True
+        ch2["characters"]["a"] = {
+            "name": "Alessandra",
+            "card_id": "c_a",
+            "present": True,
+            "memories": ["[D1 21:17] Freya responded with audacity and jest."],
+            "core_memories": [],
+            "knows": [],
+            "does_not_know": [],
+        }
+        ch2["card_memories"]["c_a"] = {
+            "memory": "[D1 21:17] Freya joked about being a pet and calling her master. [D1 21:00] Signed the deal."
+        }
+        b2 = chronicle.build_prompt_blocks(st2, triggered_card_ids={"c_a"}, prompt_budget=32768)
+        self.assertNotIn("joked about being a pet", b2["volatile_tail"])
+        self.assertIn("Signed the deal.", b2["volatile_tail"])
+
+        # Player turn comes first, followed by divider + tail context (no poisoned Reference-Only header)
+        st2.segments.append(harness.Segment(id="ai1", kind="ai", text="Alessandra watches you silently."))
+        st2.segments.append(harness.Segment(id="p1", kind="say", text='You say, "Fine."'))
+        plan = harness.build_context_plan(st2)
+        last_user = plan["messages"][-1]["content"]
+        self.assertTrue(last_user.startswith('> You say, "Fine."'))
+        self.assertIn("\n\n---\n", last_user)
+        self.assertNotIn("[Scene Context — Reference Only]", last_user)
+        self.assertNotIn("[Latest Turn]", last_user)
+
 
 class TestChronicleServerIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -1152,16 +1259,26 @@ class TestChronicleServerIntegration(unittest.TestCase):
         )
         harness.save_story(st)
 
-        # Simulate background update running -> generate must return 409 with exact message
+        # Simulate background update running -> -np 1 must return 409, -np >= 2 allows concurrent slot 0
         with server._chronicle_lock:
             server._chronicle_inflight[st.id] = 999
         try:
-            code, err = self._req("POST", f"/api/stories/{st.id}/generate", {"mode": "do", "text": "look around"})
-            self.assertEqual(code, 409)
-            self.assertEqual(err.get("error"), "Background generation is running, please wait")
+            with patch.object(server, "_probe_llama_slot_count", return_value=1):
+                code, err = self._req("POST", f"/api/stories/{st.id}/generate", {"mode": "do", "text": "look around"})
+                self.assertEqual(code, 409)
+                self.assertEqual(err.get("error"), "Background generation is running, please wait")
             code2, info = self._req("GET", f"/api/stories/{st.id}")
             self.assertEqual(code2, 200)
             self.assertTrue(info["chronicle_updating"])
+            with (
+                patch.object(server, "_is_llama_cpp", return_value=True),
+                patch.object(server, "_probe_llama_slot_count", return_value=2),
+            ):
+                job, conflict = server._reserve_generation_job_for_stream(st.id)
+                self.assertIsNotNone(job)
+                self.assertEqual(conflict, "")
+                with server._generation_jobs_lock:
+                    server._generation_jobs.pop(st.id, None)
         finally:
             with server._chronicle_cond:
                 server._chronicle_inflight.pop(st.id, None)
@@ -1450,7 +1567,10 @@ class TestChronicleServerIntegration(unittest.TestCase):
         epoch = server._bump_chronicle_epoch(st.id)
         with server._chronicle_lock:
             server._chronicle_inflight[st.id] = epoch
-        with patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_oneshot_prefill):
+        with (
+            patch.object(server, "_should_use_json_schema", return_value=False),
+            patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_oneshot_prefill),
+        ):
             server._run_chronicle_update(st.id, epoch, "Opening.")
 
         self.assertEqual(len(calls), 1)
@@ -1470,7 +1590,10 @@ class TestChronicleServerIntegration(unittest.TestCase):
         epoch2 = server._bump_chronicle_epoch(st.id)
         with server._chronicle_lock:
             server._chronicle_inflight[st.id] = epoch2
-        with patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_oneshot_400):
+        with (
+            patch.object(server, "_should_use_json_schema", return_value=False),
+            patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_oneshot_400),
+        ):
             server._run_chronicle_update(st.id, epoch2, "Opening.")
 
         self.assertEqual(len(calls), 2)
@@ -1509,7 +1632,7 @@ class TestChronicleServerIntegration(unittest.TestCase):
         self.assertNotIn("Distant harbor town.", user_msg)
         self.assertNotIn("Offscreen mercenary.", user_msg)
         self.assertNotIn("Offscreen headmistress.", user_msg)
-        self.assertIn('"title": "Bellhaven"', user_msg)
+        self.assertIn('"Bellhaven" (Location)', user_msg)
         self.assertNotIn('"facts_remove"', user_msg)
         self.assertNotIn('"card_memory_adds"', user_msg)
         self.assertNotIn('"timeline_entry"', user_msg)
@@ -1526,6 +1649,306 @@ class TestChronicleServerIntegration(unittest.TestCase):
             server._run_chronicle_update(st.id, epoch, "Rain taps against the inn window.")
         reloaded = harness.load_story(st.id)
         self.assertTrue(chronicle.ensure_chronicle_state(reloaded)["opening_banned"])
+
+    def test_v2_partial_json_repair_and_exact_diagnostics(self) -> None:
+        # Truncated inside string value
+        raw1 = '{"time":{"delta_minutes":5},"characters":[{"name":"Elena","mood":"wa'
+        obj1, info1 = chronicle.parse_json_object_with_info(raw1)
+        self.assertIsNotNone(obj1)
+        self.assertTrue(info1["repaired"])
+        self.assertEqual(info1["repair_kind"], "truncated")
+        self.assertEqual(obj1["time"]["delta_minutes"], 5)
+        self.assertEqual(obj1["characters"][0]["name"], "Elena")
+
+        # Truncated dangling key & partial literal
+        raw2 = '{"time":{"delta_minutes":10},"characters":[{"name":"Elena","present":tr'
+        obj2, info2 = chronicle.parse_json_object_with_info(raw2)
+        self.assertIsNotNone(obj2)
+        self.assertTrue(info2["repaired"])
+        self.assertEqual(obj2["characters"][0]["name"], "Elena")
+
+        # Line comment & raw newline inside string
+        raw3 = '// header\n{"time":{"delta_minutes":3,"reason":"short\nchat"},}'
+        obj3, info3 = chronicle.parse_json_object_with_info(raw3)
+        self.assertIsNotNone(obj3)
+        self.assertTrue(info3["repaired"])
+        self.assertEqual(obj3["time"]["delta_minutes"], 3)
+
+        # Exact error formatting for reasoning-only empty output vs token cap vs malformed
+        err_reas = server._format_chronicle_parse_error(
+            {"raw_len": 0, "reasoning_tokens": 412}, {"error": "empty output"}, 1100
+        )
+        self.assertIn("412 tokens in reasoning", err_reas)
+        err_cap = server._format_chronicle_parse_error(
+            {"raw_len": 40, "finish_reason": "length", "completion_tokens": 1100}, {"error": "EOF"}, 1100
+        )
+        self.assertIn("1100/1100", err_cap)
+
+    def test_v2_three_tier_presence_and_sanity_guardrails(self) -> None:
+        st = harness.Story(
+            id="ch_v2_guardrails",
+            title="Guardrails",
+            character_name="Alex",
+            segments=[
+                harness.Segment(id="o1", kind="opening", text="You chat with Mara at the Inn."),
+                harness.Segment(id="a1", kind="ai", text="You wonder what Captain Voss is planning tonight."),
+            ],
+            attached_scripts=[{"script_id": chronicle.NATIVE_CHRONICLE_ID, "enabled": True}],
+        )
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"set_day": 1, "set_minutes": 600, "location": "Red Lantern Inn"},
+                "player": {"carrying": ["brass key", "lantern"]},
+                "characters": [
+                    {
+                        "name": "Mara",
+                        "role": "Innkeeper",
+                        "voice": "Warm and brisk",
+                        "mood": "Cheerful",
+                        "thought": "Needs to restock cider.",
+                        "secret": "Hiding a forged pass under the counter.",
+                        "stance": "warm",
+                        "trend": "warming",
+                        "links": ["Voss: wary of"],
+                        "knows_add": ["Alex arrived yesterday", "False rumor"],
+                        "present": True,
+                    },
+                    {
+                        "name": "Captain Voss",
+                        "role": "Watch Captain",
+                        "mood": "Stern",
+                        "thought": "Secretly plans a raid at midnight.",
+                        "location": "North Gate",
+                        "present": False,
+                    },
+                ],
+            },
+        )
+        blocks = chronicle.build_prompt_blocks(st)
+        tail = blocks["volatile_tail"]
+        # Mentioned offscreen NPC must NOT be promoted into Active Characters or leak private thought
+        self.assertIn("## Mentioned (NOT Present)", tail)
+        self.assertIn("[OFFSCREEN — do not teleport into scene]", tail)
+        self.assertNotIn("Secretly plans a raid at midnight.", tail)
+        self.assertIn("[warm/warming]", tail)
+        self.assertIn("Links: Voss: wary of", tail)
+        self.assertIn("Hiding a forged pass", tail)
+
+        # Spoilers hidden in UI summary hides secret too
+        pub = chronicle.build_chronicle_summary(st, include_spoilers=False)
+        mara_pub = next(c for c in pub["characters"] if c["name"] == "Mara")
+        self.assertEqual(mara_pub["secret"], "")
+        self.assertTrue(mara_pub["secret_hidden"])
+
+        # carrying_add / carrying_remove preserves prior items; knows_remove deletes outdated belief;
+        # location change auto-offscreens unmentioned NPCs; bogus time jump clamped on short dialogue
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"delta_minutes": 240, "location": "Town Square"},
+                "player": {"carrying_add": ["sealed letter"], "carrying_remove": ["lantern"]},
+                "characters": [{"name": "Mara", "knows_remove": ["False rumor"]}],
+            },
+            latest_ai_text="You step outside into the crisp breeze and tuck the sealed letter into your coat.",
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        self.assertEqual(ch["player"]["carrying"], ["brass key", "sealed letter"])
+        self.assertEqual(ch["clock"]["minutes"], 630)  # clamped from +240m to +30m
+        mara = ch["characters"]["mara"]
+        self.assertFalse(mara["present"])
+        self.assertEqual(mara["location"], "Red Lantern Inn")
+        self.assertNotIn("False rumor", mara["knows"])
+
+    def test_v2_temporal_facts_threads_card_dedup_and_echo_slop(self) -> None:
+        st = harness.Story(
+            id="ch_v2_world",
+            title="Living World",
+            character_name="Alex",
+            segments=[
+                harness.Segment(id="a1", kind="ai", text="She pauses as a shiver runs down your spine."),
+                harness.Segment(id="a2", kind="ai", text="She glances toward the alley with a breath you didn't know you were holding."),
+                harness.Segment(id="a3", kind="ai", text="She steps back from the lantern glow."),
+            ],
+            story_cards=[
+                harness.StoryCard(id="card_elena", title="Elena", card_type="Character", keys="Elena", entry="Elena is a sharp smuggler."),
+            ],
+            attached_scripts=[{"script_id": chronicle.NATIVE_CHRONICLE_ID, "enabled": True}],
+        )
+        ch = chronicle.ensure_chronicle_state(st)
+        ch["config"]["slop_guard"] = True
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"set_day": 1, "set_minutes": 600, "location": "Alley"},
+                "characters": [{"name": "Elena", "role": "Smuggler", "voice": "Clipped", "mood": "Alert", "present": True}],
+                "facts_add": ["The east gate is locked.", "Mayor holds the seal."],
+                "threads_upsert": [{"title": "Guard Investigation", "progress": 2, "max": 4, "trigger_note": "Warrant issued"}],
+            },
+        )
+        # Card dedup: when card_elena is triggered, static role/voice omitted from volatile_tail
+        blocks_trig = chronicle.build_prompt_blocks(st, triggered_card_ids={"card_elena"})
+        self.assertIn("**Elena**", blocks_trig["volatile_tail"])
+        self.assertNotIn("Voice: Clipped", blocks_trig["volatile_tail"])
+        self.assertIn("Guard Investigation [2/4]", blocks_trig["volatile_tail"])
+        self.assertIn("[F1] The east gate is locked.", blocks_trig["static_prefix"])
+
+        # Pin F2, supersede F1, try removing pinned F2 (must survive)
+        chronicle.apply_manual_override(st, {"fact_pin": {"id": "F2", "pinned": True}})
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "facts_supersede": [{"id": "F1", "text": "The east gate was blasted open."}],
+                "facts_remove": ["F2"],
+                "threads_upsert": [{"id": "T1", "delta": 2}],
+                "characters": [{"op": "rename", "old_name": "Elena", "name": "Elena Vance"}],
+            },
+        )
+        self.assertIn("The east gate was blasted open.", ch["facts"])
+        self.assertNotIn("The east gate is locked.", ch["facts"])
+        self.assertIn("Mayor holds the seal.", ch["facts"])
+        self.assertEqual(ch["threads"][0]["status"], "triggered")
+        # Rename synced Story Card keys
+        self.assertIn("Elena Vance", st.story_cards[0].keys)
+        # Echo guard detected repeated opener ("she") and slop cliché
+        self.assertTrue(any("she" in e.lower() or "shiver" in e.lower() or "breath" in e.lower() for e in ch["last_echoes"]))
+
+        # Auto-Card KEYS:/ENTRY: parser + Chronicle dossier seeding
+        gen_msgs = chronicle.build_card_generation_messages(st, ch, "Elena Vance", "Character")
+        self.assertIn("Chronicle dossier:", gen_msgs[1]["content"])
+        keys_str, entry_str = chronicle.parse_card_generation_output(
+            "KEYS: Elena Vance, Elena, The Smuggler\nENTRY: Elena Vance runs contraband through the east gate.",
+            "Elena Vance",
+        )
+        self.assertIn("Elena Vance", keys_str)
+        self.assertIn("The Smuggler", keys_str)
+        self.assertEqual(entry_str, "Elena Vance runs contraband through the east gate.")
+
+        # Next morning manual override jumps cleanly to Day 2 08:00
+        chronicle.apply_manual_override(st, {"next_morning": True})
+        self.assertEqual(ch["clock"]["day"], 2)
+        self.assertEqual(ch["clock"]["minutes"], 480)
+
+    def test_v2_catchup_queue_slot_pinning_schema_tiering_and_granular_epoch(self) -> None:
+        st = harness.Story(
+            id="ch_v2_server",
+            title="Server V2",
+            character_name="Alex",
+            segments=[
+                harness.Segment(id="o1", kind="opening", text="Rain falls over the harbor."),
+                harness.Segment(id="a1", kind="ai", text="First turn at the docks."),
+                harness.Segment(id="a2", kind="ai", text="Second turn entering the warehouse."),
+            ],
+            attached_scripts=[{"script_id": chronicle.NATIVE_CHRONICLE_ID, "enabled": True}],
+        )
+        chronicle.apply_updater_delta(st, {"time": {"set_day": 1, "set_minutes": 600}}, target_seg_id="o1")
+        harness.save_story(st)
+
+        # Granular epoch guard: toggling show_thoughts_in_ui does NOT bump epoch; editing clock DOES
+        ep_before = server._get_chronicle_epoch(st.id)
+        code, _ = self._req("PATCH", f"/api/stories/{st.id}/chronicle", {"config": {"show_thoughts_in_ui": True}})
+        self.assertEqual(code, 200)
+        self.assertEqual(server._get_chronicle_epoch(st.id), ep_before)
+        code2, _ = self._req("PATCH", f"/api/stories/{st.id}/chronicle", {"advance_minutes": 15})
+        self.assertEqual(code2, 200)
+        self.assertGreater(server._get_chronicle_epoch(st.id), ep_before)
+
+        # Slot pinning payload: id_slot omitted when None (-np 1), included when >=0 (-np 2)
+        cfg_llama = {"llm_url": "http://127.0.0.1:8080", "api_key": "", "model": "gemma4", "provider_type": "llama_cpp"}
+        p_np1 = server._build_chat_payload(cfg_llama, [{"role": "user", "content": "hi"}], stream=False)
+        self.assertNotIn("id_slot", p_np1)
+        p_np2 = server._build_chat_payload(cfg_llama, [{"role": "user", "content": "hi"}], stream=False, id_slot=1)
+        self.assertEqual(p_np2["id_slot"], 1)
+
+        # Schema tiering: Gemma uses Tier 1 json_schema (no assistant prefill); Inkling uses Tier 2
+        self.assertTrue(server._should_use_json_schema(cfg_llama, "gemma-4-26b"))
+        self.assertFalse(server._should_use_json_schema(cfg_llama, "Inkling-2-Mini-Q4"))
+
+        # Turn catch-up queue: scheduling while inflight queues instead of dropping
+        gate = threading.Event()
+        seen_calls: list[str] = []
+
+        def fake_oneshot_queue(messages, **kwargs):
+            seen_calls.append(messages[1]["content"])
+            if len(seen_calls) == 1:
+                gate.wait(timeout=3.0)
+                return '{"time":{"delta_minutes":5}}'
+            return '{"time":{"delta_minutes":7}}'
+
+        with (
+            patch.object(server, "_should_use_json_schema", return_value=False),
+            patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_oneshot_queue),
+        ):
+            ok1 = server._schedule_chronicle_update(st.id, "First turn at the docks.", "", target_seg_id="a1")
+            self.assertTrue(ok1)
+            ok2 = server._schedule_chronicle_update(st.id, "Second turn entering the warehouse.", "", target_seg_id="a2")
+            self.assertTrue(ok2)
+            gate.set()
+            self.assertTrue(server._wait_chronicle_idle(st.id, timeout=5.0))
+        self.assertEqual(len(seen_calls), 2)
+        reloaded = harness.load_story(st.id)
+        self.assertEqual(chronicle.ensure_chronicle_state(reloaded)["clock"]["minutes"], 615 + 5 + 7)
+        self.assertEqual(chronicle.ensure_chronicle_state(reloaded)["last_tracked_seg_id"], "a2")
+
+        # Auxiliary Chronicle endpoint routing & public masking
+        saved_ep = harness.save_endpoint_config({
+            "llm_url": "http://127.0.0.1:8080",
+            "chronicle_llm_url": "http://127.0.0.1:8081",
+            "chronicle_model": "qwen-4b",
+            "chronicle_api_key": "sk-secret-1234567890",
+        })
+        pub_ep = harness.public_endpoint_config(saved_ep)
+        self.assertEqual(pub_ep["chronicle_llm_url"], "http://127.0.0.1:8081")
+        self.assertEqual(pub_ep["chronicle_model"], "qwen-4b")
+        self.assertTrue(pub_ep["chronicle_has_api_key"])
+        self.assertNotIn("secret", pub_ep["chronicle_api_key_preview"])
+
+        # Tier 1 json_schema 400 fallback caches False and recovers via Tier 2 prefill
+        server._clear_llm_caches()
+        tier_calls: list[dict] = []
+
+        def fake_tier1_400(messages, **kwargs):
+            tier_calls.append(kwargs)
+            if kwargs.get("response_format"):
+                raise urllib.error.HTTPError("http://127.0.0.1:18080/v1/chat/completions", 400, "Bad Request", {}, None)
+            return '"time":{"delta_minutes":4}}'
+
+        ep_t1 = server._bump_chronicle_epoch(st.id)
+        with server._chronicle_lock:
+            server._chronicle_inflight[st.id] = ep_t1
+        with (
+            patch.object(server, "_should_use_json_schema", return_value=True),
+            patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_tier1_400),
+        ):
+            server._run_chronicle_update(st.id, ep_t1, "Second turn entering the warehouse.")
+        self.assertEqual(len(tier_calls), 2)
+        self.assertIn("response_format", tier_calls[0])
+        self.assertNotIn("response_format", tier_calls[1])
+        self.assertIsNone(server._chronicle_last_error.get(st.id))
+
+        # Adaptive emergency retry when truncated & unrepairable
+        em_calls: list[int] = []
+
+        def fake_truncated_then_emergency(messages, **kwargs):
+            em_calls.append(kwargs.get("max_tokens", 0))
+            if len(em_calls) == 1:
+                if isinstance(kwargs.get("meta_out"), dict):
+                    kwargs["meta_out"]["finish_reason"] = "length"
+                    kwargs["meta_out"]["completion_tokens"] = 1100
+                return "not even close to json"
+            return '"time":{"delta_minutes":6}}'
+
+        ep_em = server._bump_chronicle_epoch(st.id)
+        with server._chronicle_lock:
+            server._chronicle_inflight[st.id] = ep_em
+        with (
+            patch.object(server, "_should_use_json_schema", return_value=False),
+            patch.object(server, "_call_llm_messages_oneshot", side_effect=fake_truncated_then_emergency),
+        ):
+            server._run_chronicle_update(st.id, ep_em, "Second turn entering the warehouse.")
+        self.assertEqual(len(em_calls), 2)
+        self.assertEqual(em_calls[1], 700)
+        self.assertIsNone(server._chronicle_last_error.get(st.id))
 
 
 if __name__ == "__main__":
