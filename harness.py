@@ -1015,6 +1015,28 @@ class Script:
         )
 
 
+def _dedupe_story_cards(raw_cards: list[Any]) -> list[StoryCard]:
+    cards: list[StoryCard] = []
+    seen_ids: set[str] = set()
+    seen_bodies: set[tuple[str, str]] = set()
+    for c in raw_cards:
+        if not isinstance(c, dict) or c.get("deletedAt"):
+            continue
+        card = StoryCard.from_dict(c)
+        cid = str(c.get("id") or "").strip()
+        body_key = (card.keys.strip().lower(), card.entry.strip())
+        if cid and cid in seen_ids:
+            continue
+        if (body_key[0] or body_key[1]) and body_key in seen_bodies:
+            continue
+        if cid:
+            seen_ids.add(cid)
+        if body_key[0] or body_key[1]:
+            seen_bodies.add(body_key)
+        cards.append(card)
+    return cards
+
+
 def _normalize_choices_tree(items: list[Any] | None, depth: int = 0) -> list[dict[str, Any]]:
     if not isinstance(items, list) or depth > 12:
         return []
@@ -1029,11 +1051,7 @@ def _normalize_choices_tree(items: list[Any] | None, depth: int = 0) -> list[dic
         else:
             ai_inst = str(inst_obj or "").strip()
         raw_cards = ch.get("story_cards") or ch.get("storyCards") or []
-        norm_cards = [
-            asdict(StoryCard.from_dict(c))
-            for c in raw_cards
-            if isinstance(c, dict) and not c.get("deletedAt")
-        ]
+        norm_cards = [asdict(card) for card in _dedupe_story_cards(raw_cards if isinstance(raw_cards, list) else [])]
         raw_children = ch.get("choices") or ch.get("options") or []
         raw_tp = ch.get("third_person", ch.get("thirdPerson"))
         out.append({
@@ -3969,7 +3987,7 @@ def list_scenario_summaries() -> list[dict[str, Any]]:
     return items
 
 
-def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 75) -> dict[str, Any]:
+def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 120) -> dict[str, Any]:
     """Fetch full Scenario JSON from play.aidungeon.com via the Playwright helper."""
     target = str(url_or_id or "").strip()
     if not target:
@@ -4017,7 +4035,7 @@ def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 75) -> dict[str, 
     return data
 
 
-def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
+def import_aidungeon_json(raw: dict[str, Any], *, save: bool = True) -> Scenario:
     """Import an AI Dungeon export (metadata.json, Scenario GraphQL JSON, or URL capture) as a Scenario."""
     adv = raw.get("adventure") if isinstance(raw.get("adventure"), dict) else {}
     sc_obj = raw.get("scenario") if isinstance(raw.get("scenario"), dict) else {}
@@ -4102,20 +4120,11 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
         raw.get("storyCards"),
         raw.get("story_cards"),
     ]
-    cards: list[StoryCard] = []
-    seen_card_keys: set[tuple[str, str, str]] = set()
+    flat_cards: list[Any] = []
     for card_list in card_sources:
-        if not isinstance(card_list, list):
-            continue
-        for c in card_list:
-            if not isinstance(c, dict) or c.get("deletedAt"):
-                continue
-            card = StoryCard.from_dict(c)
-            sig = (str(c.get("id") or ""), card.keys, card.entry)
-            if sig in seen_card_keys:
-                continue
-            seen_card_keys.add(sig)
-            cards.append(card)
+        if isinstance(card_list, list):
+            flat_cards.extend(card_list)
+    cards = _dedupe_story_cards(flat_cards)
 
     raw_options = (
         raw.get("choices")
@@ -4164,7 +4173,7 @@ def import_aidungeon_json(raw: dict[str, Any]) -> Scenario:
         attached_scripts=attached_scripts,
         scripts_overridden=scripts_overridden,
     )
-    return save_scenario(sc)
+    return save_scenario(sc) if save else sc
 
 
 def ensure_stories_dir() -> None:
