@@ -2673,7 +2673,29 @@
     return { chain, currentOptions: level, activeChoice, effectiveChain };
   }
 
-  function extractScenarioPlaceholderKeys(sc, choiceInput = null) {
+  function applyPlaceholdersToText(text, answers) {
+    if (!text || !answers) return text || "";
+    const re = /\$\{([^{}]+)\}/g;
+    let current = String(text);
+    for (let pass = 0; pass < 12; pass += 1) {
+      const updated = current.replace(re, (match, key) => {
+        if (
+          Object.prototype.hasOwnProperty.call(answers, key) &&
+          answers[key] !== null &&
+          answers[key] !== undefined &&
+          String(answers[key]) !== ""
+        ) {
+          return String(answers[key]);
+        }
+        return match;
+      });
+      if (updated === current) break;
+      current = updated;
+    }
+    return current;
+  }
+
+  function extractScenarioPlaceholderKeys(sc, choiceInput = null, answers = null) {
     const chain = Array.isArray(choiceInput)
       ? choiceInput
       : choiceInput
@@ -2707,8 +2729,10 @@
     const seen = new Set();
     const keys = [];
     const re = /\$\{([^{}]+)\}/g;
-    for (const t of texts) {
-      if (!t) continue;
+    for (const rawText of texts) {
+      if (!rawText) continue;
+      const t = answers ? applyPlaceholdersToText(rawText, answers) : rawText;
+      re.lastIndex = 0;
       let m;
       while ((m = re.exec(t)) !== null) {
         if (!seen.has(m[1])) {
@@ -3072,13 +3096,21 @@
   function getChatSetupPlaceholderKeys(cs) {
     if (!cs) return [];
     const sc = cs.scenario;
+    const answers = cs.answers || {};
     const mcState =
       sc.scenario_type === "multiple_choice" && cs.choiceId
         ? resolveChoiceChain(sc, cs.choicePath || [], cs.choiceId)
         : null;
     const placeholderChain = mcState ? mcState.effectiveChain : [];
-    const keys = extractScenarioPlaceholderKeys(sc, placeholderChain);
-    if (sc.third_person && !sc.character_name && !keys.includes("character.name")) {
+    const keys = extractScenarioPlaceholderKeys(sc, placeholderChain, answers).filter(
+      (k) => !Object.prototype.hasOwnProperty.call(answers, k)
+    );
+    if (
+      sc.third_person &&
+      !sc.character_name &&
+      !Object.prototype.hasOwnProperty.call(answers, "character.name") &&
+      !keys.includes("character.name")
+    ) {
       keys.push("character.name");
     }
     return keys;
@@ -3100,8 +3132,8 @@
       }
     }
     const keys = getChatSetupPlaceholderKeys(cs);
-    if (cs.placeholderIndex < keys.length) {
-      const key = keys[cs.placeholderIndex];
+    if (keys.length > 0) {
+      const key = keys[0];
       const prompt = key === "character.name" ? "Enter your character's name..." : key;
       return {
         kind: "placeholder",
@@ -3391,6 +3423,7 @@
     cs.choicePath = prev.choicePath;
     cs.choiceId = prev.choiceId;
     cs.placeholderIndex = prev.placeholderIndex;
+    cs.answers = prev.answers ? { ...prev.answers } : {};
     renderChatSetupFeed();
   }
 

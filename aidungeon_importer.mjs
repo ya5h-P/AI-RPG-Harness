@@ -244,13 +244,19 @@ async function fetchOptionScenario(page, shortId, deadline = Infinity) {
   return playScenario;
 }
 
-async function hydrateOptionsTree(page, options, visited, budget, depth = 0) {
+async function hydrateOptionsTree(page, options, visited, budget, depth = 0, parentId = null) {
   if (!Array.isArray(options) || depth > 4) return [];
+  const hasParentLinks =
+    parentId !== null && options.some((o) => o && !o.deletedAt && o.parentScenarioId !== undefined);
+  const directOptions = hasParentLinks
+    ? options.filter((o) => o && !o.deletedAt && String(o.parentScenarioId || "") === String(parentId))
+    : options;
   const out = [];
-  for (const opt of options.slice(0, 15)) {
+  for (const opt of directOptions.slice(0, 15)) {
     if (!opt || opt.deletedAt) continue;
     const optShortId = String(opt.shortId || "").trim();
     if (!SHORT_ID_RE.test(optShortId)) continue;
+    if (parentId !== null && String(opt.id || "") === String(parentId)) continue;
     if (visited.has(optShortId) || budget.count >= budget.max || (budget.deadline && Date.now() >= budget.deadline)) {
       out.push({
         id: String(opt.id || optShortId),
@@ -268,8 +274,9 @@ async function hydrateOptionsTree(page, options, visited, budget, depth = 0) {
     }
     const optState = optPlay?.state || {};
     const subOpts = Array.isArray(optPlay?.options) ? optPlay.options : [];
+    const childParentId = optPlay?.id ?? opt.id ?? null;
     const childChoices = subOpts.length
-      ? await hydrateOptionsTree(page, subOpts, visited, budget, depth + 1)
+      ? await hydrateOptionsTree(page, subOpts, visited, budget, depth + 1, childParentId)
       : [];
     const cards = [
       ...(Array.isArray(optPlay?.inheritedStoryCards) ? optPlay.inheritedStoryCards : []),
@@ -361,8 +368,9 @@ async function main() {
       page,
       options,
       new Set([shortId]),
-      { count: 0, max: 30, deadline },
-      0
+      { count: 0, max: 50, deadline },
+      0,
+      base.id ?? null
     );
 
     const mergedScenario = {

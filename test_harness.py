@@ -5462,6 +5462,22 @@ class TestMediumBatch3(_IsolatedStateMixin):
                         "description": "Notes for ${hero}.",
                         "type": "character",
                     }
+        # Nested inside-out template resolution (AI Dungeon live-card pattern)
+        surname_q = "Card|Surname:_|Name:_"
+        name_q = f"Card|Surname:${{{surname_q}}}|Name:_"
+        name_q_resolved = "Card|Surname:Narukami|Name:_"
+        self.assertEqual(
+            harness.apply_placeholders(
+                f"You are ${{{surname_q}}} ${{{name_q}}}.",
+                {surname_q: "Narukami", name_q_resolved: "Yu"},
+            ),
+            "You are Narukami Yu.",
+        )
+        # Cycle guard terminates cleanly
+        self.assertIn(
+            harness.apply_placeholders("${x}", {"x": "${y}", "y": "${x}"}),
+            ("${x}", "${y}"),
+        )
                 ],
             },
             "scenario": {

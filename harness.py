@@ -3680,7 +3680,7 @@ def _seed_inner_self_config_card(story: Story) -> bool:
 
 
 def apply_placeholders(text: str, answers: dict[str, str] | None) -> str:
-    """Substitute case-sensitive ${...} placeholders in text."""
+    """Substitute case-sensitive ${...} placeholders in text, resolving nested templates inside-out."""
     if not text or not answers:
         return text
 
@@ -3690,7 +3690,13 @@ def apply_placeholders(text: str, answers: dict[str, str] | None) -> str:
             return str(answers[key])
         return match.group(0)
 
-    return PLACEHOLDER_RE.sub(_repl, text)
+    current = text
+    for _ in range(12):
+        updated = PLACEHOLDER_RE.sub(_repl, current)
+        if updated == current:
+            break
+        current = updated
+    return current
 
 
 DEFAULT_TAG_LIBRARY: list[str] = [
