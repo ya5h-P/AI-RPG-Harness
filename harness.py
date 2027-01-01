@@ -2453,7 +2453,12 @@ def build_context_plan(
     rag_used_tokens = 0
     active_rag_mode = "legacy"
     rag_total_entries = len(story.story_cards)
-    use_rpg_rag = (rag_index is not None and rag_mode == "hybrid" and not is_chat)
+    use_rpg_rag = (
+        rag_index is not None
+        and rag_mode == "hybrid"
+        and not is_chat
+        and getattr(story, "lore_backend", "legacy") == "rag"
+    )
     rag_handled = False
     if use_rpg_rag:
         scan_texts = [seg.text for seg in story.segments[-card_scan_segments:]] if story.segments else []
@@ -2467,7 +2472,7 @@ def build_context_plan(
             embedding_cfg=embedding_cfg,
         )
         rag_stats = rag_index.list_stats(story.id)
-        if rag_stats.get("total", 0) > 0 or getattr(story, "lore_backend", "legacy") == "rag":
+        if getattr(story, "lore_backend", "legacy") == "rag":
             rag_handled = True
             active_rag_mode = "hybrid"
             rag_total_entries = int(rag_stats.get("total") or 0)

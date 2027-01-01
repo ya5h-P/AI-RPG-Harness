@@ -1716,8 +1716,40 @@ def format_rpg_lore_block(entries: list[dict[str, Any]]) -> str:
 _RPG_CHUNK_META_COLS = (
     "id, story_id, entry_key, entry_kind, title, keys_text, entry_text, description, "
     "card_id, source_type, is_pinned, is_muted, is_manual, story_day_from, story_day_invalid, "
-    "superseded_by, origin_seg_id, content_hash, updated_at, embed_model"
+    "superseded_by, origin_seg_id, content_hash, updated_at, embed_model, relations_json"
 )
+
+
+def _serialize_relations(relations: list[tuple[str, str]] | None) -> str:
+    if not relations:
+        return "[]"
+    cleaned: list[list[str]] = []
+    for item in relations:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            ent = str(item[0] or "").strip()
+            rel = str(item[1] or "").strip() or "mention"
+            if ent:
+                cleaned.append([ent, rel])
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def _deserialize_relations(raw: str | None) -> list[tuple[str, str]]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[tuple[str, str]] = []
+    for item in parsed:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            ent = str(item[0] or "").strip()
+            rel = str(item[1] or "").strip() or "mention"
+            if ent:
+                out.append((ent, rel))
+    return out
 
 
 def _extract_rpg_query_entities(text: str, max_entities: int = 16) -> list[str]:
@@ -1788,6 +1820,7 @@ class RPGRAGIndex:
                         updated_at REAL NOT NULL DEFAULT 0,
                         embedding BLOB DEFAULT NULL,
                         embed_model TEXT NOT NULL DEFAULT '',
+                        relations_json TEXT NOT NULL DEFAULT '[]',
                         UNIQUE(story_id, entry_key)
                     );
                     CREATE INDEX IF NOT EXISTS idx_rpg_chunks_story_kind
@@ -1843,6 +1876,9 @@ class RPGRAGIndex:
                         VALUES (new.id, new.title, new.keys_text, new.entry_text, new.description);
                     END;
                 """)
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+                if "relations_json" not in cols:
+                    conn.execute("ALTER TABLE chunks ADD COLUMN relations_json TEXT NOT NULL DEFAULT '[]'")
                 conn.execute("PRAGMA application_id = 0x52504752;")
                 conn.commit()
             finally:
@@ -1919,6 +1955,7 @@ class RPGRAGIndex:
             kind, title, keys_text, entry_text, description, src, pin_i, mute_i, man_i, superseded_by
         )
         emb_blob = _pack_vec(embedding) if embedding else None
+        rel_json = _serialize_relations(relations) if relations is not None else None
 
         with _RPG_DB_LOCK:
             conn = self._connect()
@@ -1929,6 +1966,10 @@ class RPGRAGIndex:
                 ).fetchone()
                 if existing and not force and existing["content_hash"] == c_hash and emb_blob is None:
                     if relations is not None:
+                        conn.execute(
+                            "UPDATE chunks SET relations_json = ? WHERE id = ?",
+                            (rel_json, int(existing["id"])),
+                        )
                         self._replace_entity_links(
                             conn, sid, int(existing["id"]), title, keys_text, entry_text, relations
                         )
@@ -1949,6 +1990,17 @@ class RPGRAGIndex:
                             (sid, ekey, origin_seg_id, now),
                         )
 
+                effective_rel_json = (
+                    rel_json
+                    if rel_json is not None
+                    else (existing["relations_json"] if existing else "[]")
+                )
+                effective_relations = (
+                    relations
+                    if relations is not None
+                    else (_deserialize_relations(existing["relations_json"]) if existing else None)
+                )
+
                 if existing:
                     chunk_id = int(existing["id"])
                     day_from = story_day_from if story_day_from is not None else existing["story_day_from"]
@@ -1961,14 +2013,15 @@ class RPGRAGIndex:
                                 entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
                                 card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
                                 story_day_from=?, story_day_invalid=?, superseded_by=?,
-                                origin_seg_id=?, content_hash=?, updated_at=?, embedding=?, embed_model=?
+                                origin_seg_id=?, content_hash=?, updated_at=?, embedding=?, embed_model=?,
+                                relations_json=?
                                WHERE id=?""",
                             (
                                 kind, title, keys_text, entry_text, description,
                                 card_id or existing["card_id"], src, pin_i, mute_i, man_i,
                                 day_from, story_day_invalid, superseded_by,
                                 origin_seg_id or existing["origin_seg_id"], c_hash, now,
-                                new_emb, new_emb_model, chunk_id,
+                                new_emb, new_emb_model, effective_rel_json, chunk_id,
                             ),
                         )
                     else:
@@ -1977,14 +2030,14 @@ class RPGRAGIndex:
                                 entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
                                 card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
                                 story_day_from=?, story_day_invalid=?, superseded_by=?,
-                                origin_seg_id=?, content_hash=?, updated_at=?
+                                origin_seg_id=?, content_hash=?, updated_at=?, relations_json=?
                                WHERE id=?""",
                             (
                                 kind, title, keys_text, entry_text, description,
                                 card_id or existing["card_id"], src, pin_i, mute_i, man_i,
                                 day_from, story_day_invalid, superseded_by,
                                 origin_seg_id or existing["origin_seg_id"], c_hash, now,
-                                chunk_id,
+                                effective_rel_json, chunk_id,
                             ),
                         )
                 else:
@@ -1993,18 +2046,21 @@ class RPGRAGIndex:
                             story_id, entry_key, entry_kind, title, keys_text, entry_text, description,
                             card_id, source_type, is_pinned, is_muted, is_manual,
                             story_day_from, story_day_invalid, superseded_by,
-                            origin_seg_id, content_hash, updated_at, embedding, embed_model
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            origin_seg_id, content_hash, updated_at, embedding, embed_model, relations_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             sid, ekey, kind, title, keys_text, entry_text, description,
                             card_id, src, pin_i, mute_i, man_i,
                             story_day_from, story_day_invalid, superseded_by,
                             origin_seg_id, c_hash, now, emb_blob, embed_model if emb_blob else "",
+                            effective_rel_json,
                         ),
                     )
                     chunk_id = int(cur.lastrowid)
 
-                self._replace_entity_links(conn, sid, chunk_id, title, keys_text, entry_text, relations)
+                self._replace_entity_links(
+                    conn, sid, chunk_id, title, keys_text, entry_text, effective_relations
+                )
                 conn.commit()
                 return chunk_id
             finally:
@@ -2350,13 +2406,14 @@ class RPGRAGIndex:
             try:
                 conn.execute("DELETE FROM entity_links WHERE story_id = ?", (story_id,))
                 rows = conn.execute(
-                    "SELECT id, title, keys_text, entry_text FROM chunks WHERE story_id = ?",
+                    "SELECT id, title, keys_text, entry_text, relations_json FROM chunks WHERE story_id = ?",
                     (story_id,),
                 ).fetchall()
                 for r in rows:
                     total += self._replace_entity_links(
                         conn, story_id, int(r["id"]),
                         r["title"], r["keys_text"], r["entry_text"],
+                        _deserialize_relations(r["relations_json"]),
                     )
                 conn.commit()
             finally:

@@ -307,6 +307,166 @@ class TestRPGRAG(unittest.TestCase):
         self.assertEqual(self.rag.list_stats(sid_g)["total"], 0)
         self.assertEqual(self.rag.list_stats(sid_g)["entity_links"], 0)
 
+    def test_batch4_chronicle_schema_obligations_and_entity_links(self) -> None:
+        import db
+        import migrate_rpg_rag
+        import rag
+
+        custom_db = Path(self._tmp.name) / "custom_b4.db"
+        custom_rag_db = Path(self._tmp.name) / "custom_b4_rag.db"
+        custom_rag = rag.RPGRAGIndex(custom_rag_db)
+
+        story = Story(
+            id="s_b4_chron",
+            title="Chronicle Migration",
+            world_description="A misty harbor.",
+            story_cards=[
+                StoryCard(id="c1", title="Harbor", keys="harbor", entry="The harbor fog never lifts."),
+            ],
+            script_state={
+                "chronicle": {
+                    "clock": {"day": 3, "minutes": 540},
+                    "characters": {
+                        "mira": {
+                            "name": "Mira",
+                            "aliases": ["Redcap"],
+                            "role": "Smuggler",
+                            "location": "North Pier",
+                            "faction": "Lantern Guild",
+                            "offscreen_status": "Hiding cargo in the cellar",
+                            "relationship": "Reluctant ally",
+                            "stance": "wary",
+                            "mood": "tense",
+                            "voice": "clipped whispers",
+                            "goal": "Smuggle the ledger out",
+                            "thought": "PRIVATE_THOUGHT_DO_NOT_LEAK",
+                            "secret": "PRIVATE_SECRET_DO_NOT_LEAK",
+                            "links": ["Captain Orin: owes debt"],
+                            "knows": ["The pier is watched"],
+                            "memories": ["Met protagonist at midnight"],
+                        }
+                    },
+                    "obligations": [
+                        {"id": "ob_active", "title": "Meet Mira", "status": "due_now", "due_day": 3, "note": "Bring lantern"},
+                        {"id": "ob_done", "title": "Old Errand", "status": "done", "due_day": 1, "note": "Finished"},
+                        {"id": "ob_cancel", "title": "Cancelled Deal", "status": "cancelled", "due_day": 2, "note": "Aborted"},
+                    ],
+                }
+            },
+            lore_backend="legacy",
+        )
+        db.save_story_row(custom_db, story.to_dict())
+
+        # #121: --db migrates custom_db, not default DB_PATH
+        rc = migrate_rpg_rag.main(["--db", str(custom_db), "--rag-db", str(custom_rag_db), "--all"])
+        self.assertEqual(rc, 0)
+        reloaded = db.load_story_row(custom_db, story.id)
+        self.assertEqual(reloaded["lore_backend"], "rag")
+
+        # #239: real Chronicle NPC fields indexed; private thought/secret excluded
+        npc = custom_rag.get_entry(story.id, "ch_npc:mira")
+        self.assertIsNotNone(npc)
+        for expected in ("Smuggler", "Hiding cargo in the cellar", "Reluctant ally", "wary", "tense", "North Pier", "Met protagonist at midnight"):
+            self.assertIn(expected, npc["entry_text"])
+        self.assertEqual(npc["description"], "Smuggle the ledger out")
+        self.assertNotIn("PRIVATE_THOUGHT_DO_NOT_LEAK", npc["entry_text"])
+        self.assertNotIn("PRIVATE_SECRET_DO_NOT_LEAK", npc["entry_text"])
+
+        # #239: done/cancelled obligations are muted & superseded, excluded from active retrieval
+        ob_done = custom_rag.get_entry(story.id, "ch_ob:ob_done")
+        ob_cancel = custom_rag.get_entry(story.id, "ch_ob:ob_cancel")
+        ob_active = custom_rag.get_entry(story.id, "ch_ob:ob_active")
+        self.assertTrue(ob_done["is_muted"])
+        self.assertEqual(ob_done["superseded_by"], "status:done")
+        self.assertTrue(ob_cancel["is_muted"])
+        self.assertEqual(ob_cancel["superseded_by"], "status:cancelled")
+        self.assertFalse(ob_active["is_muted"])
+        res = custom_rag.search_lore(story.id, ["Meet Mira Old Errand Cancelled Deal"], card_budget_tokens=1500)
+        dyn_keys = {it["entry_key"] for it in res["dynamic"]}
+        self.assertIn("ch_ob:ob_active", dyn_keys)
+        self.assertNotIn("ch_ob:ob_done", dyn_keys)
+        self.assertNotIn("ch_ob:ob_cancel", dyn_keys)
+
+        # #156: structured location & faction entity_links survive rebuild_entity_graph
+        conn = custom_rag._connect()
+        try:
+            links = {
+                (r["entity"], r["relation"])
+                for r in conn.execute(
+                    "SELECT entity, relation FROM entity_links WHERE story_id = ? AND chunk_id = ?",
+                    (story.id, npc["id"]),
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+        self.assertIn(("north pier", "location"), links)
+        self.assertIn(("lantern guild", "faction"), links)
+        # Rebuilding again still preserves them
+        custom_rag.rebuild_entity_graph(story.id)
+        conn = custom_rag._connect()
+        try:
+            links_after = {
+                (r["entity"], r["relation"])
+                for r in conn.execute(
+                    "SELECT entity, relation FROM entity_links WHERE story_id = ? AND chunk_id = ?",
+                    (story.id, npc["id"]),
+                ).fetchall()
+            }
+        finally:
+            conn.close()
+        self.assertIn(("north pier", "location"), links_after)
+        self.assertIn(("lantern guild", "faction"), links_after)
+
+        # #239: backups created for both DBs, and rollback cleans rpg_rag.db on save_story failure
+        backup_dir = custom_db.parent / "backups"
+        self.assertTrue(any(p.name.startswith("custom_b4.") for p in backup_dir.iterdir()))
+        self.assertTrue(any(p.name.startswith("custom_b4_rag.") for p in backup_dir.iterdir()))
+
+        story_fail = Story(
+            id="s_b4_fail",
+            title="Rollback Test",
+            story_cards=[StoryCard(id="cf1", title="Coin", keys="coin", entry="A tarnished silver coin.")],
+            lore_backend="legacy",
+        )
+        db.save_story_row(custom_db, story_fail.to_dict())
+        from unittest import mock
+        with mock.patch.object(migrate_rpg_rag, "_save_story", side_effect=RuntimeError("disk full")):
+            with self.assertRaises(RuntimeError):
+                migrate_rpg_rag.migrate_story_to_rag(
+                    story_fail.id, custom_rag, create_backup=False, db_path=custom_db
+                )
+        self.assertEqual(custom_rag.list_stats(story_fail.id)["total"], 0)
+        self.assertEqual(db.load_story_row(custom_db, story_fail.id)["lore_backend"], "legacy")
+
+    def test_batch4_legacy_cards_not_shadowed_by_chronicle_rag_rows(self) -> None:
+        # #120: unmigrated lore_backend='legacy' story with Chronicle rows in rpg_rag.db must still use legacy story_cards
+        story = Story(
+            id="s_b4_legacy_shadow",
+            title="Legacy Story",
+            world_description="A quiet village.",
+            story_cards=[
+                StoryCard(id="lc1", title="Obsidian Key", keys="obsidian", entry="The obsidian key unlocks the vault."),
+            ],
+            segments=[Segment(id="seg1", kind="story", text="You inspect the obsidian key.")],
+            lore_backend="legacy",
+        )
+        # Simulate _sync_rpg_chronicle inserting Chronicle rows without migrating story_cards
+        self.rag.upsert_entry(
+            story.id,
+            "ch_npc:guard",
+            entry_kind="npc",
+            title="Guard",
+            keys_text="guard",
+            entry_text="Stands by the gate.",
+            source_type="chronicle_delta",
+        )
+        self.assertGreater(self.rag.list_stats(story.id)["total"], 0)
+
+        plan = build_context_plan(story, rag_index=self.rag, rag_mode="hybrid")
+        self.assertEqual(plan["rag_mode"], "legacy")
+        all_msg_text = "\n".join(m["content"] for m in plan["messages"])
+        self.assertIn("The obsidian key unlocks the vault.", all_msg_text)
+
 
 if __name__ == "__main__":
     unittest.main()

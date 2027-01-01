@@ -18,11 +18,32 @@ import time
 from pathlib import Path
 from typing import Any
 
+import db
 import rag
 import chronicle
 from harness import DB_PATH, DATA_DIR, Story, list_stories, load_story, save_story
 
 RPG_RAG_DB_PATH = DATA_DIR / "rpg_rag.db"
+
+
+def _load_story(story_id: str, db_path: Path | None = None) -> Story | None:
+    if db_path is None or Path(db_path).resolve() == Path(DB_PATH).resolve():
+        return load_story(story_id)
+    data = db.load_story_row(Path(db_path), story_id)
+    return Story.from_dict(data) if isinstance(data, dict) else None
+
+
+def _save_story(story: Story, db_path: Path | None = None) -> None:
+    if db_path is None or Path(db_path).resolve() == Path(DB_PATH).resolve():
+        save_story(story)
+        return
+    db.save_story_row(Path(db_path), story.to_dict())
+
+
+def _list_stories(db_path: Path | None = None) -> list[dict[str, Any]]:
+    if db_path is None or Path(db_path).resolve() == Path(DB_PATH).resolve():
+        return list_stories()
+    return db.list_story_rows(Path(db_path))
 
 
 def _slug(raw: str) -> str:
@@ -87,11 +108,37 @@ def index_chronicle_state(
             continue
         loc = str(cdata.get("location") or "").strip()
         role = str(cdata.get("role") or cdata.get("summary") or cdata.get("notes") or "").strip()
-        status = str(cdata.get("status") or "").strip()
+        status = str(cdata.get("offscreen_status") or cdata.get("status") or "").strip()
+        relationship = str(cdata.get("relationship") or "").strip()
+        stance = str(cdata.get("stance") or "").strip()
+        mood = str(cdata.get("mood") or "").strip()
+        voice = str(cdata.get("voice") or "").strip()
+        goal = str(cdata.get("goal") or cdata.get("want") or "").strip()
         aliases = cdata.get("aliases") if isinstance(cdata.get("aliases"), list) else []
+        links = [str(x).strip() for x in (cdata.get("links") or []) if str(x).strip()] if isinstance(cdata.get("links"), list) else []
+        knows = [str(x).strip() for x in (cdata.get("knows") or []) if str(x).strip()] if isinstance(cdata.get("knows"), list) else []
+        raw_mems: list[str] = []
+        for mfld in ("pinned_memories", "core_memories", "memories"):
+            mval = cdata.get(mfld)
+            if isinstance(mval, list):
+                raw_mems.extend(str(m).strip() for m in mval if str(m).strip())
+        memories = list(dict.fromkeys(raw_mems))[-6:]
         keys_list = [name, *(str(a).strip() for a in aliases if str(a).strip())]
-        parts = [p for p in (role, f"Status: {status}" if status else "", f"Location: {loc}" if loc else "") if p]
-        body = "; ".join(parts) or f"Character known in the story."
+        parts = [
+            p for p in (
+                role,
+                f"Status: {status}" if status else "",
+                f"Location: {loc}" if loc else "",
+                f"Relationship: {relationship}" if relationship else "",
+                f"Stance: {stance}" if stance else "",
+                f"Mood: {mood}" if mood else "",
+                f"Voice: {voice}" if voice else "",
+                f"Links: {'; '.join(links[:6])}" if links else "",
+                f"Knows: {'; '.join(knows[-4:])}" if knows else "",
+                f"Memories: {'; '.join(memories)}" if memories else "",
+            ) if p
+        ]
+        body = "; ".join(parts) or "Character known in the story."
         relations: list[tuple[str, str]] = []
         if loc:
             relations.append((loc, "location"))
@@ -106,7 +153,7 @@ def index_chronicle_state(
             title=name,
             keys_text=", ".join(dict.fromkeys(keys_list)),
             entry_text=body,
-            description=str(cdata.get("goal") or cdata.get("want") or ""),
+            description=goal,
             source_type="chronicle_delta",
             is_manual=False,
             story_day_from=cur_day,
@@ -207,7 +254,8 @@ def index_chronicle_state(
             otitle = str(o.get("title") or "").strip()
             if not otitle:
                 continue
-            ostatus = str(o.get("status") or "upcoming")
+            ostatus = str(o.get("status") or "upcoming").strip().lower()
+            inactive = ostatus in ("done", "cancelled")
             onote = str(o.get("note") or "").strip()
             odue = str(o.get("due_label") or f"Day {o.get('due_day', cur_day)}")
             obody = f"{otitle} ({ostatus}, {odue})" + (f" — {onote}" if onote else "")
@@ -219,12 +267,17 @@ def index_chronicle_state(
                 keys_text=otitle,
                 entry_text=obody,
                 source_type="chronicle_delta",
+                is_muted=inactive,
                 is_manual=False,
                 story_day_from=int(o.get("due_day") or cur_day),
+                story_day_invalid=cur_day if inactive else None,
+                superseded_by=f"status:{ostatus}" if inactive else None,
                 origin_seg_id=origin_seg_id,
                 record_history=record_history,
             )
             counts["obligations"] += 1
+            if inactive:
+                counts["superseded"] += 1
 
     return counts
 
@@ -239,16 +292,19 @@ def migrate_story_to_rag(
 ) -> dict[str, Any]:
     """Migrate a single RPG story's legacy JSON story_cards + Chronicle state into rpg_rag.db."""
     t0 = time.perf_counter()
-    story = load_story(story_id)
+    story = _load_story(story_id, db_path)
     if story is None:
         raise ValueError(f"Story not found: {story_id}")
     if getattr(story, "mode", "rpg") == "chat":
         return {"story_id": story_id, "skipped": True, "reason": "chat_mode"}
 
     backup_path: str | None = None
+    rag_backup_path: str | None = None
     if create_backup and not dry_run:
         bp = backup_sqlite_db(db_path or DB_PATH)
         backup_path = str(bp) if bp else None
+        rbp = backup_sqlite_db(rag.db_path)
+        rag_backup_path = str(rbp) if rbp else None
 
     raw_cards = story.story_cards or []
     seen_sigs: set[tuple[str, str]] = set()
@@ -271,6 +327,7 @@ def migrate_story_to_rag(
         "title": story.title,
         "dry_run": dry_run,
         "backup_path": backup_path,
+        "rag_backup_path": rag_backup_path,
         "cards_total": len(raw_cards),
         "cards_indexed": unique_cards,
         "cards_deduped": deduped,
@@ -284,11 +341,18 @@ def migrate_story_to_rag(
         report["duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return report
 
-    rag.sync_story_cards_legacy(story_id, raw_cards, prune_missing_cards=False)
+    prev_backend = getattr(story, "lore_backend", "legacy")
+    report["cards_indexed"] = rag.sync_story_cards_legacy(story_id, raw_cards, prune_missing_cards=False)
     report["chronicle"] = index_chronicle_state(rag, story)
     report["entity_links"] = rag.rebuild_entity_graph(story_id)
     story.lore_backend = "rag"
-    save_story(story)
+    try:
+        _save_story(story, db_path)
+    except Exception:
+        story.lore_backend = prev_backend
+        if prev_backend != "rag":
+            rag.delete_story(story_id)
+        raise
     report["duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     return report
 
@@ -312,14 +376,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.story:
         targets = [args.story]
     else:
-        for meta in list_stories():
+        for meta in _list_stories(db_p):
             sid = str(meta.get("id") or "")
             if sid and str(meta.get("mode") or "rpg") != "chat":
                 targets.append(sid)
 
     if not args.dry_run and targets:
         bp = backup_sqlite_db(db_p)
-        print(f"Backup: {bp}")
+        rbp = backup_sqlite_db(rag_idx.db_path)
+        print(f"Backup: {bp} (rag: {rbp})")
 
     for sid in targets:
         rep = migrate_story_to_rag(sid, rag_idx, dry_run=args.dry_run, create_backup=False, db_path=db_p)
