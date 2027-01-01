@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+from functools import lru_cache
 import hashlib
 import json
+import math
 import re
 import time
 import uuid
@@ -102,6 +104,40 @@ _MAX_TRACKED_CHARACTERS = 80
 _MAX_CARDS_IN_UPDATER = 30
 
 
+_MAX_DAY = 1_000_000
+_MAX_THREADS = 32
+_MAX_JSON_PARSE_LEN = 262_144
+_MAX_JSON_DEPTH = 64
+
+
+def _exceeds_json_depth(text: str, max_depth: int = _MAX_JSON_DEPTH) -> bool:
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+    return False
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -109,9 +145,11 @@ def _is_int(value: Any) -> bool:
 def _safe_int(value: Any, default: int = 0) -> int:
     if isinstance(value, bool):
         return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -205,7 +243,7 @@ def advance_clock(clock: dict[str, Any], delta_minutes: int) -> int:
     delta = _clamp(_safe_int(delta_minutes, 0), -1440, 60 * 24 * 365)
     cur_total = _total_minutes(max(1, _safe_int(clock.get("day"), 1)), _safe_int(clock.get("minutes"), 540))
     new_total = max(0, cur_total + delta)
-    clock["day"] = (new_total // 1440) + 1
+    clock["day"] = _clamp((new_total // 1440) + 1, 1, _MAX_DAY)
     clock["minutes"] = new_total % 1440
     clock["period"] = infer_period(clock["minutes"])
     return new_total - cur_total
@@ -227,14 +265,41 @@ def _clean_optional_value(value: Any, max_len: int = 120) -> str:
     return "" if s.lower() in _PLACEHOLDER_VALUES else s
 
 
-def _content_tokens(text: str) -> set[str]:
+def _strip_mem_stamp(text: str) -> str:
+    return _LEADING_STAMP_RE.sub("", str(text or "")).strip().lower()
+
+
+@lru_cache(maxsize=2048)
+def _content_tokens(text: str) -> frozenset[str]:
     clean = _LEADING_STAMP_RE.sub("", str(text or ""))
     out: set[str] = set()
     for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'’-]*", clean):
         wl = re.sub(r"['’]s$", "", w.lower())
         if (len(wl) >= 3 or wl.isdigit()) and wl not in _STOPWORDS:
             out.add(wl)
-    return out
+    return frozenset(out)
+
+
+def _prune_character_memories(
+    mems: list[str],
+    pinned_memories: list[str] | None,
+    max_len: int = _MAX_CHARACTER_MEMORIES,
+) -> tuple[list[str], list[str]]:
+    """Prune episodic memories to max_len while preserving pinned entries in chronological order."""
+    if len(mems) <= max_len:
+        return list(mems), []
+    pinned_norm = {_strip_mem_stamp(x) for x in (pinned_memories or []) if _strip_mem_stamp(x)}
+    pinned_indices = [i for i, m in enumerate(mems) if _strip_mem_stamp(m) in pinned_norm]
+    if len(pinned_indices) > max_len:
+        pinned_indices = pinned_indices[-max_len:]
+    pinned_keep_set = set(pinned_indices)
+    unpinned_indices = [i for i in range(len(mems)) if i not in pinned_keep_set]
+    keep_unpinned_count = max(0, max_len - len(pinned_keep_set))
+    kept_unpinned_set = set(unpinned_indices[-keep_unpinned_count:]) if keep_unpinned_count else set()
+    keep_set = pinned_keep_set | kept_unpinned_set
+    kept = [m for i, m in enumerate(mems) if i in keep_set]
+    overflow = [m for i, m in enumerate(mems) if i not in keep_set and _strip_mem_stamp(m) not in pinned_norm]
+    return kept, overflow
 
 
 def _is_near_duplicate(candidate: str, existing: list[str], *, threshold: float = 0.58) -> bool:
@@ -306,13 +371,14 @@ def _parse_minutes(value: Any) -> int | None:
     return value if 0 <= value < 1440 else None
 
 
-_CLOCK_LABEL_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})(?:\s*([AaPp][Mm]))?\s*$")
+_CLOCK_LABEL_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})(?:\s*([AaPp]\.?[Mm]\.?))?\s*$")
 _EXPLICIT_TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})\s*([AaPp]\.?[Mm]\.?)?\b")
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]*"|“[^”\n]*”')
 
 
 def _extract_explicit_clock_minutes(text: str) -> int | None:
     """Parse an explicit clock time (e.g. '12:43 AM', '21:15') near the start of an opening."""
-    snippet = str(text or "")[:400]
+    snippet = _QUOTED_SPAN_RE.sub(" ", str(text or "")[:400])
     for m in _EXPLICIT_TIME_RE.finditer(snippet):
         hh, mm = int(m.group(1)), int(m.group(2))
         ap = (m.group(3) or "").replace(".", "").lower()
@@ -341,12 +407,19 @@ def _clear_conflicting_due_label(ob: dict[str, Any]) -> None:
     if not m:
         return
     hh, mm = int(m.group(1)), int(m.group(2))
-    ap = (m.group(3) or "").lower()
-    if ap == "pm" and hh < 12:
-        hh += 12
-    elif ap == "am" and hh == 12:
-        hh = 0
-    if 0 <= hh <= 23 and 0 <= mm <= 59 and hh * 60 + mm != due_min:
+    ap = (m.group(3) or "").replace(".", "").lower()
+    if mm > 59:
+        return
+    if ap:
+        if not (1 <= hh <= 12):
+            return
+        if ap == "pm" and hh < 12:
+            hh += 12
+        elif ap == "am" and hh == 12:
+            hh = 0
+    elif hh > 23:
+        return
+    if hh * 60 + mm != due_min:
         ob["due_label"] = ""
 
 
@@ -425,14 +498,15 @@ def refresh_obligation_statuses(
         if repeat == "daily":
             if status == "done":
                 done_day = ob.get("done_day")
-                if _is_int(done_day):
-                    if day < done_day:
+                eff_done_day = done_day if _is_int(done_day) else (due_day if _is_int(due_day) else None)
+                if eff_done_day is not None:
+                    if day < eff_done_day:
                         ob["due_day"] = day
                         ob["status"] = "upcoming"
                         ob.pop("done_day", None)
                         due_day = day
                     elif eff_end is not None and due_min is not None and eff_end < due_min:
-                        shift_day = due_day if (_is_int(due_day) and due_day <= done_day) else done_day
+                        shift_day = due_day if (_is_int(due_day) and due_day <= eff_done_day) else eff_done_day
                         shift_end_t = _obligation_end_total(shift_day, due_min, eff_end)
                         if now_t > shift_end_t:
                             ob["due_day"] = day
@@ -441,7 +515,7 @@ def refresh_obligation_statuses(
                             due_day = day
                         else:
                             continue
-                    elif day > done_day:
+                    elif day > eff_done_day:
                         ob["due_day"] = day
                         ob["status"] = "upcoming"
                         ob.pop("done_day", None)
@@ -611,6 +685,55 @@ def _normalize_config(raw: Any) -> dict[str, Any]:
     }
 
 
+def _normalize_chronicle_dict(raw: Any) -> dict[str, Any]:
+    base = default_chronicle_state()
+    if not isinstance(raw, dict):
+        return base
+    for k, v in base.items():
+        if k not in raw:
+            raw[k] = v
+    if not isinstance(raw.get("clock"), dict):
+        raw["clock"] = copy.deepcopy(base["clock"])
+    else:
+        for k, v in base["clock"].items():
+            raw["clock"].setdefault(k, v)
+    if not isinstance(raw.get("player"), dict):
+        raw["player"] = copy.deepcopy(base["player"])
+    else:
+        for k, v in base["player"].items():
+            raw["player"].setdefault(k, v)
+    if not isinstance(raw.get("director"), dict):
+        raw["director"] = copy.deepcopy(base["director"])
+    else:
+        for k, v in base["director"].items():
+            raw["director"].setdefault(k, v)
+    if not isinstance(raw.get("characters"), dict):
+        raw["characters"] = {}
+    for list_key in (
+        "obligations", "facts", "fact_ledger", "timeline", "chapter_summaries",
+        "threads", "opening_banned", "last_update_log", "last_echoes",
+    ):
+        if not isinstance(raw.get(list_key), list):
+            raw[list_key] = []
+    if not isinstance(raw.get("card_memories"), dict):
+        raw["card_memories"] = {}
+    if not isinstance(raw.get("last_update_meta"), dict):
+        raw["last_update_meta"] = {}
+    if len(raw["threads"]) > _MAX_THREADS:
+        raw["threads"] = raw["threads"][-_MAX_THREADS:]
+    raw["config"] = _normalize_config(raw.get("config"))
+    return raw
+
+
+def _snapshot_chronicle_state(story: Any) -> dict[str, Any]:
+    """Return a normalized deep copy of Chronicle state without mutating story."""
+    script_state = getattr(story, "script_state", None)
+    existing = script_state.get("chronicle") if isinstance(script_state, dict) else None
+    if not isinstance(existing, dict):
+        return default_chronicle_state()
+    return _normalize_chronicle_dict(copy.deepcopy(existing))
+
+
 def ensure_chronicle_state(story: Any) -> dict[str, Any]:
     if not isinstance(getattr(story, "script_state", None), dict):
         story.script_state = {}
@@ -619,36 +742,7 @@ def ensure_chronicle_state(story: Any) -> dict[str, Any]:
         state = default_chronicle_state()
         story.script_state["chronicle"] = state
         return state
-    base = default_chronicle_state()
-    for k, v in base.items():
-        if k not in existing:
-            existing[k] = v
-    if not isinstance(existing.get("clock"), dict):
-        existing["clock"] = copy.deepcopy(base["clock"])
-    else:
-        for k, v in base["clock"].items():
-            existing["clock"].setdefault(k, v)
-    if not isinstance(existing.get("player"), dict):
-        existing["player"] = copy.deepcopy(base["player"])
-    else:
-        for k, v in base["player"].items():
-            existing["player"].setdefault(k, v)
-    if not isinstance(existing.get("director"), dict):
-        existing["director"] = copy.deepcopy(base["director"])
-    if not isinstance(existing.get("characters"), dict):
-        existing["characters"] = {}
-    for list_key in (
-        "obligations", "facts", "fact_ledger", "timeline", "chapter_summaries",
-        "threads", "opening_banned", "last_update_log", "last_echoes",
-    ):
-        if not isinstance(existing.get(list_key), list):
-            existing[list_key] = []
-    if not isinstance(existing.get("card_memories"), dict):
-        existing["card_memories"] = {}
-    if not isinstance(existing.get("last_update_meta"), dict):
-        existing["last_update_meta"] = {}
-    existing["config"] = _normalize_config(existing.get("config"))
-    return existing
+    return _normalize_chronicle_dict(existing)
 
 
 def is_chronicle_attached(story: Any) -> bool:
@@ -750,9 +844,16 @@ def ensure_opening_banned(story: Any, chronicle: dict[str, Any]) -> bool:
     segs = getattr(story, "segments", None) or []
     if cfg["ban_opening_titles"] and not chronicle.get("opening_banned") and segs:
         if segs[0].kind == "opening" and segs[0].text.strip():
-            chronicle["opening_banned"] = _extract_title_candidates(
-                segs[0].text, ignore_all_caps=cfg["ignore_all_caps"]
-            )[:80]
+            deduped: list[str] = []
+            seen_lower: set[str] = set()
+            for cand in _extract_title_candidates(segs[0].text, ignore_all_caps=cfg["ignore_all_caps"]):
+                key = cand.lower()
+                if key not in seen_lower:
+                    seen_lower.add(key)
+                    deduped.append(cand)
+                    if len(deduped) >= 80:
+                        break
+            chronicle["opening_banned"] = deduped
             return True
     return False
 
@@ -779,11 +880,13 @@ def scan_card_candidates(
         banned.update(b.strip().lower() for b in chronicle.get("opening_banned", []) if b.strip())
 
     pc_name = str(getattr(story, "character_name", "") or "").strip().lower()
+    pc_terms: set[str] = set()
     if pc_name:
-        banned.add(pc_name)
+        pc_terms.add(pc_name)
         for part in pc_name.split():
             if len(part) >= 2:
-                banned.add(part)
+                pc_terms.add(part)
+        banned.update(pc_terms)
 
     existing_terms: set[str] = set()
     for card in getattr(story, "story_cards", None) or []:
@@ -825,22 +928,26 @@ def scan_card_candidates(
             or cl in explicit_banned
             or cl in existing_terms
             or cl in out_lower
-            or (pc_name and cl == pc_name)
+            or cl in pc_terms
         ):
             continue
-        out.insert(0, cname)
+        out.append(cname)
         out_lower.add(cl)
         if len(out) >= max_candidates + 2:
             break
     return out[: max_candidates + 2]
 
 
+@lru_cache(maxsize=512)
+def _compile_word_re(term: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])")
+
+
 def _match_word(text_lower: str, term: str) -> bool:
     t = str(term or "").strip().lower()
     if not t:
         return False
-    pat = r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])"
-    return re.search(pat, text_lower) is not None
+    return _compile_word_re(t).search(text_lower) is not None
 
 
 def detect_character_tiers(
@@ -873,7 +980,8 @@ def detect_character_tiers(
         c_off = str(c.get("offscreen_status") or "").strip().lower()
         c_day, c_min = c.get("last_seen_day"), c.get("last_seen_minutes")
         if (
-            loc_lower
+            not c.get("explicit_absent")
+            and loc_lower
             and c_loc == loc_lower
             and c_off in ("", "offscreen")
             and now_t is not None
@@ -992,12 +1100,17 @@ def _sync_fact_ledger(ch: dict[str, Any]) -> list[dict[str, Any]]:
     active = [e for e in ledger if not e.get("superseded_by")]
     archived = [e for e in ledger if e.get("superseded_by")][-40:]
     if len(active) > _MAX_HARD_FACTS:
-        pinned = [e for e in active if e.get("pinned")]
-        unpinned = [e for e in active if not e.get("pinned")]
-        keep_unpinned = max(0, _MAX_HARD_FACTS - len(pinned))
-        active = pinned[-_MAX_HARD_FACTS:] + (unpinned[-keep_unpinned:] if keep_unpinned else [])
-        active_set = {e["id"] for e in active}
-        active = [e for e in ledger if not e.get("superseded_by") and e["id"] in active_set]
+        pinned_ids = {e["id"] for e in active if e.get("pinned")}
+        if len(pinned_ids) > _MAX_HARD_FACTS:
+            pinned_ids = {e["id"] for e in [x for x in active if x.get("pinned")][-_MAX_HARD_FACTS:]}
+        keep_unpinned = max(0, _MAX_HARD_FACTS - len(pinned_ids))
+        unpinned_keep_ids = (
+            {e["id"] for e in [x for x in active if x["id"] not in pinned_ids][-keep_unpinned:]}
+            if keep_unpinned
+            else set()
+        )
+        keep_ids = pinned_ids | unpinned_keep_ids
+        active = [e for e in active if e["id"] in keep_ids]
 
     ch["fact_ledger"] = archived + active
     ch["next_fact_seq"] = max_seq
@@ -1067,9 +1180,10 @@ def detect_echoes(
                 elif words:
                     openers.append(words[0])
             if len(openers) == 3 and len(set(openers)) == 1 and openers[0]:
-                tag = f"opening with '{openers[0]}...'"
-                if not any(openers[0] in s for s in selected):
-                    selected.append(tag)
+                if not any(w in ignore for w in openers[0].split()):
+                    tag = f"opening with '{openers[0]}...'"
+                    if not any(openers[0] in s for s in selected):
+                        selected.append(tag)
             elif len(openers) == 3:
                 first_words = [o.split()[0] for o in openers if o]
                 if len(first_words) == 3 and len(set(first_words)) == 1 and first_words[0] not in ignore:
@@ -1093,8 +1207,8 @@ def _compute_prompt_limits(prompt_budget: int | None) -> dict[str, int]:
     """Scale Chronicle prompt caps with the model's prompt budget (baseline at ~8k)."""
     if prompt_budget is None:
         return {
-            "facts": _MAX_HARD_FACTS,
-            "timeline": _MAX_TIMELINE_IN_PREFIX,
+            "facts": min(_MAX_HARD_FACTS, 24),
+            "timeline": min(_MAX_TIMELINE_IN_PREFIX, 8),
             "obligations": 10,
             "present": _MAX_PRESENT_CHARACTERS_IN_PROMPT,
             "offscreen": _MAX_OFFSCREEN_CHARACTERS_IN_PROMPT,
@@ -1209,7 +1323,7 @@ def build_prompt_blocks(
     if not is_chronicle_active(story):
         return {"static_prefix": "", "volatile_tail": ""}
 
-    ch = ensure_chronicle_state(story)
+    ch = _snapshot_chronicle_state(story)
     cfg = ch["config"]
     clock = ch["clock"]
     day = _safe_int(clock.get("day"), 1)
@@ -1262,8 +1376,9 @@ def build_prompt_blocks(
 
     # Obligations & routines (upcoming within 24h, due_now, late, missed)
     now_t = _total_minutes(day, minutes)
-    active_obs: list[str] = []
-    for ob in obs_view:
+    _ob_priority = {"due_now": 0, "late": 1, "upcoming": 2, "missed": 3}
+    active_obs: list[tuple[tuple[int, int, int, int], str]] = []
+    for ob_idx, ob in enumerate(obs_view):
         st = ob.get("status", "upcoming")
         if st in ("done", "cancelled"):
             continue
@@ -1292,11 +1407,18 @@ def build_prompt_blocks(
         if due_txt:
             meta_bits.append(due_txt)
         tag = f" [{st.upper().replace('_', ' ')}{', ' + ', '.join(meta_bits) if meta_bits else ''}]" if (st != "upcoming" or meta_bits) else ""
-        active_obs.append(f"- {label}{tag}{note}")
+        sort_key = (
+            _ob_priority.get(st, 4),
+            due_day if _is_int(due_day) else 10**9,
+            due_min if due_min is not None else 10**9,
+            ob_idx,
+        )
+        active_obs.append((sort_key, f"- {label}{tag}{note}"))
     if active_obs:
+        active_obs.sort(key=lambda row: row[0])
         tail_parts.append(
             "## Active Obligations & Routines\n"
-            + "\n".join(active_obs[:limits["obligations"]])
+            + "\n".join(line for _, line in active_obs[:limits["obligations"]])
             + "\n(Respect these naturally: characters feel the pull or fallout of being early, on time, late, or skipping.)"
         )
 
@@ -1324,29 +1446,46 @@ def build_prompt_blocks(
         minutes=minutes,
     )
     trig_ids = set(triggered_card_ids or ())
+    story_cards = getattr(story, "story_cards", None) or []
+    card_by_title: dict[str, Any] = {}
+    card_by_key: dict[str, Any] = {}
+    for _c in story_cards:
+        _t = str(getattr(_c, "title", "") or "").strip().lower()
+        if _t and _t not in card_by_title:
+            card_by_title[_t] = _c
+        for _k in str(getattr(_c, "keys", "") or "").split(","):
+            _ks = _k.strip().lower()
+            if _ks and _ks not in card_by_key:
+                card_by_key[_ks] = _c
+
+    def _lookup_card(term: str) -> Any | None:
+        tl = str(term or "").strip().lower()
+        if not tl:
+            return None
+        return card_by_title.get(tl) or card_by_key.get(tl)
+
     present_card_ids: set[str] = set()
-    present_mem_texts: list[str] = []
-    present_card_stamps: dict[str, set[str]] = {}
+    present_mem_by_card: dict[str, list[str]] = {}
+    present_card_stamp_toks: dict[str, dict[str, list[frozenset[str]]]] = {}
     if present:
         present_lines: list[str] = []
         for _, c in present[:limits["present"]]:
             linked_cid = str(c.get("card_id") or "")
             if not linked_cid:
-                matched_card = find_story_card_by_name(story, str(c.get("name") or ""))
+                matched_card = _lookup_card(str(c.get("name") or ""))
                 if matched_card is not None:
                     linked_cid = str(getattr(matched_card, "id", "") or "")
             if linked_cid:
                 present_card_ids.add(linked_cid)
-            c_mems = [str(m) for m in (c.get("core_memories") or [])[-3:] if str(m).strip()] + [
-                str(m) for m in (c.get("memories") or [])[-limits["memories"]:] if str(m).strip()
-            ]
-            present_mem_texts.extend(c_mems)
-            if linked_cid:
-                stamps = present_card_stamps.setdefault(linked_cid, set())
+                c_mems = [str(m) for m in (c.get("core_memories") or [])[-3:] if str(m).strip()] + [
+                    str(m) for m in (c.get("memories") or [])[-limits["memories"]:] if str(m).strip()
+                ]
+                present_mem_by_card.setdefault(linked_cid, []).extend(c_mems)
+                stamp_map = present_card_stamp_toks.setdefault(linked_cid, {})
                 for cm in c_mems:
                     sm = _LEADING_STAMP_RE.match(cm)
                     if sm:
-                        stamps.add(sm.group(0).strip())
+                        stamp_map.setdefault(sm.group(0).strip(), []).append(_content_tokens(cm))
             present_lines.append(
                 _format_character_dossier(
                     c,
@@ -1376,30 +1515,37 @@ def build_prompt_blocks(
         )
 
     # Triggered Auto-Card timestamped memories (also include current clock.location card by title or alias)
+    card_memories_dict = ch.get("card_memories") or {}
     mem_card_ids = set(triggered_card_ids or ())
     cur_loc = str(clock.get("location") or "").strip()
     if cur_loc:
-        loc_card = find_story_card_by_name(story, cur_loc)
+        loc_card = _lookup_card(cur_loc)
         if loc_card is not None and getattr(loc_card, "id", ""):
             mem_card_ids.add(loc_card.id)
-    if mem_card_ids:
+    if mem_card_ids and card_memories_dict:
         mem_lines: list[str] = []
-        card_map = {c.id: c.title for c in (story.story_cards or [])}
-        for cid, info in (ch.get("card_memories") or {}).items():
+        card_map = {c.id: c.title for c in story_cards}
+        for cid, info in card_memories_dict.items():
             if cid not in mem_card_ids or not isinstance(info, dict):
                 continue
             mem = str(info.get("memory") or "").strip()
             if mem:
                 entries = [e.strip() for e in _STAMP_SPLIT_RE.split(mem) if e.strip()]
+                card_present_mems = present_mem_by_card.get(cid, [])
+                card_stamp_toks = present_card_stamp_toks.get(cid, {})
                 if entries:
                     kept_entries: list[str] = []
-                    card_stamps = present_card_stamps.get(cid, set())
                     for e in entries:
-                        if cid in present_card_ids:
+                        if cid in present_card_ids and card_present_mems:
                             sm = _LEADING_STAMP_RE.match(e)
-                            if sm and sm.group(0).strip() in card_stamps:
-                                continue
-                            if _is_near_duplicate(e, present_mem_texts, threshold=0.58):
+                            if sm:
+                                st_key = sm.group(0).strip()
+                                same_stamp_toks = card_stamp_toks.get(st_key)
+                                if same_stamp_toks:
+                                    e_toks = _content_tokens(e)
+                                    if e_toks and any(e_toks & t for t in same_stamp_toks):
+                                        continue
+                            if _is_near_duplicate(e, card_present_mems, threshold=0.58):
                                 continue
                         if kept_entries and _is_near_duplicate(e, kept_entries[-6:], threshold=0.62):
                             continue
@@ -1409,7 +1555,7 @@ def build_prompt_blocks(
                         continue
                     snippet = " ".join(kept_entries)
                 else:
-                    if cid in present_card_ids and _is_near_duplicate(mem, present_mem_texts, threshold=0.58):
+                    if cid in present_card_ids and card_present_mems and _is_near_duplicate(mem, card_present_mems, threshold=0.58):
                         continue
                     snippet = mem
                 mem_lines.append(f"- {card_map.get(cid, cid)}: {snippet}")
@@ -1422,6 +1568,12 @@ def build_prompt_blocks(
         if isinstance(t, dict) and t.get("title") and str(t.get("status") or "active") == "active"
     ]
     if active_threads:
+        active_threads.sort(
+            key=lambda t: (
+                -_safe_int(t.get("progress"), 0) / max(1, _safe_int(t.get("max"), 4)),
+                -_safe_int(t.get("progress"), 0),
+            )
+        )
         th_lines: list[str] = []
         for th in active_threads[:6]:
             prog = _safe_int(th.get("progress"), 0)
@@ -1601,8 +1753,25 @@ def _find_peel_cut_point(fragment: str) -> int:
     return last_delim
 
 
+def _prune_empty_repair_dicts(obj: Any) -> Any:
+    """Remove empty `{}` placeholder dicts produced when peeling truncated JSON arrays."""
+    if isinstance(obj, dict):
+        return {k: _prune_empty_repair_dicts(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            cleaned = _prune_empty_repair_dicts(item)
+            if isinstance(cleaned, dict) and not cleaned:
+                continue
+            out.append(cleaned)
+        return out
+    return obj
+
+
 def _repair_truncated_json(raw_text: str) -> tuple[dict[str, Any] | None, str]:
     """Second-stage stdlib repair for sanitized or truncated JSON objects."""
+    if len(raw_text) > _MAX_JSON_PARSE_LEN:
+        raw_text = raw_text[:_MAX_JSON_PARSE_LEN]
     sanitized = _sanitize_json_candidate(raw_text)
     first_brace = sanitized.find("{")
     if first_brace == -1:
@@ -1616,10 +1785,10 @@ def _repair_truncated_json(raw_text: str) -> tuple[dict[str, Any] | None, str]:
     if last_brace > 0:
         cand = _strip_trailing_commas_json(frag[: last_brace + 1])
         try:
-            obj = json.loads(cand)
+            obj = json.loads(cand, parse_constant=_reject_non_finite_json)
             if isinstance(obj, dict):
                 return obj, "sanitized"
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             pass
 
     # Stage 2: close truncated string/containers, peeling incomplete trailing fragments as needed
@@ -1629,10 +1798,10 @@ def _repair_truncated_json(raw_text: str) -> tuple[dict[str, Any] | None, str]:
             break
         closed = _close_json_containers(cur)
         try:
-            obj = json.loads(closed)
+            obj = json.loads(closed, parse_constant=_reject_non_finite_json)
             if isinstance(obj, dict):
-                return obj, "truncated"
-        except json.JSONDecodeError:
+                return _prune_empty_repair_dicts(obj), "truncated"
+        except (json.JSONDecodeError, ValueError, RecursionError):
             pass
         cut = _find_peel_cut_point(cur)
         if cut <= 0:
@@ -1653,37 +1822,49 @@ def parse_json_object_with_info(raw: str) -> tuple[dict[str, Any] | None, dict[s
     """Extract a JSON object from raw LLM text with repair metadata & exact parse diagnostics."""
     if not raw or not isinstance(raw, str):
         return None, {"repaired": False, "repair_kind": "", "error": "empty output", "error_pos": 0}
+    if len(raw) > _MAX_JSON_PARSE_LEN:
+        return None, {"repaired": False, "repair_kind": "", "error": "payload too large", "error_pos": 0}
+    if _exceeds_json_depth(raw):
+        return None, {"repaired": False, "repair_kind": "", "error": "nesting too deep", "error_pos": 0}
     text = raw.strip()
     if not text:
         return None, {"repaired": False, "repair_kind": "", "error": "empty output", "error_pos": 0}
 
-    candidates = [text]
+    candidates: list[str] = []
     fenced = _extract_fenced_json(text)
     if fenced:
-        candidates.insert(0, fenced)
+        candidates.append(fenced)
+    if text not in candidates:
+        candidates.append(text)
     first_brace = text.find("{")
     last_brace = text.rfind("}")
     if first_brace != -1 and last_brace > first_brace:
-        candidates.append(text[first_brace : last_brace + 1])
+        sliced = text[first_brace : last_brace + 1]
+        if sliced not in candidates:
+            candidates.append(sliced)
 
     last_err_msg = "no JSON object found"
     last_err_pos = 0
     for cand in candidates:
         try:
-            obj = json.loads(cand)
+            obj = json.loads(cand, parse_constant=_reject_non_finite_json)
             if isinstance(obj, dict):
                 return obj, {"repaired": False, "repair_kind": "", "error": "", "error_pos": 0}
-        except json.JSONDecodeError as exc:
-            last_err_msg = exc.msg
-            last_err_pos = exc.pos
+        except RecursionError:
+            return None, {"repaired": False, "repair_kind": "", "error": "nesting too deep", "error_pos": 0}
+        except ValueError as exc:
+            last_err_msg = getattr(exc, "msg", str(exc))
+            last_err_pos = getattr(exc, "pos", 0)
             fixed = _strip_trailing_commas_json(cand)
             try:
-                obj = json.loads(fixed)
+                obj = json.loads(fixed, parse_constant=_reject_non_finite_json)
                 if isinstance(obj, dict):
                     return obj, {"repaired": False, "repair_kind": "", "error": "", "error_pos": 0}
-            except json.JSONDecodeError as exc2:
-                last_err_msg = exc2.msg
-                last_err_pos = exc2.pos
+            except RecursionError:
+                return None, {"repaired": False, "repair_kind": "", "error": "nesting too deep", "error_pos": 0}
+            except ValueError as exc2:
+                last_err_msg = getattr(exc2, "msg", str(exc2))
+                last_err_pos = getattr(exc2, "pos", 0)
                 continue
 
     # Stage 2: sanitized / truncated recovery
@@ -2023,9 +2204,10 @@ def build_updater_messages(
         for e in active_facts
     ]
 
-    # Compact active obligations
+    # Compact active obligations (refreshed against current clock)
+    obs_view = _refreshed_obligations_view(chronicle.get("obligations") or [], day, minutes)
     obs_lines: list[str] = []
-    for ob in (chronicle.get("obligations") or []):
+    for ob in obs_view:
         if ob.get("status") in ("done", "cancelled"):
             continue
         rep = _normalize_repeat(ob.get("repeat"))
@@ -2099,6 +2281,11 @@ def build_updater_messages(
             "OFFSCREEN TICK: Significant time passed (>=60m or new day). If plausible, update 1-2 offscreen NPCs' `location`/`offscreen_status` and advance relevant `threads_upsert` progress.\n"
         )
 
+    facts_rule = (
+        "5. FACTS: Add ONLY settled hard truths via `facts_add`. Remove invalidated facts by ID via `facts_remove` (e.g. `[\"F2\"]`) or replace via `facts_supersede` (`[{\"id\":\"F2\",\"text\":\"...\"}]`).\n"
+        if is_init
+        else "5. FACTS: Add ONLY settled hard truths via `facts_add`.\n"
+    )
     system_prompt = (
         "You are Chronicle, the backstage state tracker for a living-world interactive fiction GM.\n"
         "It works for ANY genre (modern slice-of-life, college, maid/period drama, knightly fantasy, sci-fi, mystery).\n"
@@ -2114,7 +2301,7 @@ def build_updater_messages(
         "   - `due_minutes` / `end_minutes` are minutes since midnight (07:00 = 420, 09:00 = 540, 17:00 = 1020, 21:30 = 1290). Leave `end_minutes: null` for point-in-time events and `repeat: \"\"` for one-offs.\n"
         "3. PLAYER: Keep light-touch & genre-agnostic. Only fill notable fields; prefer `carrying_add`/`carrying_remove` over overwriting `carrying`.\n"
         "4. CHARACTERS (Inner Self++): Track named NPCs (never the protagonist). On Turn 1, include at most 4 key NPCs (prioritize those speaking/acting in the scene); on later turns, include only NPCs who changed or acted. Omit empty/unchanged fields (`\"\"`, `[]`, `null`) to keep JSON compact. Record `voice` (1 short line), `goal`, `mood`, private `thought`, optional `secret` (hidden from protagonist), `relationship` (+ optional `stance`: hostile|wary|neutral|warm|devoted, `trend`: cooling|steady|warming, `links`: 1-hop NPC-NPC edges), `knows_add`/`knows_remove` vs `does_not_know_add` (enforce anti-omniscience!), `present` (true/false), `location`, `offscreen_status`, and brief `memory_add` (1 crisp NEW fact only). Use `op`: `upsert`, `rename` (with `old_name`), or `delete`. **CRITICAL**: If an unnamed NPC (e.g. 'Stranger') reveals their real name, use `op: \"rename\"` with `old_name` to preserve history — do NOT create a duplicate via `upsert`.\n"
-        "5. FACTS: Add ONLY settled hard truths via `facts_add`. Remove invalidated facts by ID via `facts_remove` (e.g. `[\"F2\"]`) or replace via `facts_supersede` (`[{\"id\":\"F2\",\"text\":\"...\"}]`).\n"
+        f"{facts_rule}"
         "6. LIVING-WORLD NUDGE & THREADS: Assess `tempo` (`calm|rising|tense|climax|aftermath|stalling`) and an optional 1-sentence `nudge` ONLY when useful. Track active escalating plots/timers via `threads_upsert` (`{id, title, delta|progress, max, trigger_note, status}`) sparingly (max 4 active).\n"
         f"{later_turn_rules}"
         f"{turn1_card_rule}"
@@ -2132,11 +2319,11 @@ def build_updater_messages(
         '"player":{}',
         '"characters":[{"name":"","role":"","mood":"","goal":"","relationship":"","present":true}]',
         '"facts_add":[]',
+        '"threads_upsert":[{"id":"T1","title":"","delta":1,"max":6,"trigger_note":"","status":"active"}]',
     ]
     if is_init:
         schema_fields.append('"facts_remove":["F1"]')
         schema_fields.append('"facts_supersede":[{"id":"F1","text":""}]')
-        schema_fields.append('"threads_upsert":[{"id":"T1","title":"","delta":1,"max":6,"trigger_note":"","status":"active"}]')
         schema_fields.append('"card_memory_adds":[{"card_title":"","note":""}]')
     if card_candidates:
         schema_fields.append('"new_card_requests":[{"title":"","type":"Character|Location|Faction|Item|Lore"}]')
@@ -2446,13 +2633,23 @@ def apply_updater_delta(
     prev_location = str(clock.get("location") or "").strip()
 
     changes: list[str] = []
+    if repaired_kind == "truncated":
+        append_log(ch, "rejected:truncated")
+        return {
+            "new_card_requests": [],
+            "compress_cards": [],
+            "reflect_npcs": [],
+            "compress_timeline": False,
+            "changes": ["rejected:truncated"],
+            "rejected": True,
+        }
     if repaired_kind:
         changes.append(f"repaired:{repaired_kind}")
 
     # 1. Clock (+ deterministic opening-clock anchor & time-jump sanity check)
     t = delta.get("time") if isinstance(delta.get("time"), dict) else {}
     if not was_init and _is_int(t.get("set_day")) and t["set_day"] >= 1:
-        clock["day"] = t["set_day"]
+        clock["day"] = _clamp(t["set_day"], 1, _MAX_DAY)
     if not was_init:
         segs = getattr(story, "segments", None) or []
         opening_txt = str(getattr(segs[0], "text", "") or "") if segs else latest_ai_text
@@ -2466,6 +2663,9 @@ def apply_updater_delta(
             clock["minutes"] = t["set_minutes"]
             clock["period"] = infer_period(clock["minutes"])
     raw_delta = _safe_int(t.get("delta_minutes"), 0)
+    if raw_delta < 0:
+        changes.append(f"time-clamped:{raw_delta}m->0m")
+        raw_delta = 0
     if (
         was_init
         and raw_delta > 60
@@ -2522,10 +2722,10 @@ def apply_updater_delta(
                     break
             raw_kind = str(item.get("kind") or "").strip().lower()
             kind = raw_kind if raw_kind in _VALID_OBLIGATION_KINDS else "routine"
-            status = str(item.get("status") or "upcoming").strip().lower()
-            if status not in _VALID_OBLIGATION_STATUSES:
-                status = "upcoming"
+            raw_status = str(item.get("status") or "").strip().lower()
+            has_valid_status = raw_status in _VALID_OBLIGATION_STATUSES
             if existing is None:
+                status = raw_status if has_valid_status else "upcoming"
                 due_day_val = item.get("due_day")
                 new_ob: dict[str, Any] = {
                     "id": ob_id or uuid.uuid4().hex[:8],
@@ -2569,17 +2769,22 @@ def apply_updater_delta(
                 _clear_conflicting_due_label(existing)
                 if item.get("note"):
                     existing["note"] = _clean_str(item.get("note"), 140)
-                if status == "done":
-                    existing["status"] = "done"
-                    existing["done_day"] = day
-                elif status == "cancelled":
-                    existing["status"] = "cancelled"
-                    existing.pop("done_day", None)
+                if has_valid_status:
+                    status = raw_status
+                    if status == "done":
+                        existing["status"] = "done"
+                        existing["done_day"] = day
+                    elif status == "cancelled":
+                        existing["status"] = "cancelled"
+                        existing.pop("done_day", None)
+                    elif existing.get("status") == "done" and rescheduled:
+                        existing["status"] = status
+                        existing.pop("done_day", None)
+                    elif existing.get("status") not in ("done", "cancelled"):
+                        existing["status"] = status
                 elif existing.get("status") == "done" and rescheduled:
-                    existing["status"] = status
+                    existing["status"] = "upcoming"
                     existing.pop("done_day", None)
-                elif existing.get("status") not in ("done", "cancelled"):
-                    existing["status"] = status
         if len(obs) > _MAX_OBLIGATIONS:
             ch["obligations"] = _prune_obligations(obs)
     refresh_obligation_statuses(ch["obligations"], day, minutes)
@@ -2645,7 +2850,9 @@ def apply_updater_delta(
             ckey: str | None = None
             entry: dict[str, Any] | None = None
 
-            if op == "rename" and old_name:
+            if op == "rename":
+                if not old_name:
+                    continue
                 target = _find_char_key(chars, old_name)
                 if target:
                     src_candidate = chars[target]
@@ -2715,21 +2922,30 @@ def apply_updater_delta(
                         existing_dest["does_not_know"] = [
                             x for x in merged_dk if not _is_near_duplicate(x, existing_dest["knows"], threshold=0.65)
                         ][-10:]
-                        merged_mems = list(existing_dest.get("memories") or [])
-                        for m_val in src.get("memories") or []:
-                            if not _is_near_duplicate(m_val, merged_mems, threshold=0.58):
-                                merged_mems.append(m_val)
-                        existing_dest["memories"] = merged_mems[-_MAX_CHARACTER_MEMORIES:]
-                        merged_core = list(existing_dest.get("core_memories") or [])
-                        for cm_val in src.get("core_memories") or []:
-                            if not _is_near_duplicate(cm_val, merged_core, threshold=0.58):
-                                merged_core.append(cm_val)
-                        existing_dest["core_memories"] = merged_core[-6:]
                         merged_pinned = list(existing_dest.get("pinned_memories") or [])
                         for pm_val in src.get("pinned_memories") or []:
                             if not _is_near_duplicate(pm_val, merged_pinned, threshold=0.58):
                                 merged_pinned.append(pm_val)
                         existing_dest["pinned_memories"] = merged_pinned[-6:]
+                        merged_mems = list(existing_dest.get("memories") or [])
+                        for m_val in src.get("memories") or []:
+                            if not _is_near_duplicate(m_val, merged_mems, threshold=0.58):
+                                merged_mems.append(m_val)
+                        kept_mems, overflow_mems = _prune_character_memories(
+                            merged_mems, existing_dest["pinned_memories"], _MAX_CHARACTER_MEMORIES
+                        )
+                        existing_dest["memories"] = kept_mems
+                        if overflow_mems and dest_key and len(reflect_npcs) < 2:
+                            reflect_npcs.append({
+                                "char_key": dest_key,
+                                "name": existing_dest["name"],
+                                "old_memories": overflow_mems[-8:],
+                            })
+                        merged_core = list(existing_dest.get("core_memories") or [])
+                        for cm_val in src.get("core_memories") or []:
+                            if not _is_near_duplicate(cm_val, merged_core, threshold=0.58):
+                                merged_core.append(cm_val)
+                        existing_dest["core_memories"] = merged_core[-6:]
                         ckey = dest_key
                         entry = existing_dest
                     else:
@@ -2860,43 +3076,49 @@ def apply_updater_delta(
                 entry["does_not_know"] = cur_dk[-10:]
             if isinstance(item.get("present"), bool):
                 entry["present"] = item["present"]
+                entry["explicit_absent"] = not item["present"]
                 if item["present"]:
                     if ckey:
                         explicit_present_keys.add(ckey)
                     if not _clean_optional_value(item.get("offscreen_status"), 140):
                         entry["offscreen_status"] = ""
+                    if clock.get("location") and not item.get("location"):
+                        entry["location"] = clock["location"]
                     loc_label = entry.get("location") or clock.get("location") or ""
                     entry["last_seen"] = f"{stamp}{(' @ ' + loc_label) if loc_label else ''}"
                     entry["last_seen_day"] = day
                     entry["last_seen_minutes"] = minutes
-                    if clock.get("location") and not item.get("location"):
-                        entry["location"] = clock["location"]
             mem_add = _clean_optional_value(item.get("memory_add"), 180)
             if mem_add:
                 mems = list(entry.get("memories") or [])
                 if not _is_near_duplicate(mem_add, mems, threshold=0.58):
-                    stamped = mem_add if mem_add.startswith("[D") else f"[{stamp}] {mem_add}"
+                    stamped = mem_add if _LEADING_STAMP_RE.match(mem_add) else f"[{stamp}] {mem_add}"
                     mems.append(stamped)
                 if len(mems) > _MAX_CHARACTER_MEMORIES:
-                    pinned_set = {str(x).lower() for x in (entry.get("pinned_memories") or [])}
-                    overflow = [m for m in mems[:-_MAX_CHARACTER_MEMORIES] if m.lower() not in pinned_set]
+                    mems, overflow = _prune_character_memories(
+                        mems, entry.get("pinned_memories") or [], _MAX_CHARACTER_MEMORIES
+                    )
                     if overflow and ckey and len(reflect_npcs) < 2:
                         reflect_npcs.append({"char_key": ckey, "name": entry["name"], "old_memories": overflow[-8:]})
-                    pinned_kept = [m for m in mems if m.lower() in pinned_set]
-                    unpinned_kept = [m for m in mems if m.lower() not in pinned_set]
-                    keep_n = max(0, _MAX_CHARACTER_MEMORIES - len(pinned_kept))
-                    mems = pinned_kept[-_MAX_CHARACTER_MEMORIES:] + (unpinned_kept[-keep_n:] if keep_n else [])
                 entry["memories"] = mems
 
     # Auto-offscreen NPCs left behind when the protagonist moves to a new location
     if location_changed:
         ai_lower = (latest_ai_text or "").lower()
-        for k, c in chars.items():
-            if not isinstance(c, dict) or not c.get("present") or k in explicit_present_keys:
-                continue
+        remaining_present = [
+            (k, c)
+            for k, c in chars.items()
+            if isinstance(c, dict) and c.get("present") and k not in explicit_present_keys
+        ]
+        single_companion_pronoun = (
+            len(remaining_present) == 1
+            and bool(ai_lower)
+            and re.search(r"\b(?:he|she|they|him|her|them|his|hers|their)\b", ai_lower) is not None
+        )
+        for k, c in remaining_present:
             names = [str(c.get("name") or "")] + list(c.get("aliases") or [])
             mentioned = bool(ai_lower) and any(_match_word(ai_lower, n) for n in names if n)
-            if not mentioned:
+            if not mentioned and not single_companion_pronoun:
                 c["present"] = False
                 if not c.get("location") and prev_location:
                     c["location"] = prev_location
@@ -3135,8 +3357,17 @@ def apply_updater_delta(
             slot = ch["card_memories"].setdefault(card.id, {"memory": "", "updated_at_stamp": stamp})
             existing_entries = [e.strip() for e in _STAMP_SPLIT_RE.split(slot["memory"]) if e.strip()]
             if not _is_near_duplicate(note, existing_entries[-10:], threshold=0.55):
-                stamped_note = note if note.startswith("[D") else f"[{stamp}] {note}"
-                slot["memory"] = (slot["memory"] + " " + stamped_note).strip() if slot["memory"] else stamped_note
+                stamped_note = note if _LEADING_STAMP_RE.match(note) else f"[{stamp}] {note}"
+                new_mem = (slot["memory"] + " " + stamped_note).strip() if slot["memory"] else stamped_note
+                hard_cap = max(mem_limit * 2, 4000)
+                if len(new_mem) > hard_cap:
+                    parts = [e.strip() for e in _STAMP_SPLIT_RE.split(new_mem) if e.strip()]
+                    while len(parts) > 1 and len(" ".join(parts)) > hard_cap:
+                        parts.pop(0)
+                    new_mem = " ".join(parts)
+                    if len(new_mem) > hard_cap:
+                        new_mem = new_mem[-hard_cap:]
+                slot["memory"] = new_mem
                 slot["updated_at_stamp"] = stamp
                 changes.append(f"mem:{card.title}")
             skip_until = _safe_int(slot.get("compress_skip_until_len"), 0)
@@ -3264,7 +3495,7 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
     if isinstance(patch.get("clock"), dict):
         c = patch["clock"]
         if _is_int(c.get("day")) and c["day"] >= 1:
-            clock["day"] = c["day"]
+            clock["day"] = _clamp(c["day"], 1, _MAX_DAY)
         if _is_int(c.get("minutes")) and 0 <= c["minutes"] < 1440:
             clock["minutes"] = c["minutes"]
             clock["period"] = infer_period(clock["minutes"])
@@ -3303,11 +3534,12 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                     matched_ob = ob
                     break
             refresh_obligation_statuses(ch["obligations"], clock["day"], clock["minutes"])
-            if matched_ob is not None:
+            if matched_ob is not None and st == "cancelled":
                 _sync_manual_obligation_to_checkpoints(story, upsert=matched_ob)
 
-    if isinstance(patch.get("obligation_delete"), str):
-        oid = patch["obligation_delete"]
+    del_ob = patch.get("obligation_delete")
+    oid = del_ob if isinstance(del_ob, str) else (str(del_ob.get("id") or "") if isinstance(del_ob, dict) else "")
+    if oid:
         ch["obligations"] = [o for o in ch["obligations"] if o.get("id") != oid]
         _sync_manual_obligation_to_checkpoints(story, delete_id=oid)
 
@@ -3330,6 +3562,7 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                 "status": "upcoming",
                 "note": _clean_str(item.get("note"), 140),
             }
+            _clear_conflicting_due_label(new_ob)
             ch["obligations"].append(new_ob)
             if len(ch["obligations"]) > _MAX_OBLIGATIONS:
                 ch["obligations"] = _prune_obligations(ch["obligations"])
@@ -3360,6 +3593,7 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                 ob["repeat"] = _normalize_repeat(item.get("repeat"))
             if "due_label" in item:
                 ob["due_label"] = _clean_str(item.get("due_label"), 60)
+            _clear_conflicting_due_label(ob)
             if "note" in item:
                 ob["note"] = _clean_str(item.get("note"), 140)
             if ob.get("status") != "cancelled":
@@ -3372,7 +3606,7 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
     if isinstance(patch.get("fact_add"), str):
         _sync_fact_ledger(ch)
         f = _clean_str(patch["fact_add"], 180)
-        if f and not any(existing.lower() == f.lower() for existing in ch["facts"]):
+        if f and not _is_near_duplicate(f, ch["facts"], threshold=0.62):
             fid = f"F{_safe_int(ch.get('next_fact_seq'), 1)}"
             ch["next_fact_seq"] = _safe_int(ch.get("next_fact_seq"), 1) + 1
             ch["fact_ledger"].append({
@@ -3419,12 +3653,13 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
         ckey = _find_char_key(ch["characters"], cname)
         if ckey and mem_txt:
             c = ch["characters"][ckey]
+            mem_norm = _strip_mem_stamp(mem_txt)
             pinned_list = list(c.get("pinned_memories") or [])
             if pinned:
-                if not any(x.lower() == mem_txt.lower() for x in pinned_list):
+                if mem_norm and not any(_strip_mem_stamp(x) == mem_norm for x in pinned_list):
                     pinned_list.append(mem_txt)
             else:
-                pinned_list = [x for x in pinned_list if x.lower() != mem_txt.lower()]
+                pinned_list = [x for x in pinned_list if _strip_mem_stamp(x) != mem_norm]
             c["pinned_memories"] = pinned_list[-8:]
 
     if isinstance(patch.get("thread_add"), dict):
@@ -3443,6 +3678,8 @@ def apply_manual_override(story: Any, patch: dict[str, Any]) -> dict[str, Any]:
                 "trigger_note": _clean_str(item.get("trigger_note"), 140),
                 "status": "triggered" if prog >= mx else "active",
             })
+            if len(ch["threads"]) > _MAX_THREADS:
+                ch["threads"] = ch["threads"][-_MAX_THREADS:]
 
     if isinstance(patch.get("thread_update"), dict):
         item = patch["thread_update"]
@@ -3528,10 +3765,11 @@ def save_checkpoint(story: Any, seg_id: str) -> None:
     cps = story.script_state.get(_CHECKPOINTS_KEY)
     if not isinstance(cps, list):
         cps = []
-    # Keep chronological order; replace existing entry for same seg_id without advancing past it.
+    # Keep chronological order; replace existing entry for same seg_id without losing created_card_ids.
     for i, item in enumerate(cps):
         if isinstance(item, dict) and item.get("seg_id") == sid:
-            cps[i] = {"seg_id": sid, "state": copy.deepcopy(ch), "created_card_ids": []}
+            existing_created = [str(x) for x in (item.get("created_card_ids") or []) if x]
+            cps[i] = {"seg_id": sid, "state": copy.deepcopy(ch), "created_card_ids": existing_created}
             story.script_state[_CHECKPOINTS_KEY] = cps[-_MAX_CHECKPOINTS:]
             return
     cps.append({"seg_id": sid, "state": copy.deepcopy(ch), "created_card_ids": []})
@@ -3571,9 +3809,15 @@ def rewind_for_removed_segments(story: Any, removed_seg_ids: list[str]) -> bool:
     )
     if cut_idx < 0:
         return False
+    cur_ch = story.script_state.get("chronicle")
+    locked_ids: set[str] = set()
+    if isinstance(cur_ch, dict) and isinstance(cur_ch.get("config"), dict):
+        locked_ids.update(str(x) for x in (cur_ch["config"].get("locked_card_ids") or []) if x)
     target = cps[cut_idx]
     if isinstance(target.get("state"), dict):
         restored = copy.deepcopy(target["state"])
+        if isinstance(restored.get("config"), dict):
+            locked_ids.update(str(x) for x in (restored["config"].get("locked_card_ids") or []) if x)
         clock = restored.get("clock") or {}
         if isinstance(restored.get("obligations"), list):
             refresh_obligation_statuses(
@@ -3586,7 +3830,7 @@ def rewind_for_removed_segments(story: Any, removed_seg_ids: list[str]) -> bool:
     for item in cps[cut_idx:]:
         if isinstance(item, dict):
             for cid in item.get("created_card_ids") or []:
-                if cid:
+                if cid and str(cid) not in locked_ids:
                     drop_card_ids.add(str(cid))
     if drop_card_ids and isinstance(getattr(story, "story_cards", None), list):
         story.story_cards = [c for c in story.story_cards if c.id not in drop_card_ids]
@@ -3597,7 +3841,7 @@ def rewind_for_removed_segments(story: Any, removed_seg_ids: list[str]) -> bool:
 
 def build_chronicle_summary(story: Any, *, include_spoilers: bool | None = None) -> dict[str, Any]:
     """Build UI-friendly Chronicle payload, hiding NPC inner thoughts and spoilers unless allowed."""
-    ch = ensure_chronicle_state(story)
+    ch = _snapshot_chronicle_state(story)
     cfg = ch["config"]
     show_spoilers = bool(cfg.get("show_thoughts_in_ui")) if include_spoilers is None else bool(include_spoilers)
     clock = ch["clock"]
@@ -3629,12 +3873,16 @@ def build_chronicle_summary(story: Any, *, include_spoilers: bool | None = None)
         obs_out.append(entry)
 
     chars_out = []
+    _spoiler_char_keys = {
+        "thought", "secret", "offscreen_status", "memories", "core_memories",
+        "pinned_memories", "links", "stance", "trend", "knows", "does_not_know",
+    }
     for cid, c in (ch.get("characters") or {}).items():
         if not isinstance(c, dict):
             continue
-        item = copy.deepcopy(c)
-        item["id"] = cid
         if not show_spoilers:
+            item = {k: copy.deepcopy(v) for k, v in c.items() if k not in _spoiler_char_keys}
+            item["id"] = cid
             item["thought"] = ""
             item["thought_hidden"] = bool(c.get("thought"))
             item["secret"] = ""
@@ -3649,6 +3897,8 @@ def build_chronicle_summary(story: Any, *, include_spoilers: bool | None = None)
             item["knows"] = []
             item["does_not_know"] = []
         else:
+            item = copy.deepcopy(c)
+            item["id"] = cid
             item["thought_hidden"] = False
             item["secret_hidden"] = False
         chars_out.append(item)

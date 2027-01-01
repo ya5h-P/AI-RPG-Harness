@@ -1411,6 +1411,206 @@ class TestChronicleCore(unittest.TestCase):
         self.assertEqual(seg.text, "The alley is completely empty.")
         self.assertNotIn("marcus", chronicle.ensure_chronicle_state(st_r)["characters"])
 
+    def test_batch6_obligations_delta_validation_and_edge_cases(self) -> None:
+        # #128: build_prompt_blocks sorts obligations by urgency before truncating
+        st = self._make_story(name="Alex Mercer", opening="Morning in the city.")
+        ch = chronicle.ensure_chronicle_state(st)
+        ch["initialized"] = True
+        ch["clock"]["day"] = 1
+        ch["clock"]["minutes"] = 600  # 10:00
+        ch["obligations"] = [
+            {
+                "id": f"up{i}",
+                "title": f"Future Task {i}",
+                "kind": "duty",
+                "due_day": 2,
+                "due_minutes": 600 + i,
+                "status": "upcoming",
+            }
+            for i in range(12)
+        ] + [
+            {
+                "id": "now1",
+                "title": "Urgent Hearing",
+                "kind": "appointment",
+                "due_day": 1,
+                "due_minutes": 600,
+                "status": "upcoming",
+            }
+        ]
+        blocks = chronicle.build_prompt_blocks(st)
+        self.assertIn("Urgent Hearing", blocks["volatile_tail"])
+
+        # #129: daily obligation stuck done with missing done_day rolls over on next day
+        obs = [
+            {
+                "id": "d1",
+                "title": "Morning Patrol",
+                "kind": "routine",
+                "due_day": 1,
+                "due_minutes": 480,
+                "repeat": "daily",
+                "status": "done",
+                "done_day": None,
+            }
+        ]
+        chronicle.refresh_obligation_statuses(obs, day=2, minutes=480)
+        self.assertEqual(obs[0]["status"], "due_now")
+        self.assertEqual(obs[0]["due_day"], 2)
+
+        # #130 & #235: manual obligation_add/update clear conflicting due_label (incl. dotted p.m., rejecting 13:00 PM)
+        chronicle.apply_manual_override(
+            st,
+            {
+                "obligation_add": {
+                    "title": "Dinner Shift",
+                    "due_day": 1,
+                    "due_minutes": 1200,
+                    "due_label": "8:00 a.m.",
+                }
+            },
+        )
+        added = [o for o in ch["obligations"] if o["title"] == "Dinner Shift"][0]
+        self.assertEqual(added["due_label"], "")
+        added["due_label"] = "13:00 PM"
+        chronicle._clear_conflicting_due_label(added)
+        self.assertEqual(added["due_label"], "13:00 PM")
+        chronicle.apply_manual_override(
+            st,
+            {
+                "obligation_update": {
+                    "id": added["id"],
+                    "due_minutes": 1260,
+                    "due_label": "8:00 p.m.",
+                }
+            },
+        )
+        self.assertEqual(added["due_label"], "")
+
+        # #235: obligation_delete accepts dict {"id": ...}
+        chronicle.apply_manual_override(st, {"obligation_delete": {"id": added["id"]}})
+        self.assertFalse(any(o["id"] == added["id"] for o in ch["obligations"]))
+
+        # #165: negative delta_minutes clamped to 0, partial obligations_upsert preserves status, truncated rejected
+        ch["clock"]["day"] = 2
+        ch["clock"]["minutes"] = 600
+        ch["obligations"] = [
+            {
+                "id": "ob_late",
+                "title": "Rent",
+                "kind": "deadline",
+                "due_day": 2,
+                "due_minutes": 480,
+                "status": "late",
+            }
+        ]
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"delta_minutes": -720},
+                "obligations_upsert": [{"id": "ob_late", "title": "Rent", "note": "Bring cash"}],
+            },
+        )
+        self.assertEqual((ch["clock"]["day"], ch["clock"]["minutes"]), (2, 600))
+        self.assertEqual(ch["obligations"][0]["status"], "late")
+        self.assertEqual(ch["obligations"][0]["note"], "Bring cash")
+
+        rej = chronicle.apply_updater_delta(
+            st,
+            {"time": {"delta_minutes": 120}, "facts_add": ["Should not commit"]},
+            repaired_kind="truncated",
+        )
+        self.assertTrue(rej.get("rejected"))
+        self.assertEqual(ch["clock"]["minutes"], 600)
+        self.assertNotIn("Should not commit", ch["facts"])
+
+        # #235: updater prompt refreshes obligation status; Turn 1 schema/rules parity
+        ch["clock"]["day"] = 3
+        ch["clock"]["minutes"] = 900
+        ch["obligations"] = [
+            {"id": "ob_stale", "title": "Gym", "kind": "routine", "due_day": 1, "due_minutes": 420, "status": "upcoming"}
+        ]
+        msgs = chronicle.build_updater_messages(st, ch, "Beat text.")
+        self.assertIn("missed", msgs[1]["content"])
+
+        st_init = self._make_story(name="Alex Mercer", opening='It was late. A note read "Meet at 14:00".')
+        ch_init = chronicle.ensure_chronicle_state(st_init)
+        msgs_init = chronicle.build_updater_messages(st_init, ch_init, "Opening.")
+        schema_init = chronicle.build_updater_json_schema(is_init=False)
+        self.assertIn("threads_upsert", schema_init["properties"])
+        self.assertIn('"threads_upsert"', msgs_init[1]["content"])
+        self.assertNotIn("facts_remove", schema_init["properties"])
+        self.assertNotIn("facts_remove", msgs_init[0]["content"])
+        # Quoted time does not hijack opening clock
+        self.assertIsNone(chronicle._extract_explicit_clock_minutes('It was late. A note read "Meet at 14:00".'))
+
+        # #235: _repair_truncated_json strips empty {} artifacts; 2-word detect_echoes honors ignore
+        rep, kind = chronicle._repair_truncated_json('{"characters":[{"name":"A"},{"na')
+        self.assertEqual(kind, "truncated")
+        self.assertEqual(rep, {"characters": [{"name": "A"}]})
+        echoes = chronicle.detect_echoes(
+            ["Elena smiled softly.", "Elena smiled again.", "Elena smiled warmly."],
+            ignore_tokens={"elena"},
+        )
+        self.assertEqual(echoes, [])
+
+        # #235: build_prompt_blocks & build_chronicle_summary do not mutate story.script_state
+        st_ro = self._make_story(name="Alex", opening="Hello.")
+        st_ro.script_state = {}
+        chronicle.build_prompt_blocks(st_ro)
+        chronicle.build_chronicle_summary(st_ro)
+        self.assertEqual(st_ro.script_state, {})
+
+        # #235: high prompt_budget >= None caps; threads sorted by progress
+        lim_none = chronicle._compute_prompt_limits(None)
+        lim_high = chronicle._compute_prompt_limits(32768)
+        for k in lim_none:
+            self.assertGreaterEqual(lim_high[k], lim_none[k], f"cap {k} shrank at high budget")
+        ch["threads"] = [
+            {"id": f"T{i}", "title": f"Low {i}", "progress": 1, "max": 6, "status": "active"}
+            for i in range(6)
+        ] + [{"id": "T_HOT", "title": "Imminent Coup", "progress": 5, "max": 6, "status": "active"}]
+        self.assertIn("Imminent Coup", chronicle.build_prompt_blocks(st)["volatile_tail"])
+
+    def test_batch7_npc_memory_checkpoint_fixes(self) -> None:
+        st = self._make_story(name="Alex", opening="Morning.")
+        ch = chronicle.ensure_chronicle_state(st)
+        ch["initialized"] = True
+        # #234: rename without old_name ignored; non-stamp "[Door" gets stamped
+        chronicle.apply_updater_delta(st, {"characters": [{"op": "rename", "name": "Elena Vance"}]})
+        self.assertNotIn("elena_vance", ch["characters"])
+        chronicle.apply_updater_delta(
+            st, {"characters": [{"name": "Bob", "present": True, "memory_add": "[Door slammed]"}]}
+        )
+        self.assertRegex(ch["characters"]["bob"]["memories"][0], r"^\[D\d+ \d\d:\d\d\] \[Door")
+        # #234: pruning keeps pinned in chronological order
+        mems = [f"[D1 09:{i:02d}] m{i}" for i in range(20)]
+        kept, over = chronicle._prune_character_memories(mems, ["m2"], 14)
+        self.assertIn("[D1 09:02] m2", kept)
+        self.assertEqual(kept, [m for m in mems if m in kept])
+        # #133: director backfill
+        ch["director"] = {}
+        self.assertIn("tempo", chronicle.ensure_chronicle_state(st)["director"])
+        # #132: memory_pin w/o stamp matches stamped
+        self.assertEqual(chronicle._strip_mem_stamp("[D1 09:00] Hi"), "hi")
+        # #164: hard cap on card memories
+        card = harness.StoryCard(id="c1", title="Cellar", keys="Cellar", entry="x")
+        st.story_cards.append(card)
+        ch["config"]["card_memory_limit"] = 500
+        for i in range(80):
+            chronicle.apply_updater_delta(
+                st, {"card_memory_adds": [{"card_title": "Cellar", "note": f"Unique event {i} alpha{i} beta{i * 7} gamma{i * 13}"}]}
+            )
+        self.assertLessEqual(len(ch["card_memories"]["c1"]["memory"]), 4000)
+        # #163: save_checkpoint preserves created_card_ids; rewind keeps locked cards
+        chronicle.save_checkpoint(st, "s1")
+        chronicle.record_checkpoint_created_card(st, "s1", "c1")
+        chronicle.save_checkpoint(st, "s1")
+        self.assertEqual(st.script_state[chronicle._CHECKPOINTS_KEY][0]["created_card_ids"], ["c1"])
+        ch["config"]["locked_card_ids"] = ["c1"]
+        chronicle.rewind_for_removed_segments(st, ["s1"])
+        self.assertTrue(any(c.id == "c1" for c in st.story_cards))
+
 
 class TestChronicleServerIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -1749,7 +1949,7 @@ class TestChronicleServerIntegration(unittest.TestCase):
             enable_thinking=False,
             reasoning_effort="off",
         )
-        self.assertEqual(generic["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", generic)
         self.assertEqual(generic["messages"], msgs)
         self.assertNotIn("chat_template_kwargs", generic)
         self.assertNotIn("reasoning_format", generic)

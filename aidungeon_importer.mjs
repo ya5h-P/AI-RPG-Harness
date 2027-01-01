@@ -14,7 +14,7 @@ const ALLOWED_AIDUNGEON_HOSTS = new Set([
   "play.aidungeon.com",
 ]);
 const MAX_BUDGET_MS = 180000;
-const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 
 export function isAidungeonGraphqlUrl(rawUrl) {
   try {
@@ -168,9 +168,8 @@ function findCachedFirefoxExecutable() {
   if (!fs.existsSync(cacheRoot)) return undefined;
   const dirs = fs
     .readdirSync(cacheRoot)
-    .filter((d) => d.startsWith("firefox-"))
-    .sort()
-    .reverse();
+    .filter((d) => /^firefox-\d+$/.test(d))
+    .sort((a, b) => Number(b.slice(8)) - Number(a.slice(8)));
   for (const dir of dirs) {
     const exe = path.join(cacheRoot, dir, "firefox", "firefox");
     if (fs.existsSync(exe)) return exe;
@@ -467,15 +466,18 @@ async function main() {
   const deadline = Date.now() + budgetMs;
 
   const browser = await firefox.launch(launchOpts);
-  let closed = false;
-  const closeBrowser = async () => {
-    if (closed) return;
-    closed = true;
-    try {
-      await browser.close();
-    } catch {
-      // ignore
+  let closePromise = null;
+  const closeBrowser = () => {
+    if (!closePromise) {
+      closePromise = (async () => {
+        try {
+          await browser.close();
+        } catch {
+          // ignore
+        }
+      })();
     }
+    return closePromise;
   };
   const onSignal = async () => {
     await closeBrowser();

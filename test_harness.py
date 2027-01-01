@@ -3067,7 +3067,11 @@ class TestServerAPI(_IsolatedStateMixin):
             with self.assertRaises(RuntimeError):
                 server._validate_bind_security(bad_hosts, env={}, argv=[])
         self.assertEqual(
-            server._validate_bind_security(["127.0.0.1", "100.64.0.10"], env={"APP_AUTH_TOKEN": "tok"}, argv=[]),
+            server._validate_bind_security(
+                ["127.0.0.1", "100.64.0.10"],
+                env={"APP_AUTH_TOKEN": "tok-123456789012345678901234"},
+                argv=[],
+            ),
             ["100.64.0.10"],
         )
         self.assertEqual(
@@ -4553,7 +4557,7 @@ class QuickWinsTests(_IsolatedStateMixin):
             def __exit__(self, exc_type, exc_value, traceback):
                 return False
 
-            def read(self):
+            def read(self, _n: int = -1):
                 return b'{"choices": [{"message": {"content": "safe response"}}]}'
 
         with mock.patch.object(server, "_safe_urlopen", return_value=FakeResponse()) as safe_open:
@@ -5782,7 +5786,7 @@ class TestMediumBatch3(_IsolatedStateMixin):
                         self.step = 0
                     def __enter__(self): return self
                     def __exit__(self, *a): pass
-                    def readline(self):
+                    def readline(self, _limit=-1):
                         self.step += 1
                         if self.step == 1:
                             return f'data: {json.dumps({"choices": [{"delta": {"content": "(key = `thought`) The lantern flickers in the cold wind. A shadow steps forward."}}]})}\n\n'.encode()
@@ -7150,6 +7154,521 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
         self.assertLess(elapsed_ms, 50.0)
         nested = harness.apply_placeholders("${Title of ${Name}}", {"Name": "Alice", "Title of Alice": "Doctor"})
         self.assertEqual(nested, "Doctor")
+
+    def test_batch1_medium_server_llm_proxy_streaming_and_errors(self):
+        # #217: _is_openai_reasoning_model boundary matching & _build_chat_payload reasoning_effort
+        oai_cfg = {"llm_url": "https://api.openai.com/v1", "api_key": "sk-test", "provider_type": "openai_compat"}
+        for bad in ("studio1-chat", "audio1", "pro3", "gpt-4o1", "gpt-4o", "gpt-4.1"):
+            self.assertFalse(server._is_openai_reasoning_model(oai_cfg, bad), bad)
+        for good in ("o1", "o3-mini", "o4-mini", "gpt-5", "gpt-5.1", "openai/o3-mini"):
+            self.assertTrue(server._is_openai_reasoning_model(oai_cfg, good), good)
+
+        p_gpt4o = server._build_chat_payload(
+            {**oai_cfg, "model": "gpt-4o"},
+            [{"role": "user", "content": "hi"}],
+            stream=False,
+            enable_thinking=False,
+            reasoning_effort="off",
+        )
+        self.assertNotIn("reasoning_effort", p_gpt4o)
+        p_o3 = server._build_chat_payload(
+            {**oai_cfg, "model": "o3-mini"},
+            [{"role": "user", "content": "hi"}],
+            stream=False,
+            enable_thinking=False,
+            reasoning_effort="off",
+        )
+        self.assertEqual(p_o3.get("reasoning_effort"), "none")
+
+        # #217: /v1 stripping for llama.cpp native endpoints (/slots, /props, /tokenize)
+        self.assertEqual(server._llama_root_url("http://127.0.0.1:8080/v1/"), "http://127.0.0.1:8080")
+        seen_urls: list[str] = []
+
+        class _JsonResp:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._payload if n < 0 else self._payload[:n]
+
+        def _fake_open(req, timeout=3.0):
+            seen_urls.append(req.full_url)
+            if req.full_url.endswith("/slots"):
+                return _JsonResp(b'[{"id": 0, "n_ctx": 8192}, {"id": 1, "n_ctx": 8192}]')
+            if req.full_url.endswith("/props"):
+                return _JsonResp(b'{"default_generation_settings": {"n_ctx": 8192}}')
+            if req.full_url.endswith("/tokenize"):
+                return _JsonResp(b'{"tokens": [1, 2, 3]}')
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        server._clear_llm_caches()
+        with mock.patch.object(server, "_safe_urlopen", side_effect=_fake_open):
+            slots = server._probe_llama_slot_count({"llm_url": "http://127.0.0.1:8080/v1", "provider_type": "llama_cpp"})
+            self.assertEqual(slots, 2)
+            ctx, _, _ = server._probe_llama_props("http://127.0.0.1:8080/v1", "")
+            self.assertEqual(ctx, 8192)
+        self.assertIn("http://127.0.0.1:8080/slots", seen_urls)
+        self.assertIn("http://127.0.0.1:8080/props", seen_urls)
+        self.assertFalse(any("/v1/slots" in u or "/v1/props" in u for u in seen_urls))
+
+        # #218: _ThinkTagStreamSplitter handles length-changing Unicode .lower() ('İ' -> 'i\u0307')
+        splitter = server._ThinkTagStreamSplitter()
+        vis1, th1 = splitter.feed("İ" * 10 + "<think>sec")
+        vis2, th2 = splitter.feed("ret</think>hello")
+        vis3, th3 = splitter.flush()
+        self.assertEqual(vis1 + vis2 + vis3, "İ" * 10 + "hello")
+        self.assertEqual(th1 + th2 + th3, "secret")
+
+        # #218: _read_bounded_bytes does NOT fall back to unbounded read() on TypeError
+        class _NoArgRead:
+            def read(self):
+                return b"should not be called unbounded"
+
+        with self.assertRaises(TypeError):
+            server._read_bounded_bytes(_NoArgRead(), max_bytes=16)
+
+        # #218: _extract_upstream_error_detail extracts sanitized 4xx message
+        detail = server._extract_upstream_error_detail(
+            b'{"error": {"message": "invalid max_tokens\\n\\tvalue"}}',
+            max_chars=200,
+        )
+        self.assertEqual(detail, "invalid max_tokens value")
+        self.assertEqual(server._extract_upstream_error_detail(b"<html><body>Bad Request</body></html>"), "")
+
+        # #218: _call_llm_messages_oneshot fails fast on SSRF URLError and TimeoutError
+        oneshot_cfg = {"llm_url": "http://127.0.0.1:8080", "model": "test-model", "provider_type": "llama_cpp"}
+        ssrf_err = urllib.error.URLError("Blocked private IP")
+        ssrf_err.__cause__ = ValueError("Blocked private IP")
+        with mock.patch.object(server, "_safe_urlopen", side_effect=ssrf_err) as m_open:
+            with self.assertRaises(urllib.error.URLError):
+                server._call_llm_messages_oneshot(
+                    [{"role": "user", "content": "hi"}],
+                    max_retries=2,
+                    endpoint_cfg=oneshot_cfg,
+                )
+            self.assertEqual(m_open.call_count, 1)
+
+        with mock.patch.object(server, "_safe_urlopen", side_effect=TimeoutError("timed out")) as m_open:
+            with self.assertRaises(TimeoutError):
+                server._call_llm_messages_oneshot(
+                    [{"role": "user", "content": "hi"}],
+                    max_retries=2,
+                    endpoint_cfg=oneshot_cfg,
+                )
+            self.assertEqual(m_open.call_count, 1)
+
+        # #137: JSON schema disable requires consecutive failures and expires after TTL
+        server._clear_llm_caches()
+        ch_cfg = {"llm_url": "https://api.openai.com/v1", "api_key": "k", "provider_type": "openai_compat"}
+        self.assertTrue(server._should_use_json_schema(ch_cfg, "gpt-4o"))
+        server._record_chronicle_schema_failure(ch_cfg["llm_url"], "gpt-4o")
+        self.assertTrue(server._should_use_json_schema(ch_cfg, "gpt-4o"))
+        server._record_chronicle_schema_failure(ch_cfg["llm_url"], "gpt-4o")
+        self.assertFalse(server._should_use_json_schema(ch_cfg, "gpt-4o"))
+        key = (ch_cfg["llm_url"], "gpt-4o")
+        server._chronicle_schema_support[key] = (2, time.monotonic() - server._CHRONICLE_SCHEMA_DISABLE_TTL - 1.0)
+        self.assertTrue(server._should_use_json_schema(ch_cfg, "gpt-4o"))
+
+        # #181: Upload body cap covers 15MB base64, invalid base64 rejected, chat /rag 404, auto-tags sanitized
+        self.assertGreaterEqual(server.MAX_UPLOAD_JSON_BODY_BYTES, 20 * 1024 * 1024)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/stories/nonexistent_story_xyz/rag")
+            resp = conn.getresponse()
+            _ = resp.read()
+            self.assertEqual(resp.status, 404)
+
+            sc = harness.create_scenario(name="AutoTag Leak Test", opening="Opening")
+            with mock.patch.object(server, "generate_scenario_tags", side_effect=RuntimeError("SECRET_INTERNAL_TRACE")):
+                conn.request("POST", f"/api/scenarios/{sc.id}/auto-tags", body="{}", headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                body_txt = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 502)
+                self.assertNotIn("SECRET_INTERNAL_TRACE", body_txt)
+
+            st = harness.create_story_from_scenario(sc.id)
+            conn.request(
+                "POST",
+                f"/api/stories/{st.id}/uploads",
+                body=json.dumps({"name": "note.txt", "data_b64": "not!!valid@@base64"}),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            _ = resp.read()
+            self.assertEqual(resp.status, 400)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_batch2_medium_security_rate_limits_and_cache_busting(self):
+        # #205: _validate_bind_security rejects short APP_AUTH_TOKEN on non-loopback binds
+        with self.assertRaises(RuntimeError):
+            server._validate_bind_security(["0.0.0.0"], env={"APP_AUTH_TOKEN": "short"}, argv=[])
+        self.assertEqual(
+            server._validate_bind_security(["0.0.0.0"], env={"APP_AUTH_TOKEN": "a" * 24}, argv=[]),
+            ["0.0.0.0"],
+        )
+
+        # #201: _check_llm_ip blocks Alibaba metadata 100.100.100.200 and CGNAT 100.64.0.0/10
+        with self.assertRaises(ValueError):
+            harness.validate_llm_url("http://100.100.100.200/latest/meta-data/")
+        with self.assertRaises(ValueError):
+            harness.validate_llm_url("http://100.64.0.5:8080/v1")
+        with mock.patch.dict(os.environ, {"ALLOW_CGNAT_LLM_HOSTS": "1"}):
+            self.assertEqual(harness.validate_llm_url("http://100.64.0.5:8080/v1"), "http://100.64.0.5:8080/v1")
+            # Metadata IP remains blocked even when ALLOW_CGNAT_LLM_HOSTS=1
+            with self.assertRaises(ValueError):
+                harness.validate_llm_url("http://100.100.100.200/v1")
+        self.assertEqual(harness.validate_llm_url("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080/v1")
+        with mock.patch.dict(os.environ, {"ALLOW_PRIVATE_LLM_HOSTS": "0"}):
+            with self.assertRaises(ValueError):
+                harness.validate_llm_url("http://127.0.0.1:8080/v1")
+
+        # #140: index.html cache-busts /app.js and /style.css
+        idx_html = (Path(__file__).parent / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('/app.js?v=', idx_html)
+        self.assertIn('/style.css?v=', idx_html)
+
+        # #202: _GenerationJob.events is bounded and slice_events preserves cursor
+        with mock.patch.object(server, "_MAX_GENERATION_JOB_EVENTS", 5):
+            job = server._GenerationJob("job_cap_story")
+            for i in range(12):
+                job.emit("token", {"token": str(i)})
+            self.assertEqual(len(job.events), 5)
+            batch, next_idx = job.slice_events(0)
+            self.assertEqual(len(batch), 5)
+            self.assertEqual(next_idx, 12)
+            self.assertEqual([b[1]["token"] for b in batch], ["7", "8", "9", "10", "11"])
+
+        # #202: Sliding-window rate limiter & upload quota + cleanup on story delete
+        limiter = server._SlidingWindowRateLimiter(max_events=2, window_seconds=60.0)
+        self.assertTrue(limiter.allow("1.2.3.4"))
+        self.assertTrue(limiter.allow("1.2.3.4"))
+        self.assertFalse(limiter.allow("1.2.3.4"))
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            sc = harness.create_scenario(name="Upload Cleanup Scenario", opening="Opening")
+            st = harness.create_story_from_scenario(sc.id)
+            b64_ok = server.base64.b64encode(b"hello upload content").decode("ascii")
+
+            # Enforce total upload disk quota (507)
+            with mock.patch.object(server, "MAX_UPLOADS_TOTAL_BYTES", 5):
+                conn.request(
+                    "POST",
+                    f"/api/stories/{st.id}/uploads",
+                    body=json.dumps({"name": "note.txt", "data_b64": b64_ok}),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                _ = resp.read()
+                self.assertEqual(resp.status, 507)
+
+            # Successful upload creates file on disk, and deleting story cleans it up
+            conn.request(
+                "POST",
+                f"/api/stories/{st.id}/uploads",
+                body=json.dumps({"name": "note.txt", "data_b64": b64_ok}),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            up_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            stored_name = up_data["attachment"]["stored_name"]
+            stored_path = server.UPLOADS_DIR / stored_name
+            self.assertTrue(stored_path.is_file())
+
+            conn.request("DELETE", f"/api/stories/{st.id}")
+            resp = conn.getresponse()
+            _ = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertFalse(stored_path.exists())
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_batch3_medium_concurrency_chronicle_lifecycle_and_atomicity(self):
+        # #135: _chronicle_patch_needs_epoch_bump bumps on all mutating PATCHes except pure UI toggles
+        self.assertFalse(server._chronicle_patch_needs_epoch_bump({}))
+        self.assertFalse(server._chronicle_patch_needs_epoch_bump({"show_spoilers": True}))
+        self.assertFalse(server._chronicle_patch_needs_epoch_bump({"config": {"show_spoilers": False}}))
+        for mut_patch in (
+            {"paused": True},
+            {"toggle_card_lock": "c1"},
+            {"config": {"offscreen_tick": False}},
+            {"config": {"detect_from_inputs": False}},
+            {"clock": {"day": 2, "minutes": 600}},
+        ):
+            self.assertTrue(server._chronicle_patch_needs_epoch_bump(mut_patch), mut_patch)
+
+        # #136: GET /chronicle?wait=1 cap is <= 5s
+        self.assertLessEqual(server._CHRONICLE_WAIT_MAX_SECONDS, 5.0)
+
+        # #138: _ChronicleCancelHandle cancels active socket immediately on DELETE
+        class _FakeSock:
+            def __init__(self):
+                self.closed = False
+                self.shutdown_called = False
+
+            def shutdown(self, _how):
+                self.shutdown_called = True
+
+            def close(self):
+                self.closed = True
+
+        handle = server._ChronicleCancelHandle()
+        fsock = _FakeSock()
+        handle.register_socket(fsock)
+        handle.cancel()
+        self.assertTrue(handle.cancel_event.is_set())
+        self.assertTrue(fsock.shutdown_called)
+        self.assertTrue(fsock.closed)
+        with self.assertRaises(OSError):
+            handle.register_socket(_FakeSock())
+
+        # #179: Global generation concurrency semaphore returns "capacity" -> HTTP 429 when saturated
+        with mock.patch.object(server, "_generation_jobs_sem", threading.BoundedSemaphore(1)):
+            j1, c1 = server._reserve_generation_job_for_stream("cap_story_1")
+            self.assertIsNotNone(j1)
+            self.assertEqual(c1, "")
+            j2, c2 = server._reserve_generation_job_for_stream("cap_story_2")
+            self.assertIsNone(j2)
+            self.assertEqual(c2, "capacity")
+            server._release_generation_job("cap_story_1", j1)
+            j3, c3 = server._reserve_generation_job_for_stream("cap_story_2")
+            self.assertIsNotNone(j3)
+            self.assertEqual(c3, "")
+            server._release_generation_job("cap_story_2", j3)
+
+        # #219: HTTP endpoint checks (PATCH /chronicle 400 on non-Chronicle, rag-action card_id, PATCH /stories generating 409)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.RPGRequestHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            sc = harness.create_scenario(name="Batch3 Non-Chronicle", opening="Opening scene.")
+            st = harness.create_story_from_scenario(sc.id)
+            st.attached_scripts = []
+            harness.save_story(st)
+
+            # PATCH /chronicle on non-Chronicle story returns 400
+            conn.request(
+                "PATCH",
+                f"/api/stories/{st.id}/chronicle",
+                body=json.dumps({"clock": {"day": 5, "minutes": 600}}),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            _ = resp.read()
+            self.assertEqual(resp.status, 400)
+
+            # POST /rag-action create preserves custom card_id from entry_key
+            conn.request(
+                "POST",
+                f"/api/stories/{st.id}/rag-action",
+                body=json.dumps({
+                    "action": "create",
+                    "entry_key": "card:custom_id_42",
+                    "title": "Custom Lore",
+                    "entry_text": "Ancient vault.",
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(data["entry"]["card_id"], "custom_id_42")
+
+            # PATCH /api/stories/<id> returns 409 while generating
+            j_gen, _ = server._reserve_generation_job_for_stream(st.id)
+            try:
+                conn.request(
+                    "PATCH",
+                    f"/api/stories/{st.id}",
+                    body=json.dumps({"title": "Mid-Gen Edit"}),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                _ = resp.read()
+                self.assertEqual(resp.status, 409)
+            finally:
+                if j_gen is not None:
+                    server._release_generation_job(st.id, j_gen)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_batch8_harness_validation_and_bounds(self):
+        import chronicle
+        # #226: nonexistent explicit scenario_id raises; scan_segments<=0 returns []; snapshot handles None
+        with self.assertRaises(ValueError):
+            harness.create_story_from_scenario(scenario_id="does-not-exist-xyz")
+        st = harness.Story(
+            id="b8_test",
+            title="B8",
+            segments=[harness.Segment(id="s1", kind="ai", text="Alpha tower stands tall.")],
+            story_cards=[harness.StoryCard(id="c1", title="Tower", keys="alpha", entry="Tall stone tower.")],
+        )
+        self.assertEqual(harness._score_triggered_story_cards(st, scan_segments=0), [])
+        harness._restore_story_snapshot(st, {"segments": [], "last_summarized_count": None, "last_memory_bank_count": "bad"})
+        self.assertEqual(st.last_summarized_count, 0)
+        self.assertEqual(st.last_memory_bank_count, 0)
+
+        # #226: import_story_cards_aidungeon lowercases keys for dedup
+        stats = harness.import_story_cards_aidungeon(
+            st,
+            [
+                {"keys": "Alice", "value": "A mage."},
+                {"keys": "alice", "value": "A mage."},
+            ],
+        )
+        self.assertEqual(stats["imported"], 1)
+        self.assertEqual(stats["duplicates"], 1)
+
+        # #175: create_scenario rejects non-dict story_cards; import_aidungeon_json handles non-dict details.state
+        with self.assertRaises(ValueError):
+            harness.create_scenario(name="Bad", story_cards=["not-a-dict"])
+        sc = harness.import_aidungeon_json({"details": {"title": "T", "state": "not-a-dict"}}, save=False)
+        self.assertEqual(sc.name, "T")
+        with self.assertRaises(ValueError):
+            harness.create_story_from_scenario(scenario_id="", title=123)  # type: ignore[arg-type]
+
+        # #203: _safe_int rejects inf; JSON repair handles deep nesting & NaN; day clamped; choice tree bounded
+        self.assertEqual(harness._safe_int(float("inf"), 7), 7)
+        self.assertEqual(chronicle._safe_int(float("inf"), 7), 7)
+        obj, info = chronicle.parse_json_object_with_info('{"a":' * 2000 + "1" + "}" * 2000)
+        self.assertIsNone(obj)
+        self.assertEqual(info["error"], "nesting too deep")
+        obj_nan, _ = chronicle.parse_json_object_with_info('{"a": NaN}')
+        self.assertIsNone(obj_nan)
+        ch = chronicle.ensure_chronicle_state(st)
+        chronicle.apply_manual_override(st, {"clock": {"day": 10**20}})
+        self.assertEqual(ch["clock"]["day"], chronicle._MAX_DAY)
+        wide = [{"label": f"c{i}", "choices": [{"label": f"sub{j}"} for j in range(30)]} for i in range(60)]
+        norm = harness._normalize_choices_tree(wide)
+        self.assertLessEqual(len(norm), 50)
+
+        # #204: _SCRIPT_RE_AC_TEXT does not stall on long unclosed bracket; contractions preserved
+        self.assertIsNone(harness._SCRIPT_RE_AC_TEXT.search("[" + " " * 20000))
+        self.assertEqual(
+            harness.format_player_text("do", "I'm saying 'don't touch my blade'"),
+            "You're saying 'don't touch my blade'",
+        )
+
+        # #134: _push_bounded_snapshot excludes chronicle_checkpoints
+        st.script_state = {"chronicle": {"initialized": True}, "chronicle_checkpoints": [{"seg_id": "s1"}]}
+        stack = harness._push_bounded_snapshot([], st)
+        self.assertNotIn("chronicle_checkpoints", stack[0]["script_state"])
+
+    def test_batch9_db_hardening_and_perf(self):
+        import os
+        import stat
+        import tempfile
+        import db as db_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            data_dir = base / "data"
+            db_path = data_dir / "app.db"
+
+            # #200: symlink DB rejected
+            real_db = base / "real.db"
+            real_db.write_bytes(b"")
+            sym_db = base / "sym.db"
+            os.symlink(real_db, sym_db)
+            with self.assertRaises(RuntimeError):
+                db_mod._connect(sym_db)
+
+            # #200: fresh DB created 0o600 inside 0o700 dir
+            conn = db_mod._connect(db_path)
+            conn.close()
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.lstat(data_dir).st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE(os.lstat(db_path).st_mode), 0o600)
+
+            # #174: corrupt non-empty summary JSON recovers from scenarios.data
+            sc_data = {"id": "sc_corrupt", "name": "Recovered", "opening": "Hi", "created_at": 1.0, "updated_at": 2.0}
+            conn = db_mod._connect(db_path)
+            conn.execute(
+                "INSERT INTO scenarios (id, name, scenario_type, created_at, updated_at, summary, data) VALUES (?, ?, 'story', 1, 2, ?, ?)",
+                ("sc_corrupt", "Recovered", "{bad", json.dumps(sc_data)),
+            )
+            # #221: list_story_rows filters non-object rows via prefix check
+            conn.execute(
+                "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, 1, 'ok', 10.0, ?)",
+                ("st_obj", "Obj", json.dumps({"id": "st_obj", "title": "Obj"})),
+            )
+            conn.execute(
+                "INSERT INTO stories (id, title, segment_count, preview, updated_at, data) VALUES (?, ?, 1, 'arr', 20.0, ?)",
+                ("st_arr", "Arr", "[1,2,3]"),
+            )
+            conn.commit()
+            conn.close()
+
+            summaries = db_mod.list_scenario_summaries(db_path)
+            self.assertEqual([s["id"] for s in summaries], ["sc_corrupt"])
+            stories = db_mod.list_story_rows(db_path)
+            self.assertEqual([s["id"] for s in stories], ["st_obj"])
+
+        # #200: preset string length caps
+        presets = harness._normalize_presets([{
+            "name": "n" * 500,
+            "llm_url": "http://127.0.0.1:8080",
+            "model": "m" * 500,
+            "api_key": "k" * 1000,
+        }])
+        self.assertEqual(len(presets), 1)
+        self.assertEqual(len(presets[0]["name"]), harness._MAX_PRESET_NAME_LEN)
+        self.assertEqual(len(presets[0]["model"]), harness._MAX_MODEL_LEN)
+        self.assertEqual(len(presets[0]["api_key"]), harness._MAX_API_KEY_LEN)
+
+    def test_batch10_importers_and_deps(self):
+        import rag as rag_mod
+        import subprocess
+        import tempfile
+
+        # #178: import_aidungeon_json caps story cards at 500
+        many_cards = [{"keys": f"k{i}", "value": f"v{i}", "title": f"C{i}"} for i in range(600)]
+        sc = harness.import_aidungeon_json({"details": {"title": "Big"}, "storyCards": many_cards}, save=False)
+        self.assertLessEqual(len(sc.story_cards), 500)
+
+        # #177: missing node raises FileNotFoundError
+        with mock.patch.object(subprocess, "Popen", side_effect=FileNotFoundError("node")):
+            with self.assertRaises(FileNotFoundError):
+                harness.fetch_aidungeon_url_payload("abc123")
+
+        # #182: missing pdftotext logs warning and returns ""
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as tf:
+            with mock.patch.object(subprocess, "Popen", side_effect=FileNotFoundError("pdftotext")):
+                txt = rag_mod._extract_pdf_text(Path(tf.name))
+                self.assertEqual(txt, "")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import socket
 import sqlite3
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -97,6 +98,27 @@ def _cosine_sim(a: list[float], b: list[float]) -> float:
     return (dot / denom) if denom > 1e-12 else 0.0
 
 
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]{2,}")
+
+
+def sanitize_http_url(url: str) -> str:
+    """Return stripped URL only when it uses http:// or https:// with a non-empty host; else ''."""
+    raw = str(url or "").strip()
+    if not raw or raw.startswith("//"):
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return ""
+    if (parsed.scheme or "").lower() not in ("http", "https") or not parsed.netloc:
+        return ""
+    return raw
+
+
+def _escape_sql_like(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def extract_entities(text: str, max_entities: int = 14) -> list[str]:
     """Extract normalized entities from structured [TITLE]/[KEYWORDS] headers plus salient terms."""
     src = str(text or "")
@@ -113,26 +135,35 @@ def extract_entities(text: str, max_entities: int = 14) -> list[str]:
     # 1. Explicit [KEYWORDS] header (highest quality)
     m_kw = re.search(r"\[KEYWORDS\]\s*(.+)", src)
     if m_kw:
-        for tok in m_kw.group(1).split(","):
+        for tok in re.split(r"[,，、]", m_kw.group(1)):
             _add(tok)
 
-    # 2. Explicit [TITLE] header tokens & bigrams
+    # 2. Explicit [TITLE] header tokens & CJK runs
     m_ti = re.search(r"\[TITLE\]\s*(.+)", src)
     if m_ti:
-        for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.\-+]*", m_ti.group(1)):
-            if len(tok) >= 3:
+        ti = m_ti.group(1)
+        for tok in re.findall(r"[^\W_]{2,}", ti):
+            if len(tok) >= 3 or not tok.isascii():
                 _add(tok)
+        for tok in _CJK_RUN_RE.findall(ti):
+            _add(tok)
 
-    # 3. General content tokens (acronyms, model names, versions, proper nouns)
+    # 3. General content tokens (acronyms, model names, versions, proper nouns, CJK runs)
     for tok in re.findall(r"\b(?:[A-Z][A-Za-z0-9_.\-+]{2,}|[A-Za-z]+\d+[A-Za-z0-9_.\-+]*)\b", src):
         _add(tok)
         if len(out) >= max_entities:
             break
-
-    # 4. For short/raw queries without structured headers, include non-stopword terms
-    if not m_kw and not m_ti and len(src) <= 300:
-        for tok in re.findall(r"[A-Za-z0-9_.\-+]{3,}", src):
+    if len(out) < max_entities:
+        for tok in _CJK_RUN_RE.findall(src):
             _add(tok)
+            if len(out) >= max_entities:
+                break
+
+    # 4. For short/raw queries without structured headers, include non-stopword Unicode terms
+    if not m_kw and not m_ti and len(src) <= 300:
+        for tok in re.findall(r"[^\W_]{2,}", src):
+            if len(tok) >= 3 or not tok.isascii():
+                _add(tok)
             if len(out) >= max_entities:
                 break
 
@@ -239,18 +270,42 @@ def fetch_embeddings(
     headers = {"Content-Type": "application/json", "User-Agent": "LocalChatHarness/1.0"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
-    req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-    try:
-        with _SAFE_EMBED_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read(_MAX_EMBED_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_EMBED_RESPONSE_BYTES:
+    body_bytes = json.dumps(payload).encode("utf-8")
+    max_retries = 2
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(endpoint, data=body_bytes, headers=headers, method="POST")
+        try:
+            with _SAFE_EMBED_OPENER.open(req, timeout=timeout) as resp:
+                raw = resp.read(_MAX_EMBED_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_EMBED_RESPONSE_BYTES:
+                    print("[rag] embedding response exceeded size cap", file=sys.stderr)
+                    return []
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+            items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
+            vecs = [[float(v) for v in (it.get("embedding") or [])] for it in items]
+            if len(vecs) != len(texts):
                 return []
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-        items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
-        vecs = [[float(v) for v in (it.get("embedding") or [])] for it in items]
-        return vecs if len(vecs) == len(texts) else []
-    except Exception:
-        return []
+            dim = len(vecs[0]) if vecs else 0
+            if dim <= 0:
+                print("[rag] embedding endpoint returned empty vector", file=sys.stderr)
+                return []
+            for vec in vecs:
+                if len(vec) != dim or not all(math.isfinite(x) for x in vec):
+                    print("[rag] embedding endpoint returned invalid or mismatched vector", file=sys.stderr)
+                    return []
+            return vecs
+        except urllib.error.HTTPError as e:
+            code = e.code
+            e.close()
+            if code in (429, 502, 503, 504) and attempt < max_retries:
+                time.sleep(0.4 * (2 ** attempt))
+                continue
+            print(f"[rag] embedding HTTP {code} from {endpoint}", file=sys.stderr)
+            return []
+        except Exception as e:
+            print(f"[rag] embedding request failed ({type(e).__name__}): {e}", file=sys.stderr)
+            return []
+    return []
 
 
 def rerank_candidates(
@@ -363,11 +418,12 @@ def _split_chunks(text: str, max_chars: int = 1800, overlap: int = 160) -> list[
 
 
 def _build_fts_query(raw_query: str, max_terms: int = 14) -> str:
-    tokens = re.findall(r"[A-Za-z0-9_]{2,}", (raw_query or "").lower())
+    tokens = re.findall(r"[^\W_]{2,}", (raw_query or "").lower())
     seen: set[str] = set()
     kept: list[str] = []
-    for tok in tokens:
-        if tok in _STOPWORDS or tok in seen:
+    for raw_tok in tokens:
+        tok = raw_tok.replace('"', "").strip()
+        if len(tok) < 2 or tok in _STOPWORDS or tok in seen:
             continue
         if tok.isdigit() and len(tok) < 2:
             continue
@@ -376,7 +432,7 @@ def _build_fts_query(raw_query: str, max_terms: int = 14) -> str:
         if len(kept) >= max_terms:
             break
     if not kept:
-        fallback = [f'"{t}"*' for t in dict.fromkeys(tokens[:6])]
+        fallback = [f'"{t.replace(chr(34), "")}"*' for t in dict.fromkeys(tokens[:6]) if t.replace('"', "")]
         return " OR ".join(fallback)
     return " OR ".join(kept)
 
@@ -391,15 +447,20 @@ class ChatRAGIndex:
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def _init_schema(self) -> None:
         with _DB_LOCK:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript("""
                     CREATE TABLE IF NOT EXISTS chunks (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -431,24 +492,29 @@ class ChatRAGIndex:
                     );
                     CREATE INDEX IF NOT EXISTS idx_entity_links_entity
                         ON entity_links(entity);
-                    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-                        text,
-                        content='chunks',
-                        content_rowid='id',
-                        tokenize='porter unicode61'
-                    );
-                    CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-                        INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-                        INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text ON chunks BEGIN
-                        INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
-                        INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
-                    END;
                 """)
                 conn.execute("PRAGMA application_id = 0x43485247;")
+                try:
+                    conn.executescript("""
+                        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                            text,
+                            content='chunks',
+                            content_rowid='id',
+                            tokenize='porter unicode61'
+                        );
+                        CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+                            INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+                            INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text ON chunks BEGIN
+                            INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text);
+                            INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+                        END;
+                    """)
+                except sqlite3.OperationalError:
+                    pass
                 # Non-destructive migration for pre-existing chat_rag.db files
                 existing_cols = {
                     r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()
@@ -468,6 +534,7 @@ class ChatRAGIndex:
                 conn.commit()
             finally:
                 conn.close()
+            _harden_rag_db_permissions(self.db_path)
 
     def upsert_segment(
         self,
@@ -509,7 +576,7 @@ class ChatRAGIndex:
                 inserted = 0
                 seg_hash = hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:24]
                 if should_index_text(text, st):
-                    pieces = _split_chunks(text)
+                    pieces = _split_chunks(text)[:_MAX_CHAT_CHUNKS_PER_SEG]
                     for idx, piece in enumerate(pieces):
                         ents = extract_entities(piece)
                         cur = conn.execute(
@@ -540,6 +607,8 @@ class ChatRAGIndex:
                     if not ext_txt or len(ext_txt) < 16:
                         continue
                     for idx, piece in enumerate(_split_chunks(ext_txt, max_chars=1600)):
+                        if inserted >= _MAX_CHAT_CHUNKS_PER_SEG:
+                            break
                         labeled = f"[File: {a_name}]\n{piece}"
                         ents = extract_entities(labeled)
                         cur = conn.execute(
@@ -757,6 +826,7 @@ class ChatRAGIndex:
             conn.close()
         if not rows:
             return 0
+        batch_size = max(1, int(batch_size))
         updated = 0
         for i in range(0, len(rows), batch_size):
             batch = rows[i : i + batch_size]
@@ -768,11 +838,12 @@ class ChatRAGIndex:
                 conn = self._connect()
                 try:
                     for r, v in zip(batch, vecs):
-                        conn.execute(
-                            "UPDATE chunks SET embedding = ?, embed_model = ? WHERE id = ?",
-                            (_pack_vec(v), mdl, int(r["id"])),
+                        cur = conn.execute(
+                            "UPDATE chunks SET embedding = ?, embed_model = ? WHERE id = ? AND text = ?",
+                            (_pack_vec(v), mdl, int(r["id"]), r["text"]),
                         )
-                        updated += 1
+                        if cur.rowcount > 0:
+                            updated += 1
                     conn.commit()
                 finally:
                     conn.close()
@@ -895,6 +966,7 @@ class ChatRAGIndex:
         query_embedding: list[float] | None = None,
     ) -> list[dict[str, Any]]:
         """Hybrid retrieval: FTS5 BM25 + Dense Cosine (if available) + Entity Graph fused via RRF (k=60)."""
+        top_k = max(1, min(_MAX_CHAT_SEARCH_TOP_K, int(top_k)))
         exclude = exclude_segment_ids or set()
         now_ts = time.time()
         pool_limit = max(30, top_k * 8)
@@ -933,6 +1005,47 @@ class ChatRAGIndex:
                         rank += 1
                 except sqlite3.OperationalError:
                     pass
+
+            # 1b. Non-spaced / CJK substring & bigram fallback when FTS5 unicode61 misses CJK substrings
+            cjk_runs = _CJK_RUN_RE.findall(query or "")
+            if cjk_runs and len(bm25_ranks) < pool_limit:
+                cjk_terms: list[str] = []
+                for run in cjk_runs:
+                    if run not in cjk_terms:
+                        cjk_terms.append(run)
+                    if len(run) > 2:
+                        for bi in range(len(run) - 1):
+                            bg = run[bi : bi + 2]
+                            if bg not in cjk_terms:
+                                cjk_terms.append(bg)
+                cjk_terms = cjk_terms[:24]
+                if cjk_terms:
+                    c_sql = """
+                        SELECT id, story_id, segment_id, chunk_idx, role,
+                               source_type, text, created_at, date_label, msg_ref,
+                               attachments_json, muted, superseded_by, valid_from,
+                               invalid_at, entities_json
+                        FROM chunks
+                        WHERE story_id = ?
+                    """
+                    c_params: list[Any] = [story_id]
+                    if not include_muted:
+                        c_sql += " AND muted = 0"
+                    cjk_hits: list[tuple[int, int, sqlite3.Row]] = []
+                    for cr in conn.execute(c_sql, c_params).fetchall():
+                        txt = str(cr["text"] or "")
+                        if not txt:
+                            continue
+                        score = sum(2 if t in cjk_runs else 1 for t in cjk_terms if t in txt)
+                        if score > 0:
+                            cjk_hits.append((score, int(cr["id"]), cr))
+                    cjk_hits.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                    next_rank = len(bm25_ranks) + 1
+                    for _, cid, cr in cjk_hits[:pool_limit]:
+                        if cid not in bm25_ranks:
+                            bm25_ranks[cid] = next_rank
+                            bm25_rows[cid] = cr
+                            next_rank += 1
 
             # 2. Dense Vector Cosine ranked list (optional: EMBEDDING_URL or caller-supplied vector)
             vec_ranks: dict[int, int] = {}
@@ -1111,12 +1224,45 @@ def format_rag_context_block(hits: list[dict[str, Any]]) -> str:
 
 # --- Attachment text extraction (stdlib + optional system pdftotext) ---
 
+_MAX_PDF_PAGES = 100
+_MAX_ZIP_XML_BYTES = 10 * 1024 * 1024
+_MAX_PPTX_SLIDES = 200
+_MAX_CHAT_CHUNKS_PER_SEG = 200
+_MAX_CHAT_SEARCH_TOP_K = 50
+
+
+def _harden_rag_db_permissions(db_path: Path) -> None:
+    """Apply 0o700 to DB parent dir and 0o600 to DB + WAL/SHM sidecars."""
+    try:
+        os.chmod(db_path.parent, 0o700)
+    except OSError:
+        pass
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists() and not p.is_symlink():
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+
+
+def _read_zip_entry_bounded(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError(f"ZIP entry {name} exceeds uncompressed size limit ({max_bytes} bytes)")
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"ZIP entry {name} exceeded uncompressed size limit ({max_bytes} bytes)")
+    return data
+
+
 def _extract_docx_text(path: Path) -> str:
     texts: list[str] = []
     with zipfile.ZipFile(path, "r") as zf:
         if "word/document.xml" not in zf.namelist():
             return ""
-        raw = zf.read("word/document.xml")
+        raw = _read_zip_entry_bounded(zf, "word/document.xml", _MAX_ZIP_XML_BYTES)
     root = ET.fromstring(raw)
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     for p in root.iter(f"{ns}p"):
@@ -1132,29 +1278,56 @@ def _extract_pptx_text(path: Path) -> str:
         slides = sorted(
             n for n in zf.namelist()
             if n.startswith("ppt/slides/slide") and n.endswith(".xml")
-        )
+        )[:_MAX_PPTX_SLIDES]
         ns = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+        remaining = _MAX_ZIP_XML_BYTES
         for idx, sname in enumerate(slides, 1):
-            root = ET.fromstring(zf.read(sname))
+            if remaining <= 0:
+                break
+            raw = _read_zip_entry_bounded(zf, sname, remaining)
+            remaining -= len(raw)
+            root = ET.fromstring(raw)
             parts = [t.text.strip() for t in root.iter(f"{ns}t") if t.text and t.text.strip()]
             if parts:
                 texts.append(f"[Slide {idx}]\n" + "\n".join(parts))
     return "\n\n".join(texts)
 
 
-def _extract_pdf_text(path: Path) -> str:
+def _extract_pdf_text(path: Path, max_chars: int = _DEFAULT_MAX_EXTRACT_CHARS) -> str:
+    resolved = Path(path).resolve()
+    max_bytes = max(4096, int(max_chars) * 4)
+    proc = None
     try:
-        proc = subprocess.run(
-            ["pdftotext", "-layout", str(path), "-"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
+        proc = subprocess.Popen(
+            ["pdftotext", "-layout", "-l", str(_MAX_PDF_PAGES), "--", str(resolved), "-"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-        if proc.returncode == 0:
-            return proc.stdout or ""
-    except (FileNotFoundError, subprocess.SubprocessError):
-        pass
+        assert proc.stdout is not None
+        raw = proc.stdout.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raw = raw[:max_bytes]
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.returncode in (0, -15, -9) or raw:
+            return raw.decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        import sys as _sys
+        print(f"[rag] warning: pdftotext not found; skipping PDF text extraction for {resolved.name}", file=_sys.stderr)
+        return ""
+    except (subprocess.SubprocessError, OSError):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
     return ""
 
 
@@ -1163,7 +1336,8 @@ def extract_attachment_text(path: Path, max_chars: int = _DEFAULT_MAX_EXTRACT_CH
     text = ""
     if ext in TEXT_EXTENSIONS:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                text = f.read(max_chars + 1)
         except Exception:
             text = ""
     elif ext == ".docx":
@@ -1177,7 +1351,7 @@ def extract_attachment_text(path: Path, max_chars: int = _DEFAULT_MAX_EXTRACT_CH
         except Exception:
             text = ""
     elif ext == ".pdf":
-        text = _extract_pdf_text(path)
+        text = _extract_pdf_text(path, max_chars=max_chars)
     text = text.strip()
     if len(text) > max_chars:
         text = text[:max_chars].rstrip() + f"\n\n[...truncated at {max_chars} chars]"
@@ -1398,9 +1572,12 @@ def _search_searxng(query: str, base_url: str, max_results: int = 5) -> list[dic
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     out: list[dict[str, str]] = []
     for item in (data.get("results") or [])[:max_results]:
+        clean_url = sanitize_http_url(str(item.get("url") or ""))
+        if not clean_url:
+            continue
         out.append({
             "title": str(item.get("title") or "").strip(),
-            "url": str(item.get("url") or "").strip(),
+            "url": clean_url,
             "snippet": str(item.get("content") or "").strip()[:360],
         })
     return out
@@ -1420,9 +1597,12 @@ def _search_brave(query: str, api_key: str, max_results: int = 5) -> list[dict[s
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     out: list[dict[str, str]] = []
     for item in ((data.get("web") or {}).get("results") or [])[:max_results]:
+        clean_url = sanitize_http_url(str(item.get("url") or ""))
+        if not clean_url:
+            continue
         out.append({
             "title": str(item.get("title") or "").strip(),
-            "url": str(item.get("url") or "").strip(),
+            "url": clean_url,
             "snippet": str(item.get("description") or "").strip()[:360],
         })
     return out
@@ -1440,9 +1620,12 @@ def _search_tavily(query: str, api_key: str, max_results: int = 5) -> list[dict[
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     out: list[dict[str, str]] = []
     for item in (data.get("results") or [])[:max_results]:
+        clean_url = sanitize_http_url(str(item.get("url") or ""))
+        if not clean_url:
+            continue
         out.append({
             "title": str(item.get("title") or "").strip(),
-            "url": str(item.get("url") or "").strip(),
+            "url": clean_url,
             "snippet": str(item.get("content") or "").strip()[:360],
         })
     return out
@@ -1468,8 +1651,9 @@ def _search_ddg_html(query: str, max_results: int = 5) -> list[dict[str, str]]:
         snip = ""
         if i < len(snips):
             snip = re.sub(r"<[^>]+>", "", _html.unescape(snips[i])).strip()[:360]
-        if href.startswith("http"):
-            out.append({"title": title, "url": href, "snippet": snip})
+        clean_url = sanitize_http_url(href)
+        if clean_url:
+            out.append({"title": title, "url": clean_url, "snippet": snip})
     return out
 
 
@@ -1635,6 +1819,10 @@ def _rpg_content_hash(
     is_muted: int,
     is_manual: int,
     superseded_by: str | None,
+    story_day_from: int | None = None,
+    story_day_invalid: int | None = None,
+    card_id: str = "",
+    origin_seg_id: str = "",
 ) -> str:
     norm = "\x1f".join([
         entry_kind or "card",
@@ -1647,6 +1835,10 @@ def _rpg_content_hash(
         str(int(bool(is_muted))),
         str(int(bool(is_manual))),
         superseded_by or "",
+        "" if story_day_from is None else str(int(story_day_from)),
+        "" if story_day_invalid is None else str(int(story_day_invalid)),
+        str(card_id or ""),
+        str(origin_seg_id or ""),
     ])
     return hashlib.sha1(norm.encode("utf-8", errors="replace")).hexdigest()
 
@@ -1670,20 +1862,28 @@ def _rpg_extract_entities(
         seen.add(e)
         out.append((e, relation))
 
+    # Prioritize explicit Chronicle/graph relations so they are never truncated by long title/keys
+    for rel_ent, rel_name in (extra_relations or ()):
+        _add(rel_ent, rel_name or "rel")
     if title:
         _add(title, "title")
         for tok in re.findall(r"[A-Za-z0-9][A-Za-z0-9_.\-+]*", title):
             if len(tok) >= 3:
                 _add(tok, "title_tok")
+        for tok in _CJK_RUN_RE.findall(title):
+            _add(tok, "title_tok")
     if keys_text:
-        for kw in keys_text.split(","):
+        for kw in re.split(r"[,，、]", keys_text):
             _add(kw, "key")
-    for rel_ent, rel_name in (extra_relations or ()):
-        _add(rel_ent, rel_name or "rel")
     for tok in re.findall(r"\b[A-Z][A-Za-z0-9_.\-+]{2,}\b", entry_text or ""):
         _add(tok, "mention")
         if len(out) >= max_entities:
             break
+    if len(out) < max_entities:
+        for tok in _CJK_RUN_RE.findall(entry_text or ""):
+            _add(tok, "mention")
+            if len(out) >= max_entities:
+                break
     return out[:max_entities]
 
 
@@ -1788,15 +1988,20 @@ class RPGRAGIndex:
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def _init_schema(self) -> None:
         with _RPG_DB_LOCK:
             conn = self._connect()
             try:
+                conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript("""
                     CREATE TABLE IF NOT EXISTS chunks (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1851,31 +2056,36 @@ class RPGRAGIndex:
                     CREATE INDEX IF NOT EXISTS idx_rpg_history_story_seg
                         ON entry_history(story_id, seg_id, id DESC);
 
-                    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-                        title,
-                        keys_text,
-                        entry_text,
-                        description,
-                        content='chunks',
-                        content_rowid='id',
-                        tokenize='porter unicode61'
-                    );
-                    CREATE TRIGGER IF NOT EXISTS rpg_chunks_ai AFTER INSERT ON chunks BEGIN
-                        INSERT INTO chunks_fts(rowid, title, keys_text, entry_text, description)
-                        VALUES (new.id, new.title, new.keys_text, new.entry_text, new.description);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS rpg_chunks_ad AFTER DELETE ON chunks BEGIN
-                        INSERT INTO chunks_fts(chunks_fts, rowid, title, keys_text, entry_text, description)
-                        VALUES('delete', old.id, old.title, old.keys_text, old.entry_text, old.description);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS rpg_chunks_au
-                        AFTER UPDATE OF title, keys_text, entry_text, description ON chunks BEGIN
-                        INSERT INTO chunks_fts(chunks_fts, rowid, title, keys_text, entry_text, description)
-                        VALUES('delete', old.id, old.title, old.keys_text, old.entry_text, old.description);
-                        INSERT INTO chunks_fts(rowid, title, keys_text, entry_text, description)
-                        VALUES (new.id, new.title, new.keys_text, new.entry_text, new.description);
-                    END;
                 """)
+                try:
+                    conn.executescript("""
+                        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                            title,
+                            keys_text,
+                            entry_text,
+                            description,
+                            content='chunks',
+                            content_rowid='id',
+                            tokenize='porter unicode61'
+                        );
+                        CREATE TRIGGER IF NOT EXISTS rpg_chunks_ai AFTER INSERT ON chunks BEGIN
+                            INSERT INTO chunks_fts(rowid, title, keys_text, entry_text, description)
+                            VALUES (new.id, new.title, new.keys_text, new.entry_text, new.description);
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS rpg_chunks_ad AFTER DELETE ON chunks BEGIN
+                            INSERT INTO chunks_fts(chunks_fts, rowid, title, keys_text, entry_text, description)
+                            VALUES('delete', old.id, old.title, old.keys_text, old.entry_text, old.description);
+                        END;
+                        CREATE TRIGGER IF NOT EXISTS rpg_chunks_au
+                            AFTER UPDATE OF title, keys_text, entry_text, description ON chunks BEGIN
+                            INSERT INTO chunks_fts(chunks_fts, rowid, title, keys_text, entry_text, description)
+                            VALUES('delete', old.id, old.title, old.keys_text, old.entry_text, old.description);
+                            INSERT INTO chunks_fts(rowid, title, keys_text, entry_text, description)
+                            VALUES (new.id, new.title, new.keys_text, new.entry_text, new.description);
+                        END;
+                    """)
+                except sqlite3.OperationalError:
+                    pass
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
                 if "relations_json" not in cols:
                     conn.execute("ALTER TABLE chunks ADD COLUMN relations_json TEXT NOT NULL DEFAULT '[]'")
@@ -1883,6 +2093,7 @@ class RPGRAGIndex:
                 conn.commit()
             finally:
                 conn.close()
+            _harden_rag_db_permissions(self.db_path)
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row, *, include_embedding: bool = False) -> dict[str, Any]:
@@ -1934,8 +2145,8 @@ class RPGRAGIndex:
         is_muted: bool = False,
         is_manual: bool = False,
         story_day_from: int | None = None,
-        story_day_invalid: int | None = None,
-        superseded_by: str | None = None,
+        story_day_invalid: Any = _SENTINEL,
+        superseded_by: Any = _SENTINEL,
         origin_seg_id: str = "",
         relations: list[tuple[str, str]] | None = None,
         record_history: bool = False,
@@ -1951,9 +2162,6 @@ class RPGRAGIndex:
         src = source_type if source_type in RPG_TRUST_WEIGHTS else "manual_card"
         now = time.time()
         pin_i, mute_i, man_i = int(bool(is_pinned)), int(bool(is_muted)), int(bool(is_manual))
-        c_hash = _rpg_content_hash(
-            kind, title, keys_text, entry_text, description, src, pin_i, mute_i, man_i, superseded_by
-        )
         emb_blob = _pack_vec(embedding) if embedding else None
         rel_json = _serialize_relations(relations) if relations is not None else None
 
@@ -1964,6 +2172,16 @@ class RPGRAGIndex:
                     f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key = ?",
                     (sid, ekey),
                 ).fetchone()
+                eff_day_from = story_day_from if story_day_from is not None else (existing["story_day_from"] if existing else None)
+                eff_day_invalid = (existing["story_day_invalid"] if existing else None) if story_day_invalid is _SENTINEL else story_day_invalid
+                eff_superseded_by = (existing["superseded_by"] if existing else None) if superseded_by is _SENTINEL else superseded_by
+                eff_card_id = card_id or (existing["card_id"] if existing else "")
+                eff_origin_seg_id = origin_seg_id or (existing["origin_seg_id"] if existing else "")
+                c_hash = _rpg_content_hash(
+                    kind, title, keys_text, entry_text, description, src, pin_i, mute_i, man_i, eff_superseded_by,
+                    story_day_from=eff_day_from, story_day_invalid=eff_day_invalid,
+                    card_id=eff_card_id, origin_seg_id=eff_origin_seg_id,
+                )
                 if existing and not force and existing["content_hash"] == c_hash and emb_blob is None:
                     if relations is not None:
                         conn.execute(
@@ -2003,8 +2221,11 @@ class RPGRAGIndex:
 
                 if existing:
                     chunk_id = int(existing["id"])
-                    day_from = story_day_from if story_day_from is not None else existing["story_day_from"]
-                    text_changed = existing["entry_text"] != entry_text or existing["title"] != title
+                    text_changed = (
+                        existing["entry_text"] != entry_text
+                        or existing["title"] != title
+                        or existing["keys_text"] != keys_text
+                    )
                     if emb_blob is not None or text_changed:
                         new_emb = emb_blob if emb_blob is not None else None
                         new_emb_model = embed_model if emb_blob is not None else ""
@@ -2018,9 +2239,9 @@ class RPGRAGIndex:
                                WHERE id=?""",
                             (
                                 kind, title, keys_text, entry_text, description,
-                                card_id or existing["card_id"], src, pin_i, mute_i, man_i,
-                                day_from, story_day_invalid, superseded_by,
-                                origin_seg_id or existing["origin_seg_id"], c_hash, now,
+                                eff_card_id, src, pin_i, mute_i, man_i,
+                                eff_day_from, eff_day_invalid, eff_superseded_by,
+                                eff_origin_seg_id, c_hash, now,
                                 new_emb, new_emb_model, effective_rel_json, chunk_id,
                             ),
                         )
@@ -2034,9 +2255,9 @@ class RPGRAGIndex:
                                WHERE id=?""",
                             (
                                 kind, title, keys_text, entry_text, description,
-                                card_id or existing["card_id"], src, pin_i, mute_i, man_i,
-                                day_from, story_day_invalid, superseded_by,
-                                origin_seg_id or existing["origin_seg_id"], c_hash, now,
+                                eff_card_id, src, pin_i, mute_i, man_i,
+                                eff_day_from, eff_day_invalid, eff_superseded_by,
+                                eff_origin_seg_id, c_hash, now,
                                 effective_rel_json, chunk_id,
                             ),
                         )
@@ -2050,9 +2271,9 @@ class RPGRAGIndex:
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (
                             sid, ekey, kind, title, keys_text, entry_text, description,
-                            card_id, src, pin_i, mute_i, man_i,
-                            story_day_from, story_day_invalid, superseded_by,
-                            origin_seg_id, c_hash, now, emb_blob, embed_model if emb_blob else "",
+                            eff_card_id, src, pin_i, mute_i, man_i,
+                            eff_day_from, eff_day_invalid, eff_superseded_by,
+                            eff_origin_seg_id, c_hash, now, emb_blob, embed_model if emb_blob else "",
                             effective_rel_json,
                         ),
                     )
@@ -2127,7 +2348,27 @@ class RPGRAGIndex:
                     f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key = ?",
                     (story_id, old_entry_key),
                 ).fetchone()
-                if not existing or existing["superseded_by"] == new_entry_key:
+                if not existing:
+                    return False
+                target = conn.execute(
+                    "SELECT entry_key, superseded_by FROM chunks WHERE story_id = ? AND entry_key = ?",
+                    (story_id, new_entry_key),
+                ).fetchone()
+                if not target:
+                    return False
+                # Cycle guard: walk target's supersession chain to ensure it never reaches old_entry_key
+                seen_chain: set[str] = {old_entry_key}
+                cur_key = target["superseded_by"]
+                while cur_key:
+                    if cur_key in seen_chain:
+                        return False
+                    seen_chain.add(cur_key)
+                    nxt = conn.execute(
+                        "SELECT superseded_by FROM chunks WHERE story_id = ? AND entry_key = ?",
+                        (story_id, cur_key),
+                    ).fetchone()
+                    cur_key = nxt["superseded_by"] if nxt else None
+                if existing["superseded_by"] == new_entry_key and existing["story_day_invalid"] == story_day_invalid:
                     return False
                 now = time.time()
                 if record_history and origin_seg_id:
@@ -2141,6 +2382,10 @@ class RPGRAGIndex:
                     existing["entry_text"], existing["description"], existing["source_type"],
                     existing["is_pinned"], existing["is_muted"], existing["is_manual"],
                     new_entry_key,
+                    story_day_from=existing["story_day_from"],
+                    story_day_invalid=story_day_invalid,
+                    card_id=existing["card_id"],
+                    origin_seg_id=existing["origin_seg_id"],
                 )
                 conn.execute(
                     "UPDATE chunks SET superseded_by=?, story_day_invalid=?, content_hash=?, updated_at=? WHERE id=?",
@@ -2201,34 +2446,64 @@ class RPGRAGIndex:
         )
 
     def rewind_for_segments(self, story_id: str, removed_seg_ids: list[str] | set[str]) -> int:
-        segs = [str(s) for s in (removed_seg_ids or ()) if s]
+        segs = list(dict.fromkeys(str(s) for s in (removed_seg_ids or ()) if s))
         if not segs:
             return 0
-        placeholders = ",".join("?" for _ in segs)
-        reverted = 0
+        reverted_keys: set[str] = set()
+        _CHUNK = 400
         with _RPG_DB_LOCK:
             conn = self._connect()
             try:
-                rows = conn.execute(
-                    f"SELECT * FROM entry_history WHERE story_id = ? AND seg_id IN ({placeholders}) "
-                    "ORDER BY id DESC",
-                    [story_id, *segs],
-                ).fetchall()
+                rows: list[sqlite3.Row] = []
+                for idx in range(0, len(segs), _CHUNK):
+                    sub = segs[idx : idx + _CHUNK]
+                    ph = ",".join("?" for _ in sub)
+                    rows.extend(
+                        conn.execute(
+                            f"SELECT * FROM entry_history WHERE story_id = ? AND seg_id IN ({ph})",
+                            [story_id, *sub],
+                        ).fetchall()
+                    )
+                rows.sort(key=lambda r: int(r["id"]), reverse=True)
+                removed_set = set(segs)
+                processed_hist_ids: list[int] = []
                 for h in rows:
+                    hid = int(h["id"])
                     ekey = h["entry_key"]
                     cur = conn.execute(
                         "SELECT id, is_manual FROM chunks WHERE story_id = ? AND entry_key = ?",
                         (story_id, ekey),
                     ).fetchone()
-                    # Manual user edits always survive rewinds
+                    # Manual user edits always survive rewinds (preserve their history rows untouched)
                     if cur and int(cur["is_manual"] or 0) == 1:
+                        continue
+                    # Check if a newer surviving history row exists for a non-removed segment
+                    newer_rows = conn.execute(
+                        "SELECT id, seg_id FROM entry_history "
+                        "WHERE story_id = ? AND entry_key = ? AND id > ? ORDER BY id ASC",
+                        (story_id, ekey, hid),
+                    ).fetchall()
+                    next_surv = next((nr for nr in newer_rows if str(nr["seg_id"]) not in removed_set), None)
+                    if next_surv is not None:
+                        # Middle-segment delete: relink next surviving history row instead of clobbering live state
+                        if h["action"] == "create":
+                            conn.execute(
+                                "UPDATE entry_history SET action = 'create', prev_json = NULL WHERE id = ?",
+                                (int(next_surv["id"]),),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE entry_history SET prev_json = ? WHERE id = ?",
+                                (h["prev_json"], int(next_surv["id"])),
+                            )
+                        processed_hist_ids.append(hid)
                         continue
                     action = h["action"]
                     if action == "create":
                         if cur:
                             conn.execute("DELETE FROM entity_links WHERE chunk_id = ?", (cur["id"],))
                             conn.execute("DELETE FROM chunks WHERE id = ?", (cur["id"],))
-                            reverted += 1
+                            reverted_keys.add(ekey)
                     elif h["prev_json"]:
                         prev = json.loads(h["prev_json"])
                         if cur:
@@ -2280,26 +2555,32 @@ class RPGRAGIndex:
                                 conn, story_id, int(ins.lastrowid),
                                 prev.get("title", ""), prev.get("keys_text", ""), prev.get("entry_text", ""),
                             )
-                        reverted += 1
-                conn.execute(
-                    f"DELETE FROM entry_history WHERE story_id = ? AND seg_id IN ({placeholders})",
-                    [story_id, *segs],
-                )
-                # Also prune cold scene archives created from removed segments
-                scene_keys = [f"scene:{s}" for s in segs]
-                sk_ph = ",".join("?" for _ in scene_keys)
-                sc_rows = conn.execute(
-                    f"SELECT id FROM chunks WHERE story_id = ? AND entry_key IN ({sk_ph}) AND is_manual = 0",
-                    [story_id, *scene_keys],
-                ).fetchall()
-                for sr in sc_rows:
-                    conn.execute("DELETE FROM entity_links WHERE chunk_id = ?", (sr["id"],))
-                    conn.execute("DELETE FROM chunks WHERE id = ?", (sr["id"],))
-                    reverted += 1
+                        reverted_keys.add(ekey)
+                    processed_hist_ids.append(hid)
+                for idx in range(0, len(processed_hist_ids), _CHUNK):
+                    sub_ids = processed_hist_ids[idx : idx + _CHUNK]
+                    ph = ",".join("?" for _ in sub_ids)
+                    conn.execute(
+                        f"DELETE FROM entry_history WHERE id IN ({ph})",
+                        sub_ids,
+                    )
+                for idx in range(0, len(segs), _CHUNK):
+                    sub = segs[idx : idx + _CHUNK]
+                    # Also prune cold scene archives created from removed segments
+                    scene_keys = [f"scene:{s}" for s in sub]
+                    sk_ph = ",".join("?" for _ in scene_keys)
+                    sc_rows = conn.execute(
+                        f"SELECT id, entry_key FROM chunks WHERE story_id = ? AND entry_key IN ({sk_ph}) AND is_manual = 0",
+                        [story_id, *scene_keys],
+                    ).fetchall()
+                    for sr in sc_rows:
+                        conn.execute("DELETE FROM entity_links WHERE chunk_id = ?", (sr["id"],))
+                        conn.execute("DELETE FROM chunks WHERE id = ?", (sr["id"],))
+                        reverted_keys.add(str(sr["entry_key"]))
                 conn.commit()
             finally:
                 conn.close()
-        return reverted
+        return len(reverted_keys)
 
     def get_entry(self, story_id: str, entry_key: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -2345,8 +2626,10 @@ class RPGRAGIndex:
         elif status == "pinned":
             where.append("is_pinned = 1")
         if q.strip():
-            like = f"%{q.strip().lower()}%"
-            where.append("(LOWER(title) LIKE ? OR LOWER(keys_text) LIKE ? OR LOWER(entry_text) LIKE ?)")
+            like = f"%{_escape_sql_like(q.strip().lower())}%"
+            where.append(
+                "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(keys_text) LIKE ? ESCAPE '\\' OR LOWER(entry_text) LIKE ? ESCAPE '\\')"
+            )
             params.extend([like, like, like])
         clause = " AND ".join(where)
         conn = self._connect()
@@ -2574,12 +2857,15 @@ class RPGRAGIndex:
     ) -> int:
         if not base_url:
             return 0
+        batch_size = max(1, int(batch_size))
+        mdl = (model or "").strip() or "default"
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT id, title, keys_text, entry_text FROM chunks "
-                "WHERE story_id = ? AND is_muted = 0 AND embedding IS NULL AND entry_text != '' LIMIT 500",
-                (story_id,),
+                "SELECT id, title, keys_text, entry_text, content_hash FROM chunks "
+                "WHERE story_id = ? AND is_muted = 0 AND superseded_by IS NULL "
+                "AND TRIM(entry_text) != '' AND (embedding IS NULL OR embed_model != ?)",
+                (story_id, mdl),
             ).fetchall()
         finally:
             conn.close()
@@ -2589,18 +2875,19 @@ class RPGRAGIndex:
         for i in range(0, len(rows), batch_size):
             batch = rows[i : i + batch_size]
             texts = [f"{r['title']}\n{r['keys_text']}\n{r['entry_text']}".strip() for r in batch]
-            vecs = fetch_embeddings(texts, base_url=base_url, model=model, api_key=api_key)
+            vecs = fetch_embeddings(texts, base_url=base_url, model=mdl, api_key=api_key)
             if not vecs or len(vecs) != len(batch):
                 break
             with _RPG_DB_LOCK:
                 conn = self._connect()
                 try:
                     for r, vec in zip(batch, vecs):
-                        conn.execute(
-                            "UPDATE chunks SET embedding = ?, embed_model = ? WHERE id = ?",
-                            (_pack_vec(vec), model or "default", r["id"]),
+                        cur = conn.execute(
+                            "UPDATE chunks SET embedding = ?, embed_model = ? WHERE id = ? AND content_hash = ?",
+                            (_pack_vec(vec), mdl, r["id"], r["content_hash"]),
                         )
-                        updated += 1
+                        if cur.rowcount > 0:
+                            updated += 1
                     conn.commit()
                 finally:
                     conn.close()
@@ -2630,8 +2917,8 @@ class RPGRAGIndex:
             all_rows = conn.execute(
                 "SELECT id, story_id, entry_key, entry_kind, title, keys_text, entry_text, description, "
                 "card_id, source_type, is_pinned, is_muted, is_manual, story_day_from, story_day_invalid, "
-                "superseded_by, origin_seg_id, embedding "
-                "FROM chunks WHERE story_id = ? AND is_muted = 0 AND entry_text != ''",
+                "superseded_by, origin_seg_id, embedding, embed_model "
+                "FROM chunks WHERE story_id = ? AND is_muted = 0 AND TRIM(entry_text) != ''",
                 (story_id,),
             ).fetchall()
             if not all_rows:
@@ -2639,14 +2926,22 @@ class RPGRAGIndex:
 
             by_id: dict[int, dict[str, Any]] = {}
             pinned_items: list[dict[str, Any]] = []
-            exact_ranks_raw: list[tuple[int, int, int, int, str]] = []  # (tier, score, -id, cid, hit_kw)
+            exact_ranks_raw: list[tuple[int, int, int, int, int, str]] = []  # (tier, latest_seg, hit_count, -cid, cid, hit_kw)
             exact_cids: set[int] = set()
-            seed_entities: set[str] = set()
+            seed_entities: list[str] = []
+            seed_seen: set[str] = set()
+
+            def _add_seed(ent: str) -> None:
+                e = str(ent or "").strip().lower()
+                if e and e not in seed_seen:
+                    seed_seen.add(e)
+                    seed_entities.append(e)
 
             for r in all_rows:
                 if r["superseded_by"] and not include_superseded:
                     continue
                 d = self._row_to_dict(r, include_embedding=True)
+                d["embed_model"] = r["embed_model"] or ""
                 cid = int(d["id"])
                 by_id[cid] = d
                 if d["is_pinned"] and not d.get("superseded_by"):
@@ -2656,7 +2951,7 @@ class RPGRAGIndex:
                     continue
 
                 # Signal A: Exact tag & non-spaced script parity
-                raw_kws = [k.strip() for k in (d["keys_text"] or "").split(",") if k.strip()]
+                raw_kws = [k.strip() for k in re.split(r"[,，、]", d["keys_text"] or "") if k.strip()]
                 title_s = (d["title"] or "").strip()
                 if title_s and len(title_s) >= 2 and title_s.lower() not in {k.lower() for k in raw_kws}:
                     raw_kws.append(title_s)
@@ -2668,7 +2963,16 @@ class RPGRAGIndex:
                         continue
                     non_spaced = bool(_NON_SPACED_SCRIPT_RE.search(kw))
                     kw_low = kw.lower()
-                    pat = None if non_spaced else re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE)
+                    if non_spaced:
+                        pat = None
+                    elif kw.isascii():
+                        lb = r"(?<![A-Za-z0-9_])" if (kw[0].isalnum() or kw[0] == "_") else ""
+                        rb = r"(?![A-Za-z0-9_])" if (kw[-1].isalnum() or kw[-1] == "_") else ""
+                        pat = re.compile(f"{lb}{re.escape(kw)}{rb}", re.IGNORECASE)
+                    else:
+                        lb = r"(?<!\w)" if (kw[0].isalnum() or kw[0] == "_") else ""
+                        rb = r"(?!\w)" if (kw[-1].isalnum() or kw[-1] == "_") else ""
+                        pat = re.compile(f"{lb}{re.escape(kw)}{rb}", re.IGNORECASE)
                     for seg_pos, txt in enumerate(texts):
                         hits = texts_lower[seg_pos].count(kw_low) if non_spaced else len(pat.findall(txt))
                         if hits > 0:
@@ -2677,12 +2981,12 @@ class RPGRAGIndex:
                                 latest_seg = seg_pos
                                 matched_kw = kw
                 if hit_count > 0:
-                    exact_ranks_raw.append((1, latest_seg * 100 + hit_count, -cid, cid, matched_kw))
+                    exact_ranks_raw.append((1, latest_seg, hit_count, -cid, cid, matched_kw))
                     exact_cids.add(cid)
                     if matched_kw:
-                        seed_entities.add(matched_kw.lower())
+                        _add_seed(matched_kw)
 
-            exact_ranks_raw.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+            exact_ranks_raw.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
             rrf_scores: dict[int, float] = {}
             reasons_map: dict[int, list[str]] = {}
 
@@ -2692,7 +2996,7 @@ class RPGRAGIndex:
                 if tag and tag not in lst:
                     lst.append(tag)
 
-            for r_idx, (_, _, _, cid, kw) in enumerate(exact_ranks_raw, start=1):
+            for r_idx, (_, _, _, _, cid, kw) in enumerate(exact_ranks_raw, start=1):
                 _add_rrf(cid, 1.3, r_idx, f"exact:{kw}")
 
             # Signal B: Weighted FTS5 BM25 (3.0 title, 2.5 keys, 1.0 entry, 0.8 description)
@@ -2722,14 +3026,14 @@ class RPGRAGIndex:
             # Signal C: 1-hop entity graph expansion with soft hub decay
             if texts:
                 for ent in _extract_rpg_query_entities(combined_query, max_entities=16):
-                    seed_entities.add(ent)
+                    _add_seed(ent)
                 if bm25_cids[:5]:
                     for cid in bm25_cids[:5]:
                         t = (by_id[cid].get("title") or "").strip().lower()
                         if t and len(t) >= 2:
-                            seed_entities.add(t)
+                            _add_seed(t)
                 if seed_entities:
-                    se_list = list(seed_entities)[:32]
+                    se_list = seed_entities[:32]
                     ph = ",".join("?" for _ in se_list)
                     g_rows = conn.execute(
                         f"SELECT entity, chunk_id FROM entity_links "
@@ -2762,10 +3066,11 @@ class RPGRAGIndex:
 
             # Signal D: Optional vector cosine (OFF unless enabled in LLM menu / per-story override)
             if embedding_cfg and embedding_cfg.get("enabled") and embedding_cfg.get("base_url") and combined_query.strip():
+                active_emb_model = str(embedding_cfg.get("model") or "").strip() or "default"
                 q_vecs = fetch_embeddings(
-                    [combined_query[:2000]],
+                    [combined_query[-2000:]],
                     base_url=str(embedding_cfg.get("base_url") or ""),
-                    model=str(embedding_cfg.get("model") or ""),
+                    model=active_emb_model,
                     api_key=str(embedding_cfg.get("api_key") or ""),
                     timeout=8.0,
                 )
@@ -2775,8 +3080,10 @@ class RPGRAGIndex:
                     for cid, d in by_id.items():
                         if d["is_pinned"]:
                             continue
+                        if (d.get("embed_model") or "") not in ("", active_emb_model):
+                            continue
                         ev = _unpack_vec(d.get("embedding"))
-                        if not ev:
+                        if not ev or len(ev) != len(qv):
                             continue
                         sim = _cosine_sim(qv, ev)
                         if sim >= 0.25:
@@ -2808,15 +3115,17 @@ class RPGRAGIndex:
         used_tokens = 0
 
         for item in pinned_items:
-            d_clean = {k: v for k, v in item.items() if k != "embedding"}
-            norm = re.sub(r"\s+", " ", (d_clean.get("entry_text") or "").strip()).lower()
-            if not norm or norm in seen_entries:
+            d_clean = {k: v for k, v in item.items() if k not in ("embedding", "embed_model")}
+            norm_text = re.sub(r"\s+", " ", (d_clean.get("entry_text") or "").strip()).lower()
+            norm_title = re.sub(r"\s+", " ", (d_clean.get("title") or "").strip()).lower()
+            norm_key = f"{norm_title}\x1f{norm_text}"
+            if not norm_text or norm_key in seen_entries:
                 continue
             line = _format_rpg_entry_line(d_clean)
             tok = est_tok(f"- {line}\n")
-            if budget > 0 and used_tokens + tok > budget and picked_pinned:
+            if budget > 0 and used_tokens + tok > budget:
                 continue
-            seen_entries.add(norm)
+            seen_entries.add(norm_key)
             d_clean["reasons"] = ["pinned"]
             d_clean["tokens"] = tok
             picked_pinned.append(d_clean)
@@ -2837,14 +3146,17 @@ class RPGRAGIndex:
             # Always let exact tag matches bypass the score floor
             if cid not in exact_cids and final < score_floor:
                 continue
-            norm = re.sub(r"\s+", " ", (d_clean.get("entry_text") or "").strip()).lower()
-            if not norm or norm in seen_entries:
+            d_clean.pop("embed_model", None)
+            norm_text = re.sub(r"\s+", " ", (d_clean.get("entry_text") or "").strip()).lower()
+            norm_title = re.sub(r"\s+", " ", (d_clean.get("title") or "").strip()).lower()
+            norm_key = f"{norm_title}\x1f{norm_text}"
+            if not norm_text or norm_key in seen_entries:
                 continue
             line = _format_rpg_entry_line(d_clean)
             tok = est_tok(f"- {line}\n")
             if budget > 0 and used_tokens + tok > budget:
                 continue
-            seen_entries.add(norm)
+            seen_entries.add(norm_key)
             d_clean["tokens"] = tok
             picked_dynamic.append(d_clean)
             reasons_out.append({

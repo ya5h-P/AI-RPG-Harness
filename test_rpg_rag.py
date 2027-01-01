@@ -467,6 +467,124 @@ class TestRPGRAG(unittest.TestCase):
         all_msg_text = "\n".join(m["content"] for m in plan["messages"])
         self.assertIn("The obsidian key unlocks the vault.", all_msg_text)
 
+    def test_batch4_medium_cjk_like_metadata_cycle_and_embeddings(self) -> None:
+        from unittest import mock
+
+        sid = "s_b4_med"
+        # #240: CJK-adjacent ASCII exact match ("Alice" in "Aliceは魔法使い", "C++" in "私はC++を使う")
+        self.rag.upsert_entry(sid, "card:alice", title="Alice", keys_text="Alice", entry_text="Alice is a mage.")
+        self.rag.upsert_entry(sid, "card:cpp", title="C++", keys_text="C++", entry_text="C++ programming language.")
+        res_cjk = self.rag.search_lore(sid, ["Aliceは魔法使いで、私はC++を使う。"], card_budget_tokens=1500)
+        hit_keys = {it["entry_key"] for it in res_cjk["dynamic"]}
+        self.assertIn("card:alice", hit_keys)
+        self.assertIn("card:cpp", hit_keys)
+
+        # #240: LIKE wildcard escaping in list_entries
+        res_pct = self.rag.list_entries(sid, q="%")
+        self.assertEqual(res_pct["total"], 0)
+        self.rag.upsert_entry(sid, "card:pct", title="100% Pure", keys_text="pure", entry_text="100% pure gold.")
+        self.assertEqual(self.rag.list_entries(sid, q="%")["total"], 1)
+
+        # #240: Metadata-only update (story_day_from) is NOT silently dropped
+        self.rag.upsert_entry(sid, "card:meta", title="Meta", keys_text="meta", entry_text="Body.", story_day_from=1)
+        self.rag.upsert_entry(sid, "card:meta", title="Meta", keys_text="meta", entry_text="Body.", story_day_from=5)
+        self.assertEqual(self.rag.get_entry(sid, "card:meta")["story_day_from"], 5)
+
+        # #240: supersede_entry rejects nonexistent target and cycles (A -> B -> A)
+        self.assertFalse(self.rag.supersede_entry(sid, "card:alice", "card:does_not_exist"))
+        self.assertTrue(self.rag.supersede_entry(sid, "card:alice", "card:cpp", story_day_invalid=3))
+        self.assertFalse(self.rag.supersede_entry(sid, "card:cpp", "card:alice"))
+
+        # #240: Vector query slices newest text [-2000:]
+        captured_inputs: list[str] = []
+
+        def _fake_embed(texts, **kw):
+            captured_inputs.extend(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+        long_old = "OLD_PREFIX " * 300
+        tail_new = "NEW_TAIL_MARKER"
+        with mock.patch.object(rag, "fetch_embeddings", side_effect=_fake_embed):
+            self.rag.search_lore(
+                sid,
+                [long_old + tail_new],
+                card_budget_tokens=1500,
+                embedding_cfg={"enabled": True, "base_url": "http://127.0.0.1:8080", "model": "m1"},
+            )
+        self.assertTrue(captured_inputs)
+        self.assertIn("NEW_TAIL_MARKER", captured_inputs[-1])
+
+        # #168: embed_missing_entries filters by embed_model and guards concurrent edits
+        with mock.patch.object(rag, "fetch_embeddings", return_value=[[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]):
+            n1 = self.rag.embed_missing_entries(sid, base_url="http://127.0.0.1:8080", model="model-a")
+            self.assertEqual(n1, 3)  # card:alice is superseded, so 3 active entries embedded
+        # Switching model re-embeds active entries
+        with mock.patch.object(rag, "fetch_embeddings", return_value=[[1.0, 0.0], [0.0, 1.0], [0.5, 0.5]]):
+            n2 = self.rag.embed_missing_entries(sid, base_url="http://127.0.0.1:8080", model="model-b")
+            self.assertEqual(n2, 3)
+
+    def test_batch5_medium_rewind_middle_upsert_bitemporal_and_db_hardening(self) -> None:
+        import stat
+        from unittest import mock
+
+        sid = "s_b5_med"
+        # #170: Middle-segment rewind preserves newer surviving edits (seg1 -> seg2 -> seg3, delete seg2)
+        self.rag.upsert_entry(
+            sid, "npc:alice", title="Alice", keys_text="Alice", entry_text="v1",
+            origin_seg_id="seg1", record_history=True,
+        )
+        self.rag.upsert_entry(
+            sid, "npc:alice", title="Alice", keys_text="Alice", entry_text="v2",
+            origin_seg_id="seg2", record_history=True,
+        )
+        self.rag.upsert_entry(
+            sid, "npc:alice", title="Alice", keys_text="Alice", entry_text="v3",
+            origin_seg_id="seg3", record_history=True,
+        )
+        self.rag.rewind_for_segments(sid, ["seg2"])
+        self.assertEqual(self.rag.get_entry(sid, "npc:alice")["entry_text"], "v3")
+        # Rewinding seg3 now falls back cleanly to v1 (via relinked history)
+        self.rag.rewind_for_segments(sid, ["seg3"])
+        self.assertEqual(self.rag.get_entry(sid, "npc:alice")["entry_text"], "v1")
+
+        # #169: upsert_entry preserves superseded_by & story_day_invalid, and clears embedding on keys_text change
+        self.rag.upsert_entry(sid, "card:old", title="Old", keys_text="k1", entry_text="Body", embedding=[1.0, 0.0], embed_model="m1")
+        self.rag.upsert_entry(sid, "card:new", title="New", keys_text="k2", entry_text="New body")
+        self.assertTrue(self.rag.supersede_entry(sid, "card:old", "card:new", story_day_invalid=7))
+        self.rag.upsert_entry(sid, "card:old", title="Old", keys_text="k1, k_extra", entry_text="Body")
+        updated = self.rag.get_entry(sid, "card:old")
+        self.assertEqual(updated["superseded_by"], "card:new")
+        self.assertEqual(updated["story_day_invalid"], 7)
+        conn = self.rag._connect()
+        try:
+            emb_row = conn.execute(
+                "SELECT embedding FROM chunks WHERE story_id = ? AND entry_key = ?",
+                (sid, "card:old"),
+            ).fetchone()
+            self.assertIsNone(emb_row["embedding"])
+        finally:
+            conn.close()
+
+        # #172: DB permissions are 0o600 and _connect() closes fd on PRAGMA failure
+        mode = stat.S_IMODE(self.rag.db_path.stat().st_mode)
+        self.assertEqual(mode, 0o600)
+
+        closed = {"flag": False}
+
+        class _FakeConn:
+            row_factory = None
+
+            def execute(self, _sql):
+                raise rag.sqlite3.OperationalError("simulated pragma failure")
+
+            def close(self):
+                closed["flag"] = True
+
+        with mock.patch.object(rag.sqlite3, "connect", return_value=_FakeConn()):
+            with self.assertRaises(rag.sqlite3.OperationalError):
+                self.rag._connect()
+        self.assertTrue(closed["flag"])
+
 
 if __name__ == "__main__":
     unittest.main()

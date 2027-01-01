@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import collections
 import copy
 import errno
 import gzip
@@ -16,6 +17,7 @@ import os
 import re
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -139,6 +141,7 @@ REQUEST_BODY_TIMEOUT_SECONDS = max(
 def _log_server_error(context: str, exc: BaseException) -> None:
     _logger.warning("%s: %s: %s", context, type(exc).__name__, exc)
 
+APP_VERSION = "0x01"
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080").rstrip("/")
 _BOOT_LLM_URL = LLM_URL
 CHAT_MODE = os.environ.get("CHAT_MODE", "").strip().lower() in ("1", "true", "yes")
@@ -147,6 +150,9 @@ _RPG_RAG_INSTANCE_LOCK = threading.Lock()
 _RAG_INSTANCE: rag.ChatRAGIndex | None = None
 _RPG_RAG_INSTANCE: rag.RPGRAGIndex | None = None
 _RPG_RAG_SETTINGS_PATH = DATA_DIR / "rpg_rag_settings.json"
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_CACHE: dict[tuple[str, int, int], tuple[bytes, bytes | None, str, str]] = {}
+_STATIC_CACHE_MAX = 64
 
 
 def _get_rag_index() -> rag.ChatRAGIndex:
@@ -421,7 +427,9 @@ _discovered_model_max_ctx: dict[str, dict[str, int]] = {}
 _discovered_thinking_levels_cache: dict[str, list[str]] = {}
 _discovered_model_thinking_cache: dict[str, dict[str, str]] = {}
 _llama_slot_count_cache: dict[str, tuple[int, float]] = {}
-_chronicle_schema_support: dict[tuple[str, str], bool] = {}
+_chronicle_schema_support: dict[tuple[str, str], Any] = {}
+_CHRONICLE_SCHEMA_DISABLE_TTL = 300.0
+_CHRONICLE_SCHEMA_FAIL_THRESHOLD = 2
 _LLAMA_SLOT_CACHE_TTL = 60.0
 
 
@@ -491,6 +499,7 @@ def _probe_llama_slot_count(cfg: dict[str, Any], *, timeout: float = 1.5) -> int
     if not _is_llama_cpp(cfg):
         return 1
     base = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
+    root = _llama_root_url(base)
     now = time.monotonic()
     with _llm_cache_lock:
         cached = _llama_slot_count_cache.get(base)
@@ -499,7 +508,7 @@ def _probe_llama_slot_count(cfg: dict[str, Any], *, timeout: float = 1.5) -> int
     count = 1
     try:
         req = urllib.request.Request(
-            f"{base}/slots",
+            f"{root}/slots",
             headers=_llm_headers(str(cfg.get("api_key") or "")),
             method="GET",
         )
@@ -514,14 +523,43 @@ def _probe_llama_slot_count(cfg: dict[str, Any], *, timeout: float = 1.5) -> int
     return count
 
 
+def _record_chronicle_schema_failure(url: str, model_id: str) -> None:
+    key = (str(url or "").rstrip("/"), str(model_id or "").strip().lower())
+    now = time.monotonic()
+    with _llm_cache_lock:
+        prev = _chronicle_schema_support.get(key)
+        count = 1
+        if isinstance(prev, tuple) and len(prev) == 2:
+            prev_count, prev_ts = prev
+            if (now - float(prev_ts)) < _CHRONICLE_SCHEMA_DISABLE_TTL:
+                count = int(prev_count) + 1
+        _chronicle_schema_support[key] = (count, now)
+
+
+def _record_chronicle_schema_success(url: str, model_id: str) -> None:
+    key = (str(url or "").rstrip("/"), str(model_id or "").strip().lower())
+    with _llm_cache_lock:
+        _chronicle_schema_support.pop(key, None)
+
+
 def _should_use_json_schema(cfg: dict[str, Any], model_id: str) -> bool:
     """Decide Tier 1 (json_schema GBNF/structured output) vs Tier 2 ('{' prefill) for Chronicle."""
     url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
     mid = str(model_id or "").strip()
     key = (url, mid.lower())
+    now = time.monotonic()
     with _llm_cache_lock:
         cached = _chronicle_schema_support.get(key)
-    if cached is not None:
+        if isinstance(cached, tuple) and len(cached) == 2:
+            fail_count, fail_ts = cached
+            if (now - float(fail_ts)) >= _CHRONICLE_SCHEMA_DISABLE_TTL:
+                _chronicle_schema_support.pop(key, None)
+                cached = None
+            elif int(fail_count) >= _CHRONICLE_SCHEMA_FAIL_THRESHOLD:
+                return False
+            else:
+                cached = None
+    if isinstance(cached, bool):
         return cached
     mid_l = mid.lower()
     # Soft-only thinking models like Inkling need '{' assistant prefill to suppress CoT reliably.
@@ -532,6 +570,14 @@ def _should_use_json_schema(cfg: dict[str, Any], model_id: str) -> bool:
         return bool(mid_l or _is_openai_api(cfg) or _is_openrouter(cfg))
     # On llama.cpp, enable Tier 1 GBNF json_schema only when model identity is discovered & non-Inkling.
     return bool(mid_l and mid_l != "local")
+
+
+def _llama_root_url(base_url: str) -> str:
+    """Strip a trailing `/v1` segment before appending llama.cpp native paths (`/slots`, `/props`, `/tokenize`)."""
+    clean = str(base_url or "").rstrip("/")
+    if clean.endswith("/v1"):
+        clean = clean[:-3].rstrip("/")
+    return clean
 
 
 def _v1_url(base_url: str, endpoint: str) -> str:
@@ -644,13 +690,39 @@ _MAX_SSE_LINE_BYTES = 1 * 1024 * 1024
 
 
 def _read_bounded_bytes(resp: Any, max_bytes: int = _MAX_UPSTREAM_JSON_BYTES) -> bytes:
-    try:
-        data = resp.read(max_bytes + 1)
-    except TypeError:
-        data = resp.read()
+    data = resp.read(max_bytes + 1)
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("Upstream response returned non-bytes data")
     if len(data) > max_bytes:
         raise ValueError("Upstream response exceeded size limit")
-    return data
+    return bytes(data)
+
+
+def _extract_upstream_error_detail(raw_bytes: bytes, max_chars: int = 200) -> str:
+    """Extract a short, sanitized error message from an upstream 4xx response body."""
+    if not raw_bytes:
+        return ""
+    text = raw_bytes.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    msg = ""
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            msg = str(err.get("message") or err.get("detail") or err.get("type") or "")
+        elif err is not None:
+            msg = str(err)
+        if not msg:
+            msg = str(parsed.get("message") or parsed.get("detail") or "")
+    elif not text.lower().startswith(("<!doctype", "<html")):
+        msg = text.splitlines()[0]
+    msg = re.sub(r"[\x00-\x1f\x7f]+", " ", msg)
+    msg = re.sub(r"\s+", " ", msg).strip()
+    return msg[:max_chars]
 
 
 def _safe_urlopen(req: urllib.request.Request, timeout: float = 3.0):
@@ -687,11 +759,14 @@ def _is_openai_api(cfg: dict[str, Any]) -> bool:
     return host == "api.openai.com" or host.endswith(".openai.com")
 
 
+_OPENAI_REASONING_MODEL_RE = re.compile(r"(?:^|[/:_-])(?:o1|o3|o4|gpt-5)(?:$|[._:-])")
+
+
 def _is_openai_reasoning_model(cfg: dict[str, Any], model_id: str) -> bool:
     if not _is_openai_api(cfg):
         return False
     mid = str(model_id or "").strip().lower()
-    return any(m in mid for m in ("o1", "o3", "o4", "gpt-5"))
+    return bool(_OPENAI_REASONING_MODEL_RE.search(mid))
 
 
 def _fetch_and_cache_models(active_url: str, api_key: str, *, timeout: float = 3.0) -> list[str]:
@@ -887,7 +962,7 @@ def _build_chat_payload(
                 payload["reasoning_effort"] = effort
     elif _is_openrouter(cfg):
         payload["reasoning"] = {"enabled": False}
-    else:
+    elif openai_reasoning:
         payload["reasoning_effort"] = "none"
     return payload
 
@@ -904,7 +979,105 @@ _url_import_semaphore = threading.BoundedSemaphore(
     max(1, int(os.environ.get("MAX_CONCURRENT_URL_IMPORTS", "2") or 2))
 )
 _auto_tag_semaphore = threading.BoundedSemaphore(2)
+_upload_semaphore = threading.BoundedSemaphore(
+    max(1, int(os.environ.get("MAX_CONCURRENT_UPLOADS", "4") or 4))
+)
+_chronicle_wait_sem = threading.BoundedSemaphore(
+    max(2, int(os.environ.get("MAX_CONCURRENT_CHRONICLE_WAITS", "8") or 8))
+)
+_CHRONICLE_WAIT_MAX_SECONDS = 5.0
+_embed_semaphore = threading.BoundedSemaphore(
+    max(1, int(os.environ.get("MAX_CONCURRENT_EMBEDS", "4") or 4))
+)
+MAX_CONCURRENT_GENERATIONS = max(2, int(os.environ.get("MAX_CONCURRENT_GENERATIONS", "16") or 16))
+_generation_jobs_sem = threading.BoundedSemaphore(MAX_CONCURRENT_GENERATIONS)
+_upload_quota_lock = threading.Lock()
 MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_JSON_BODY_BYTES = 21 * 1024 * 1024
+MAX_UPLOADS_TOTAL_BYTES = max(
+    1024 * 1024,
+    int(os.environ.get("MAX_UPLOADS_TOTAL_BYTES", str(500 * 1024 * 1024)) or (500 * 1024 * 1024)),
+)
+MIN_AUTH_TOKEN_LEN = 24
+_MAX_GENERATION_JOB_EVENTS = max(
+    100, int(os.environ.get("MAX_GENERATION_JOB_EVENTS", "10000") or 10000)
+)
+
+
+class _SlidingWindowRateLimiter:
+    """Thread-safe per-key sliding-window rate limiter with bounded key table."""
+
+    def __init__(self, max_events: int, window_seconds: float, max_keys: int = 2048) -> None:
+        self.max_events = max(1, int(max_events))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self.max_keys = max(64, int(max_keys))
+        self._lock = threading.Lock()
+        self._buckets: dict[str, collections.deque[float]] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+        for k in stale:
+            self._buckets.pop(k, None)
+        while len(self._buckets) > self.max_keys:
+            oldest_key = next(iter(self._buckets))
+            self._buckets.pop(oldest_key, None)
+
+    def is_limited(self, key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            dq = self._buckets.get(key)
+            if not dq:
+                return False
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if not dq:
+                self._buckets.pop(key, None)
+                return False
+            return len(dq) >= self.max_events
+
+    def record(self, key: str) -> bool:
+        """Record an event and return True if the key is now rate-limited."""
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            if len(self._buckets) >= self.max_keys and key not in self._buckets:
+                self._prune_locked(now)
+            dq = self._buckets.get(key)
+            if dq is None:
+                dq = collections.deque()
+                self._buckets[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+            return len(dq) > self.max_events
+
+    def allow(self, key: str) -> bool:
+        """Consume one slot if within limit; return False when rate-limited."""
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            if len(self._buckets) >= self.max_keys and key not in self._buckets:
+                self._prune_locked(now)
+            dq = self._buckets.get(key)
+            if dq is None:
+                dq = collections.deque()
+                self._buckets[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_events:
+                return False
+            dq.append(now)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+_auth_fail_limiter = _SlidingWindowRateLimiter(max_events=20, window_seconds=60.0)
+_script_test_limiter = _SlidingWindowRateLimiter(max_events=30, window_seconds=60.0)
 STREAM_TOTAL_DEADLINE_SECONDS = max(
     30.0, float(os.environ.get("LLM_STREAM_DEADLINE_SECONDS", "600") or 600)
 )
@@ -923,11 +1096,13 @@ class _GenerationJob:
         self.story_id = story_id
         self.cond = threading.Condition()
         self.events: list[tuple[str, dict[str, Any]]] = []
+        self._event_offset: int = 0
         self.done = False
         self.cancel_event = threading.Event()
         self._active_sock_lock = threading.Lock()
         self._active_sock: Any = None
         self.finished_at: float | None = None
+        self._sem_acquired: bool = False
 
     def register_socket(self, sock: Any) -> None:
         with self._active_sock_lock:
@@ -965,14 +1140,71 @@ class _GenerationJob:
     def emit(self, event_name: str, payload: dict[str, Any]) -> None:
         with self.cond:
             self.events.append((event_name, payload))
+            if len(self.events) > _MAX_GENERATION_JOB_EVENTS:
+                drop = len(self.events) - _MAX_GENERATION_JOB_EVENTS
+                del self.events[:drop]
+                self._event_offset += drop
             self.cond.notify_all()
 
+    def slice_events(self, cursor: int) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+        start = max(0, cursor - self._event_offset)
+        batch = list(self.events[start:])
+        return batch, self._event_offset + len(self.events)
+
     def finish(self) -> None:
+        release_sem = False
         with self.cond:
             if not self.done:
                 self.done = True
                 self.finished_at = time.time()
+            if self._sem_acquired:
+                self._sem_acquired = False
+                release_sem = True
             self.cond.notify_all()
+        if release_sem:
+            _generation_jobs_sem.release()
+
+
+class _ChronicleCancelHandle:
+    """Thread-local socket cancellation handle for in-flight Chronicle LLM calls."""
+
+    def __init__(self) -> None:
+        self.cancel_event = threading.Event()
+        self._lock = threading.Lock()
+        self._active_sock: Any = None
+
+    def register_socket(self, sock: Any) -> None:
+        with self._lock:
+            if self.cancel_event.is_set():
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                raise OSError("Chronicle update cancelled")
+            self._active_sock = sock
+
+    def clear_socket(self) -> None:
+        with self._lock:
+            self._active_sock = None
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        with self._lock:
+            sock = self._active_sock
+            self._active_sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
 _generation_jobs_lock = threading.Lock()
@@ -1058,7 +1290,10 @@ def _reserve_generation_job_for_stream(story_id: str) -> tuple[_GenerationJob | 
                     existing = _generation_jobs.get(story_id)
                     if existing is not None and not existing.done:
                         return None, "generating"
+                    if not _generation_jobs_sem.acquire(blocking=False):
+                        return None, "capacity"
                     job = _GenerationJob(story_id)
+                    job._sem_acquired = True
                     _generation_jobs[story_id] = job
                     return job, ""
         allow_concurrent = _can_run_chronicle_concurrently()
@@ -1162,13 +1397,14 @@ def _infer_thinking_levels_from_model(model_id: str | None, thinking_mode: str) 
 def _probe_llama_props(active_url: str, api_key: str) -> tuple[int | None, str | None, list[str] | None]:
     """Query llama.cpp /props (and fallback /slots) for context limit, thinking mode, and supported effort levels."""
     base = active_url.rstrip("/")
+    root = _llama_root_url(base)
     headers = _llm_headers(api_key)
     found_ctx: int | None = None
     found_thinking: str | None = None
     found_levels: list[str] | None = None
     for path in ("/props", "/slots"):
         try:
-            req = urllib.request.Request(f"{base}{path}", headers=headers, method="GET")
+            req = urllib.request.Request(f"{root}{path}", headers=headers, method="GET")
             with _safe_urlopen(req, timeout=1.5) as resp:
                 data = json.loads(_read_bounded_bytes(resp).decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
@@ -1628,17 +1864,28 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         expected_cookie = self._auth_cookie_value(expected_token)
         return hmac.compare_digest(morsel.value.encode("utf-8"), expected_cookie.encode("utf-8"))
 
+    def _client_ip(self) -> str:
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, tuple) and addr:
+            return str(addr[0])
+        return "unknown"
+
     def _check_auth(self, path: str) -> bool:
         expected_token = os.environ.get("APP_AUTH_TOKEN", "").strip()
         if expected_token and path.startswith("/api/"):
             if self.command == "POST" and path in ("/api/auth/login", "/api/auth/logout"):
                 return True
+            client_ip = self._client_ip()
+            if _auth_fail_limiter.is_limited(client_ip):
+                self._send_error_json(429, "Too many failed authentication attempts; try again later")
+                return False
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             expected_hdr = f"Bearer {expected_token}"
             if hmac.compare_digest(auth_hdr.encode("utf-8"), expected_hdr.encode("utf-8")):
                 return True
             if self._has_valid_auth_cookie(expected_token):
                 return True
+            _auth_fail_limiter.record(client_ip)
             self._send_error_json(401, "Unauthorized")
             return False
         return True
@@ -1674,7 +1921,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         parsed_path = urllib.parse.urlparse(self.path).path
         return self._check_auth(parsed_path)
 
-    def _read_json_body(self, *, allow_list: bool = False) -> Any:
+    def _read_json_body(self, *, allow_list: bool = False, max_bytes: int = MAX_JSON_BODY_BYTES) -> Any:
         if self.headers.get("Transfer-Encoding"):
             raise _UnsupportedTransferEncodingError("Transfer-Encoding is not supported")
         cl_headers = self.headers.get_all("Content-Length") or []
@@ -1687,7 +1934,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[0-9]+", raw_len):
                 raise ValueError("Invalid Content-Length header")
             length = int(raw_len)
-        if length > MAX_JSON_BODY_BYTES:
+        if length > max_bytes:
             raise _PayloadTooLargeError("Request body too large")
         if length == 0:
             return {}
@@ -1730,9 +1977,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return parsed
 
-    def _read_json_or_error(self, *, allow_list: bool = False, context: str = "_read_json_body") -> tuple[Any, bool]:
+    def _read_json_or_error(
+        self,
+        *,
+        allow_list: bool = False,
+        max_bytes: int = MAX_JSON_BODY_BYTES,
+        context: str = "_read_json_body",
+    ) -> tuple[Any, bool]:
         try:
-            return self._read_json_body(allow_list=allow_list), True
+            return self._read_json_body(allow_list=allow_list, max_bytes=max_bytes), True
         except _UnsupportedTransferEncodingError as e:
             self._send_error_json(501, str(e))
         except _PayloadTooLargeError as e:
@@ -1810,27 +2063,66 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        content = target.read_bytes()
-        mime, _ = mimetypes.guess_type(str(target))
-        mime = mime or "application/octet-stream"
-        is_text = mime.startswith("text/") or mime in (
-            "application/javascript",
-            "application/json",
-            "image/svg+xml",
-            "application/xml",
-        )
-        content_type = f"{mime}; charset=utf-8" if is_text else mime
+        try:
+            st = target.stat()
+        except OSError:
+            body = b"Not found"
+            self.send_response(HTTPStatus.NOT_FOUND)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        cache_key = (str(target), st.st_mtime_ns, st.st_size)
+        with _STATIC_CACHE_LOCK:
+            cached = _STATIC_CACHE.get(cache_key)
+        if cached is None:
+            raw_content = target.read_bytes()
+            mime, _ = mimetypes.guess_type(str(target))
+            mime = mime or "application/octet-stream"
+            is_text = mime.startswith("text/") or mime in (
+                "application/javascript",
+                "application/json",
+                "image/svg+xml",
+                "application/xml",
+            )
+            content_type = f"{mime}; charset=utf-8" if is_text else mime
+            gz_content = gzip.compress(raw_content, compresslevel=5) if (is_text and len(raw_content) >= 1024) else None
+            etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            cached = (raw_content, gz_content, content_type, etag)
+            with _STATIC_CACHE_LOCK:
+                if len(_STATIC_CACHE) >= _STATIC_CACHE_MAX:
+                    _STATIC_CACHE.clear()
+                _STATIC_CACHE[cache_key] = cached
+
+        raw_content, gz_content, content_type, etag = cached
+        cache_ctrl = "no-store" if content_type.startswith("text/html") else "no-cache"
+        if_none_match = self.headers.get("If-None-Match", "") if getattr(self, "headers", None) else ""
+        if if_none_match and etag in [tok.strip() for tok in if_none_match.split(",")]:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            if gz_content is not None:
+                self.send_header("Vary", "Accept-Encoding")
+            self._send_security_headers()
+            self.end_headers()
+            return
+
         accept_enc = self.headers.get("Accept-Encoding", "") if getattr(self, "headers", None) else ""
-        use_gzip = is_text and "gzip" in accept_enc.lower() and len(content) >= 1024
-        if use_gzip:
-            content = gzip.compress(content, compresslevel=5)
+        use_gzip = gz_content is not None and "gzip" in accept_enc.lower()
+        content = gz_content if use_gzip and gz_content is not None else raw_content
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
+        self.send_header("ETag", etag)
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
+        if gz_content is not None:
             self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_ctrl)
         self._send_security_headers()
         self.end_headers()
         self.wfile.write(content)
@@ -1862,19 +2154,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 batch: list[tuple[str, dict[str, Any]]] = []
                 send_keepalive = False
                 with job.cond:
-                    if idx < len(job.events):
-                        batch = list(job.events[idx:])
-                        idx += len(batch)
-                    elif job.done:
-                        return
-                    else:
-                        job.cond.wait(timeout=15.0)
-                        if idx < len(job.events):
-                            batch = list(job.events[idx:])
-                            idx += len(batch)
-                        elif job.done:
+                    batch, idx = job.slice_events(idx)
+                    if not batch:
+                        if job.done:
                             return
-                        else:
+                        job.cond.wait(timeout=15.0)
+                        batch, idx = job.slice_events(idx)
+                        if not batch:
+                            if job.done:
+                                return
                             send_keepalive = True
 
                 if send_keepalive:
@@ -1919,8 +2207,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not expected_token:
                 self._send_json(200, {"ok": True, "auth_required": False})
                 return
+            client_ip = self._client_ip()
+            if _auth_fail_limiter.is_limited(client_ip):
+                self._send_error_json(429, "Too many failed authentication attempts; try again later")
+                return
             supplied = str(body.get("token") or "").strip()
             if not hmac.compare_digest(supplied.encode("utf-8"), expected_token.encode("utf-8")):
+                _auth_fail_limiter.record(client_ip)
                 self._send_error_json(401, "Invalid authentication token")
                 return
             cookie_val = self._auth_cookie_value(expected_token)
@@ -2198,8 +2491,26 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 raw_spoilers = qs.get("spoilers", [None])[0]
                 include_spoilers = None if raw_spoilers is None else (raw_spoilers in ("1", "true", "yes"))
                 if want_wait and _is_chronicle_updating(story_id):
-                    _wait_chronicle_idle(story_id, timeout=30.0)
-                story = load_story(story_id)
+                    acquired_waiter = False
+                    with _chronicle_lock:
+                        if story_id not in _chronicle_waiters:
+                            _chronicle_waiters.add(story_id)
+                            acquired_waiter = True
+                    if acquired_waiter:
+                        try:
+                            if _chronicle_wait_sem.acquire(blocking=False):
+                                try:
+                                    _wait_chronicle_idle(story_id, timeout=_CHRONICLE_WAIT_MAX_SECONDS)
+                                finally:
+                                    _chronicle_wait_sem.release()
+                        finally:
+                            with _chronicle_lock:
+                                _chronicle_waiters.discard(story_id)
+                try:
+                    story = load_story(story_id, raise_on_corrupt=True)
+                except CorruptStoryError:
+                    self._send_error_json(500, "Story data is corrupted")
+                    return
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
@@ -2273,7 +2584,18 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             and post_parts[3] == "cards"
             and post_parts[4] == "import"
         )
-        body, ok_body = self._read_json_or_error(allow_list=allow_list_body, context="POST _read_json_body")
+        is_upload_body = (
+            len(post_parts) == 4
+            and post_parts[0] == "api"
+            and post_parts[1] == "stories"
+            and post_parts[3] == "uploads"
+        )
+        body_limit = MAX_UPLOAD_JSON_BODY_BYTES if is_upload_body else MAX_JSON_BODY_BYTES
+        body, ok_body = self._read_json_or_error(
+            allow_list=allow_list_body,
+            max_bytes=body_limit,
+            context="POST _read_json_body",
+        )
         if not ok_body:
             return
 
@@ -2282,8 +2604,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if not expected_token:
                 self._send_json(200, {"ok": True, "auth_required": False})
                 return
+            client_ip = self._client_ip()
+            if _auth_fail_limiter.is_limited(client_ip):
+                self._send_error_json(429, "Too many failed authentication attempts; try again later")
+                return
             supplied = str(body.get("token") or "").strip()
             if not hmac.compare_digest(supplied.encode("utf-8"), expected_token.encode("utf-8")):
+                _auth_fail_limiter.record(client_ip)
                 self._send_error_json(401, "Invalid authentication token")
                 return
             cookie_val = self._auth_cookie_value(expected_token)
@@ -2359,6 +2686,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/scripts/test":
+            if not _script_test_limiter.allow(self._client_ip()):
+                self._send_error_json(429, "Too many script test requests; try again shortly")
+                return
             res = run_js_hook(
                 hook=str(body.get("hook") or "input"),
                 code=str(body.get("code") or ""),
@@ -2432,9 +2762,21 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._send_error_json(400, str(e))
                 return
+            except TimeoutError as e:
+                _log_server_error("POST /api/scenarios/import-url", e)
+                self._send_error_json(504, "AI Dungeon URL import timed out")
+                return
+            except FileNotFoundError as e:
+                _log_server_error("POST /api/scenarios/import-url", e)
+                self._send_error_json(503, str(e) or "Node.js (>=22.13) is required for URL imports")
+                return
             except Exception as e:
                 _log_server_error("POST /api/scenarios/import-url", e)
-                self._send_error_json(502, "Failed to fetch AI Dungeon scenario")
+                msg = str(e)
+                if "playwright" in msg.lower() or "firefox" in msg.lower() or "node_not_found" in msg.lower():
+                    self._send_error_json(503, "URL import dependency missing (Node.js >=22.13 / Playwright Firefox)")
+                else:
+                    self._send_error_json(502, "Failed to fetch AI Dungeon scenario")
                 return
             finally:
                 _url_import_semaphore.release()
@@ -2444,7 +2786,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(400, str(e))
                 return
             _schedule_auto_tag_imported_scenario(sc)
-            self._send_json(201, {"scenario": sc.to_dict()})
+            resp_payload: dict[str, Any] = {"scenario": sc.to_dict()}
+            meta = raw_obj.get("meta") if isinstance(raw_obj.get("meta"), dict) else None
+            if meta and (meta.get("truncated_options") or meta.get("failed_options")):
+                resp_payload["meta"] = meta
+            self._send_json(201, resp_payload)
             return
 
         parts = [p for p in path.split("/") if p]
@@ -2487,7 +2833,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             try:
                 tags = generate_scenario_tags(sc)
             except Exception as e:
-                self._send_error_json(502, f"Failed to generate tags: {e}")
+                _log_server_error("POST auto-tags", e)
+                self._send_error_json(502, "Failed to generate tags via LLM endpoint")
                 return
             with get_scenario_lock(scenario_id):
                 latest = load_scenario(scenario_id)
@@ -2535,6 +2882,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/stories":
             scenario_id = str(body.get("scenario_id") or "")
             title = body.get("title")
+            if title is not None and not isinstance(title, str):
+                self._send_error_json(400, "title must be a string")
+                return
             choice_id = body.get("choice_id")
             raw_ph = body.get("placeholder_answers")
             placeholder_answers = (
@@ -2617,9 +2967,16 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return
                 stats = import_story_cards_aidungeon(story, raw_cards)
                 if getattr(story, "mode", "rpg") != "chat":
-                    _get_rpg_rag_index().sync_story_cards_legacy(
+                    rpg_rag = _get_rpg_rag_index()
+                    rpg_rag.sync_story_cards_legacy(
                         story.id, story.story_cards, prune_missing_cards=False
                     )
+                    if getattr(story, "lore_backend", "legacy") != "rag":
+                        try:
+                            migrate_rpg_rag.index_chronicle_state(rpg_rag, story)
+                            rpg_rag.rebuild_entity_graph(story.id)
+                        except Exception as exc:
+                            _log_server_error("cards/import chronicle backfill", exc)
                     story.lore_backend = "rag"
                 save_story(story)
             self._send_json(200, {"stats": stats, "story": story.to_client_dict()})
@@ -2701,9 +3058,20 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "chunk_id": chunk_id, "muted": muted})
                 return
             if action == "rag-embed":
-                rag = _get_rag_index()
-                updated = rag.embed_missing_chunks(story_id)
-                self._send_json(200, {"updated": updated, "stats": rag.list_stats(story_id)})
+                if not _embed_semaphore.acquire(blocking=False):
+                    self._send_error_json(429, "Embedding busy; try again shortly")
+                    return
+                try:
+                    with get_story_lock(story_id):
+                        story = load_story(story_id)
+                        if story is None:
+                            self._send_error_json(404, "Story not found")
+                            return
+                    rag_idx = _get_rag_index()
+                    updated = rag_idx.embed_missing_chunks(story_id)
+                    self._send_json(200, {"updated": updated, "stats": rag_idx.list_stats(story_id)})
+                finally:
+                    _embed_semaphore.release()
                 return
             if action == "rag-migrate":
                 with get_story_lock(story_id):
@@ -2724,88 +3092,95 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, report)
                 return
             if action == "rag-action":
-                story = load_story(story_id)
-                if story is None:
-                    self._send_error_json(404, "Story not found")
-                    return
-                if getattr(story, "mode", "rpg") == "chat":
-                    self._send_error_json(400, "RPG RAG is not available for chat-mode stories")
-                    return
-                op = str(body.get("action") or "").strip().lower()
-                ekey = str(body.get("entry_key") or "").strip()
-                rpg_rag = _get_rpg_rag_index()
-                if op == "create":
-                    cid = uuid.uuid4().hex[:10]
-                    ekey = ekey or f"card:{cid}"
-                    rpg_rag.upsert_entry(
-                        story_id,
-                        ekey,
-                        entry_kind=str(body.get("entry_kind") or "card"),
-                        title=str(body.get("title") or "").strip(),
-                        keys_text=str(body.get("keys_text") or "").strip(),
-                        entry_text=str(body.get("entry_text") or "").strip(),
-                        description=str(body.get("description") or "").strip(),
-                        card_id=cid if ekey.startswith("card:") else "",
-                        source_type="manual_card",
-                        is_pinned=bool(body.get("is_pinned", False)),
-                        is_manual=True,
-                    )
-                    self._send_json(200, {"ok": True, "entry_key": ekey, "entry": rpg_rag.get_entry(story_id, ekey)})
-                    return
-                if op == "update" and ekey:
-                    existing = rpg_rag.get_entry(story_id, ekey)
-                    if not existing:
-                        self._send_error_json(404, "Entry not found")
+                with get_story_lock(story_id):
+                    story = load_story(story_id)
+                    if story is None:
+                        self._send_error_json(404, "Story not found")
                         return
-                    rpg_rag.upsert_entry(
-                        story_id,
-                        ekey,
-                        entry_kind=str(body.get("entry_kind") or existing["entry_kind"]),
-                        title=str(body.get("title") if "title" in body else existing["title"]).strip(),
-                        keys_text=str(body.get("keys_text") if "keys_text" in body else existing["keys_text"]).strip(),
-                        entry_text=str(body.get("entry_text") if "entry_text" in body else existing["entry_text"]).strip(),
-                        description=str(body.get("description") if "description" in body else existing["description"]).strip(),
-                        card_id=existing.get("card_id") or "",
-                        source_type=existing.get("source_type") or "manual_card",
-                        is_pinned=bool(body.get("is_pinned") if "is_pinned" in body else existing["is_pinned"]),
-                        is_muted=bool(body.get("is_muted") if "is_muted" in body else existing["is_muted"]),
-                        is_manual=True,
-                    )
-                    self._send_json(200, {"ok": True, "entry_key": ekey, "entry": rpg_rag.get_entry(story_id, ekey)})
-                    return
-                if op == "reindex":
-                    links = rpg_rag.rebuild_entity_graph(story_id)
-                    emb_cfg = _resolve_rpg_embedding_cfg(story)
-                    embedded = 0
-                    if emb_cfg:
-                        embedded = rpg_rag.embed_missing_entries(
+                    if getattr(story, "mode", "rpg") == "chat":
+                        self._send_error_json(400, "RPG RAG is not available for chat-mode stories")
+                        return
+                    op = str(body.get("action") or "").strip().lower()
+                    ekey = str(body.get("entry_key") or "").strip()
+                    rpg_rag = _get_rpg_rag_index()
+                    if op == "create":
+                        cid = uuid.uuid4().hex[:10]
+                        ekey = ekey or f"card:{cid}"
+                        rpg_rag.upsert_entry(
                             story_id,
-                            base_url=emb_cfg["base_url"],
-                            model=emb_cfg["model"],
-                            api_key=emb_cfg["api_key"],
+                            ekey,
+                            entry_kind=str(body.get("entry_kind") or "card"),
+                            title=str(body.get("title") or "").strip(),
+                            keys_text=str(body.get("keys_text") or "").strip(),
+                            entry_text=str(body.get("entry_text") or "").strip(),
+                            description=str(body.get("description") or "").strip(),
+                            card_id=(ekey.split(":", 1)[1] if ekey.startswith("card:") else ""),
+                            source_type="manual_card",
+                            is_pinned=bool(body.get("is_pinned", False)),
+                            is_manual=True,
                         )
-                    self._send_json(200, {"ok": True, "entity_links": links, "embedded": embedded, "stats": rpg_rag.list_stats(story_id)})
-                    return
-                if not ekey:
-                    self._send_error_json(400, "entry_key required")
-                    return
-                ok = False
-                if op == "pin":
-                    ok = rpg_rag.set_flags(story_id, ekey, is_pinned=True, is_manual=True)
-                elif op == "unpin":
-                    ok = rpg_rag.set_flags(story_id, ekey, is_pinned=False, is_manual=True)
-                elif op == "mute":
-                    ok = rpg_rag.set_flags(story_id, ekey, is_muted=True, is_manual=True)
-                elif op == "unmute":
-                    ok = rpg_rag.set_flags(story_id, ekey, is_muted=False, is_manual=True)
-                elif op == "restore":
-                    ok = rpg_rag.restore_entry(story_id, ekey)
-                elif op == "delete":
-                    ok = rpg_rag.delete_entry(story_id, ekey)
-                else:
-                    self._send_error_json(400, f"Unknown rag-action: {op}")
-                    return
-                self._send_json(200, {"ok": ok, "entry_key": ekey, "stats": rpg_rag.list_stats(story_id)})
+                        self._send_json(200, {"ok": True, "entry_key": ekey, "entry": rpg_rag.get_entry(story_id, ekey)})
+                        return
+                    if op == "update" and ekey:
+                        existing = rpg_rag.get_entry(story_id, ekey)
+                        if not existing:
+                            self._send_error_json(404, "Entry not found")
+                            return
+                        rpg_rag.upsert_entry(
+                            story_id,
+                            ekey,
+                            entry_kind=str(body.get("entry_kind") or existing["entry_kind"]),
+                            title=str(body.get("title") if "title" in body else existing["title"]).strip(),
+                            keys_text=str(body.get("keys_text") if "keys_text" in body else existing["keys_text"]).strip(),
+                            entry_text=str(body.get("entry_text") if "entry_text" in body else existing["entry_text"]).strip(),
+                            description=str(body.get("description") if "description" in body else existing["description"]).strip(),
+                            card_id=existing.get("card_id") or "",
+                            source_type=existing.get("source_type") or "manual_card",
+                            is_pinned=bool(body.get("is_pinned") if "is_pinned" in body else existing["is_pinned"]),
+                            is_muted=bool(body.get("is_muted") if "is_muted" in body else existing["is_muted"]),
+                            is_manual=True,
+                        )
+                        self._send_json(200, {"ok": True, "entry_key": ekey, "entry": rpg_rag.get_entry(story_id, ekey)})
+                        return
+                    if op == "reindex":
+                        links = rpg_rag.rebuild_entity_graph(story_id)
+                        emb_cfg = _resolve_rpg_embedding_cfg(story)
+                        embedded = 0
+                        if emb_cfg:
+                            if not _embed_semaphore.acquire(blocking=False):
+                                self._send_error_json(429, "Embedding busy; try again shortly")
+                                return
+                            try:
+                                embedded = rpg_rag.embed_missing_entries(
+                                    story_id,
+                                    base_url=emb_cfg["base_url"],
+                                    model=emb_cfg["model"],
+                                    api_key=emb_cfg["api_key"],
+                                )
+                            finally:
+                                _embed_semaphore.release()
+                        self._send_json(200, {"ok": True, "entity_links": links, "embedded": embedded, "stats": rpg_rag.list_stats(story_id)})
+                        return
+                    if not ekey:
+                        self._send_error_json(400, "entry_key required")
+                        return
+                    ok = False
+                    if op == "pin":
+                        ok = rpg_rag.set_flags(story_id, ekey, is_pinned=True, is_manual=True)
+                    elif op == "unpin":
+                        ok = rpg_rag.set_flags(story_id, ekey, is_pinned=False, is_manual=True)
+                    elif op == "mute":
+                        ok = rpg_rag.set_flags(story_id, ekey, is_muted=True, is_manual=True)
+                    elif op == "unmute":
+                        ok = rpg_rag.set_flags(story_id, ekey, is_muted=False, is_manual=True)
+                    elif op == "restore":
+                        ok = rpg_rag.restore_entry(story_id, ekey)
+                    elif op == "delete":
+                        ok = rpg_rag.delete_entry(story_id, ekey)
+                    else:
+                        self._send_error_json(400, f"Unknown rag-action: {op}")
+                        return
+                    self._send_json(200, {"ok": ok, "entry_key": ekey, "stats": rpg_rag.list_stats(story_id)})
                 return
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "chronicle" and parts[4] == "update":
@@ -2818,9 +3193,12 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if not chronicle.is_chronicle_active(story):
                     self._send_error_json(400, "Chronicle is not active for this story")
                     return
-                last_ai_seg = next((s for s in reversed(story.segments) if s.kind == "ai" and s.text.strip()), None)
+                last_ai_seg = next(
+                    (s for s in reversed(story.segments) if s.kind in ("ai", "opening") and s.text.strip()),
+                    None,
+                )
                 if last_ai_seg is None:
-                    self._send_error_json(400, "No AI narrative segment to process yet")
+                    self._send_error_json(400, "No narrative segment to process yet")
                     return
                 last_user = _preceding_user_text(story, last_ai_seg.id)
                 started_ch, conflict = _try_schedule_chronicle_update(
@@ -2905,6 +3283,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
+                if not chronicle.is_chronicle_attached(story):
+                    self._send_error_json(400, "Chronicle is not attached to this story")
+                    return
                 summary = chronicle.apply_manual_override(story, body)
                 _sync_rpg_chronicle(story, record_history=False)
                 if _chronicle_patch_needs_epoch_bump(body):
@@ -2973,6 +3354,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if "tags" in body:
                     sc.tags = normalize_scenario_tags(body["tags"])
                 if "story_cards" in body and isinstance(body["story_cards"], list):
+                    if not all(isinstance(c, dict) for c in body["story_cards"]):
+                        self._send_error_json(400, "Each story card must be an object")
+                        return
                     sc.story_cards = [StoryCard.from_dict(c) for c in body["story_cards"]]
                 if "builtin_script" in body and isinstance(body["builtin_script"], dict):
                     sc.builtin_script = _normalize_builtin_script(body["builtin_script"])
@@ -2988,7 +3372,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "stories":
             story_id = parts[2]
+            if self._reject_if_generating(story_id):
+                return
             with get_story_lock(story_id):
+                if self._reject_if_generating(story_id):
+                    return
                 story = load_story(story_id)
                 if story is None:
                     self._send_error_json(404, "Story not found")
@@ -3012,8 +3400,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if "character_name" in body:
                     story.character_name = str(body["character_name"]).strip()
                 if "story_cards" in body and isinstance(body["story_cards"], list):
+                    if not all(isinstance(c, dict) for c in body["story_cards"]):
+                        self._send_error_json(400, "Each story card must be an object")
+                        return
                     story.story_cards = [StoryCard.from_dict(c) for c in body["story_cards"]]
                     chronicle.prune_orphaned_card_state(story)
+                    if getattr(story, "lore_backend", "legacy") == "rag":
+                        _get_rpg_rag_index().sync_story_cards_legacy(story.id, story.story_cards)
                 if "builtin_script" in body and isinstance(body["builtin_script"], dict):
                     story.builtin_script = _normalize_builtin_script(body["builtin_script"])
                 if "attached_scripts" in body and isinstance(body["attached_scripts"], list):
@@ -3118,22 +3511,36 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             story_id = parts[2]
             if self._reject_if_generating(story_id):
                 return
+            referenced_uploads: set[str] = set()
             with get_story_lock(story_id):
                 if self._reject_if_generating(story_id):
                     return
+                existing_story = load_story(story_id)
+                if existing_story is not None:
+                    for seg in existing_story.segments:
+                        for att in (getattr(seg, "attachments", None) or []):
+                            if isinstance(att, dict):
+                                sname = str(att.get("stored_name") or "").strip()
+                                if sname:
+                                    referenced_uploads.add(sname)
                 deleted = delete_story(story_id)
             if not deleted:
                 self._send_error_json(404, "Story not found")
                 return
+            _cleanup_story_uploads(story_id, referenced_uploads)
+            cancel_handle: _ChronicleCancelHandle | None = None
             with _chronicle_lock:
                 _chronicle_epochs[story_id] = _chronicle_epochs.get(story_id, 0) + 1
                 _chronicle_last_error.pop(story_id, None)
                 _chronicle_last_meta.pop(story_id, None)
                 _chronicle_pending.pop(story_id, None)
+                cancel_handle = _chronicle_cancels.pop(story_id, None)
                 if story_id in _chronicle_inflight:
                     _chronicle_deleted.add(story_id)
                 else:
                     _chronicle_epochs.pop(story_id, None)
+            if cancel_handle is not None:
+                cancel_handle.cancel()
             try:
                 _get_rag_index().delete_story(story_id)
             except Exception:
@@ -3176,13 +3583,20 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         self._send_error_json(404, "Unknown endpoint")
 
-    def _count_tokens(self, text: str, *, allow_remote: bool = True) -> tuple[int, bool]:
+    def _count_tokens(
+        self,
+        text: str,
+        *,
+        allow_remote: bool = True,
+        cfg: dict[str, Any] | None = None,
+    ) -> tuple[int, bool]:
         if not text:
             return 0, True
-        cfg = _active_endpoint()
+        if cfg is None:
+            cfg = _active_endpoint()
         if not allow_remote or not _is_llama_cpp(cfg):
             return estimate_tokens(text), False
-        active_url = str(cfg.get("llm_url") or LLM_URL).rstrip("/")
+        active_url = _llama_root_url(str(cfg.get("llm_url") or LLM_URL))
         try:
             req = urllib.request.Request(
                 f"{active_url}/tokenize",
@@ -3212,11 +3626,12 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         )
         if max_ctx is not None:
             report["max_context"] = max_ctx
+        active_cfg = _active_endpoint()
         remote_ok = True
         exact = True
         section_sum = 0
         for sec in report["sections"]:
-            toks, is_exact = self._count_tokens(sec["text"], allow_remote=remote_ok)
+            toks, is_exact = self._count_tokens(sec["text"], allow_remote=remote_ok, cfg=active_cfg)
             sec["tokens"] = toks
             if sec["text"] and not is_exact:
                 remote_ok = False
@@ -3227,7 +3642,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         actual_prompt_tokens = 0
         for msg in messages:
             content = str(msg.get("content") or "")
-            m_toks, is_exact = self._count_tokens(content, allow_remote=remote_ok)
+            m_toks, is_exact = self._count_tokens(content, allow_remote=remote_ok, cfg=active_cfg)
             if content and not is_exact:
                 remote_ok = False
                 exact = False
@@ -3247,11 +3662,16 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         return report
 
     def _handle_summarize(self, story_id: str) -> None:
+        if self._reject_if_generating(story_id):
+            return
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
             story = load_story(story_id)
             if story is None:
                 self._send_error_json(404, "Story not found")
                 return
+            start_epoch = _get_chronicle_epoch(story_id)
             seg_count = len(story.segments)
             seg_texts = [s.text for s in story.segments if s.text.strip()]
             existing_summary = story.story_summary.strip()
@@ -3291,6 +3711,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return
 
         with get_story_lock(story_id):
+            if self._reject_if_generating(story_id):
+                return
+            if _get_chronicle_epoch(story_id) != start_epoch:
+                self._send_error_json(409, "Story changed while summarizing; please retry")
+                return
             latest = load_story(story_id)
             if latest is None:
                 self._send_error_json(404, "Story not found")
@@ -3373,49 +3798,69 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {result_key: result, "story": story.to_client_dict()})
 
     def _handle_chat_upload(self, story_id: str, body: dict[str, Any]) -> None:
-        story = load_story(story_id)
-        if story is None:
-            self._send_error_json(404, "Story not found")
-            return
-        raw_name = str(body.get("name") or "").strip()
-        b64_data = str(body.get("data_b64") or "").strip()
-        if not raw_name or not b64_data:
-            self._send_error_json(400, "name and data_b64 are required")
-            return
-        if "," in b64_data and b64_data.startswith("data:"):
-            b64_data = b64_data.split(",", 1)[1]
-        safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).name).strip("._") or "file"
-        ext = Path(safe_base).suffix.lower()
-        if ext not in rag.ALLOWED_UPLOAD_EXTENSIONS:
-            self._send_error_json(400, f"Unsupported file type: {ext or '(none)'}")
+        if not _upload_semaphore.acquire(blocking=False):
+            self._send_error_json(429, "Too many concurrent uploads; try again shortly")
             return
         try:
-            raw_bytes = base64.b64decode(b64_data, validate=False)
-        except Exception:
-            self._send_error_json(400, "Invalid base64 payload")
-            return
-        if len(raw_bytes) > 15 * 1024 * 1024:
-            self._send_error_json(413, "File exceeds 15 MB limit")
-            return
-        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        fid = uuid.uuid4().hex[:12]
-        stored_name = f"{fid}_{safe_base}"
-        dest = UPLOADS_DIR / stored_name
-        dest.write_bytes(raw_bytes)
-        is_img = ext in rag.IMAGE_EXTENSIONS
-        mime = str(body.get("mime") or mimetypes.guess_type(stored_name)[0] or "application/octet-stream")
-        att: dict[str, Any] = {
-            "id": fid,
-            "name": Path(raw_name).name,
-            "stored_name": stored_name,
-            "url": f"/api/uploads/{stored_name}",
-            "mime": mime,
-            "size": len(raw_bytes),
-            "kind": "image" if is_img else "doc",
-        }
-        if not is_img:
-            att["extracted_text"] = rag.extract_attachment_text(dest)
-        self._send_json(200, {"attachment": att})
+            story = load_story(story_id)
+            if story is None:
+                self._send_error_json(404, "Story not found")
+                return
+            raw_name = str(body.get("name") or "").strip()
+            b64_data = str(body.get("data_b64") or "").strip()
+            if not raw_name or not b64_data:
+                self._send_error_json(400, "name and data_b64 are required")
+                return
+            if "," in b64_data and b64_data.startswith("data:"):
+                b64_data = b64_data.split(",", 1)[1]
+            safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).name).strip("._") or "file"
+            ext = Path(safe_base).suffix.lower()
+            if ext not in rag.ALLOWED_UPLOAD_EXTENSIONS:
+                self._send_error_json(400, f"Unsupported file type: {ext or '(none)'}")
+                return
+            try:
+                raw_bytes = base64.b64decode(b64_data, validate=True)
+            except Exception:
+                self._send_error_json(400, "Invalid base64 payload")
+                return
+            if len(raw_bytes) > 15 * 1024 * 1024:
+                self._send_error_json(413, "File exceeds 15 MB limit")
+                return
+            with _upload_quota_lock:
+                UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+                total_used = 0
+                try:
+                    for p in UPLOADS_DIR.iterdir():
+                        if p.is_file() and not p.is_symlink():
+                            try:
+                                total_used += p.stat().st_size
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+                if total_used + len(raw_bytes) > MAX_UPLOADS_TOTAL_BYTES:
+                    self._send_error_json(507, "Upload storage quota exceeded")
+                    return
+                fid = uuid.uuid4().hex[:12]
+                stored_name = f"{story_id}_{fid}_{safe_base}"
+                dest = UPLOADS_DIR / stored_name
+                dest.write_bytes(raw_bytes)
+            is_img = ext in rag.IMAGE_EXTENSIONS
+            mime = str(body.get("mime") or mimetypes.guess_type(stored_name)[0] or "application/octet-stream")
+            att: dict[str, Any] = {
+                "id": fid,
+                "name": Path(raw_name).name,
+                "stored_name": stored_name,
+                "url": f"/api/uploads/{stored_name}",
+                "mime": mime,
+                "size": len(raw_bytes),
+                "kind": "image" if is_img else "doc",
+            }
+            if not is_img:
+                att["extracted_text"] = rag.extract_attachment_text(dest)
+            self._send_json(200, {"attachment": att})
+        finally:
+            _upload_semaphore.release()
 
     def _handle_append(self, story_id: str, body: dict[str, Any]) -> None:
         if self._reject_if_generating(story_id):
@@ -3534,6 +3979,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if conflict == "chronicle":
             self._send_error_json(409, "Background generation is running, please wait")
             return
+        if conflict == "capacity":
+            self._send_error_json(429, "Too many concurrent generations; try again shortly")
+            return
         if job is None:
             self._send_error_json(409, "Generation already in progress for this story")
             return
@@ -3556,6 +4004,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
             user_seg: Segment | None = None
             popped_retry_seg: Segment | None = None
+            retry_chronicle_cps: Any = None
             input_stopped = False
             guide_text = ""
             previous_draft = ""
@@ -3604,6 +4053,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 elif retry and story.segments and story.segments[-1].kind == "ai":
                     push_undo_snapshot(story)
                     _bump_chronicle_epoch(story_id)
+                    if isinstance(story.script_state, dict) and "chronicle_checkpoints" in story.script_state:
+                        retry_chronicle_cps = copy.deepcopy(story.script_state["chronicle_checkpoints"])
                     popped_retry_seg = story.segments.pop()
                     chronicle.rewind_for_removed_segments(story, [popped_retry_seg.id])
                     if getattr(story, "mode", "rpg") != "chat":
@@ -3805,6 +4256,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     "replaced_wholesale": replaced_wholesale,
                     "has_inline_script_prefix": has_inline_script_prefix,
                     "popped_retry_seg": popped_retry_seg,
+                    "retry_chronicle_cps": retry_chronicle_cps,
                     "chat_meta": chat_meta if chat_meta else None,
                 },
                 daemon=True,
@@ -3823,6 +4275,8 @@ class _ThinkTagStreamSplitter:
 
     _OPEN = "<think>"
     _CLOSE = "</think>"
+    _OPEN_RE = re.compile(r"<think>", re.IGNORECASE)
+    _CLOSE_RE = re.compile(r"</think>", re.IGNORECASE)
 
     def __init__(self) -> None:
         self.in_think = False
@@ -3843,10 +4297,10 @@ class _ThinkTagStreamSplitter:
 
     @staticmethod
     def _trailing_prefix_len(text: str, tag: str) -> int:
-        low = text.lower()
-        max_k = min(len(low), len(tag) - 1)
+        max_k = min(len(text), len(tag) - 1)
         for k in range(max_k, 0, -1):
-            if tag.startswith(low[-k:]):
+            tail = text[-k:]
+            if tail.isascii() and tail.lower() == tag[:k]:
                 return k
         return 0
 
@@ -3857,12 +4311,11 @@ class _ThinkTagStreamSplitter:
         vis_parts: list[str] = []
         think_parts: list[str] = []
         while self._buf:
-            low = self._buf.lower()
             if not self.in_think:
-                idx = low.find(self._OPEN)
-                if idx != -1:
-                    self._emit_visible(self._buf[:idx], vis_parts)
-                    self._buf = self._buf[idx + len(self._OPEN):]
+                m = self._OPEN_RE.search(self._buf)
+                if m is not None:
+                    self._emit_visible(self._buf[:m.start()], vis_parts)
+                    self._buf = self._buf[m.end():]
                     self.in_think = True
                     continue
                 hold = self._trailing_prefix_len(self._buf, self._OPEN)
@@ -3872,11 +4325,11 @@ class _ThinkTagStreamSplitter:
                     self._buf = self._buf[cut:]
                 break
             else:
-                idx = low.find(self._CLOSE)
-                if idx != -1:
-                    if idx > 0:
-                        think_parts.append(self._buf[:idx])
-                    self._buf = self._buf[idx + len(self._CLOSE):]
+                m = self._CLOSE_RE.search(self._buf)
+                if m is not None:
+                    if m.start() > 0:
+                        think_parts.append(self._buf[:m.start()])
+                    self._buf = self._buf[m.end():]
                     self.in_think = False
                     self._just_closed = True
                     continue
@@ -3914,6 +4367,7 @@ def _run_generation_job(
     replaced_wholesale: bool = False,
     has_inline_script_prefix: bool = False,
     popped_retry_seg: Segment | None = None,
+    retry_chronicle_cps: Any = None,
     chat_meta: dict[str, Any] | None = None,
 ) -> None:
     """Execute one LLM generation in the background, decoupled from client socket lifetime."""
@@ -3934,6 +4388,8 @@ def _run_generation_job(
                 _restore_story_snapshot(latest, snap)
             else:
                 latest.segments.append(popped_retry_seg)
+            if retry_chronicle_cps is not None and isinstance(latest.script_state, dict):
+                latest.script_state["chronicle_checkpoints"] = copy.deepcopy(retry_chronicle_cps)
             _bump_chronicle_epoch(story_id)
             save_story(latest)
             story = latest
@@ -4099,12 +4555,15 @@ def _run_generation_job(
                 )
                 with _safe_urlopen(req, timeout=180) as resp:
                     if resp.status != 200:
-                        _ = _read_bounded_bytes(resp, _MAX_UPSTREAM_ERROR_BYTES)
+                        err_raw = b""
+                        try:
+                            err_raw = _read_bounded_bytes(resp, _MAX_UPSTREAM_ERROR_BYTES)
+                        except Exception:
+                            pass
+                        detail = _extract_upstream_error_detail(err_raw) if 400 <= resp.status < 500 else ""
                         _logger.warning("LLM stream returned HTTP %s", resp.status)
-                        job.emit(
-                            "error",
-                            {"message": f"LLM returned HTTP {resp.status}"},
-                        )
+                        msg = f"LLM returned HTTP {resp.status}: {detail}" if detail else f"LLM returned HTTP {resp.status}"
+                        job.emit("error", {"message": msg})
                         return False, None, False
 
                     while True:
@@ -4123,10 +4582,7 @@ def _run_generation_job(
                                 sock.settimeout(max(0.05, remaining_s))
                             except Exception:
                                 pass
-                        try:
-                            raw_line = resp.readline(_MAX_SSE_LINE_BYTES + 1)
-                        except TypeError:
-                            raw_line = resp.readline()
+                        raw_line = resp.readline(_MAX_SSE_LINE_BYTES + 1)
                         if job.cancel_event.is_set():
                             return False, turn_finish_reason, True
                         if time.monotonic() >= stream_deadline:
@@ -4219,16 +4675,16 @@ def _run_generation_job(
                             _accept_visible_token(rem_vis)
                     return True, turn_finish_reason, False
             except urllib.error.HTTPError as e:
+                err_raw = b""
                 with e:
                     try:
-                        _ = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES)
+                        err_raw = _read_bounded_bytes(e, _MAX_UPSTREAM_ERROR_BYTES)
                     except Exception:
                         pass
                 _log_server_error("LLM stream HTTPError", e)
-                job.emit(
-                    "error",
-                    {"message": f"LLM returned HTTP {e.code}"},
-                )
+                detail = _extract_upstream_error_detail(err_raw) if 400 <= e.code < 500 else ""
+                msg = f"LLM returned HTTP {e.code}: {detail}" if detail else f"LLM returned HTTP {e.code}"
+                job.emit("error", {"message": msg})
                 return False, None, False
             except Exception as e:
                 if job.cancel_event.is_set():
@@ -4576,7 +5032,8 @@ def _run_generation_job(
             _restore_popped_retry()
         except Exception as restore_err:
             print(f"[server] failed to restore retry snapshot: {restore_err}", file=sys.stderr)
-        job.emit("error", {"message": f"Generation error: {e}"})
+        _log_server_error("Generation job", e)
+        job.emit("error", {"message": "Generation failed due to an internal server error"})
     finally:
         job.finish()
 
@@ -4634,6 +5091,24 @@ def _extract_chat_meta(data: Any) -> dict[str, Any]:
         if not meta["completion_tokens"] and timings.get("predicted_n"):
             meta["completion_tokens"] = int(timings.get("predicted_n") or 0)
     return meta
+
+
+def _is_transient_network_error(exc: BaseException) -> bool:
+    """Return True only for transient connection errors safe to retry (not SSRF, DNS, or full timeouts)."""
+    if isinstance(exc, TimeoutError):
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        if isinstance(exc.__cause__, ValueError):
+            return False
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, ValueError, socket.gaierror)):
+            return False
+        if isinstance(reason, ConnectionError):
+            return True
+        if isinstance(reason, OSError):
+            return True
+        return False
+    return isinstance(exc, ConnectionError)
 
 
 def _call_llm_messages_oneshot(
@@ -4702,8 +5177,8 @@ def _call_llm_messages_oneshot(
                     time.sleep(delay)
                 continue
             raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            if attempt < retries:
+        except (urllib.error.URLError, ConnectionError) as e:
+            if _is_transient_network_error(e) and attempt < retries:
                 delay = _ONESHOT_RETRY_BASE_DELAY * (2 ** attempt)
                 if delay > 0:
                     time.sleep(delay)
@@ -4961,22 +5436,22 @@ _chronicle_pending: dict[str, dict[str, Any]] = {}
 _chronicle_last_error: dict[str, str] = {}
 _chronicle_last_meta: dict[str, dict[str, Any]] = {}
 _chronicle_deleted: set[str] = set()
+_chronicle_waiters: set[str] = set()
+_chronicle_cancels: dict[str, _ChronicleCancelHandle] = {}
+_CHRONICLE_UI_ONLY_KEYS: frozenset[str] = frozenset({"show_spoilers", "show_thoughts_in_ui"})
 
 
 def _chronicle_patch_needs_epoch_bump(patch: dict[str, Any]) -> bool:
-    """Only invalidate in-flight Chronicle work when a manual patch mutates core narrative state."""
-    if not isinstance(patch, dict):
+    """Invalidate in-flight Chronicle work on any mutating PATCH, skipping only pure UI toggles."""
+    if not isinstance(patch, dict) or not patch:
         return False
-    core_keys = (
-        "clock", "advance_minutes", "next_morning",
-        "obligation_add", "obligation_update", "obligation_status", "obligation_delete",
-        "delete_character", "fact_add", "fact_remove", "fact_pin",
-        "memory_pin", "thread_add", "thread_update", "thread_delete",
-    )
-    if any(k in patch for k in core_keys):
-        return True
-    cfg_patch = patch.get("config")
-    if isinstance(cfg_patch, dict) and cfg_patch.get("paused") is True:
+    for k, v in patch.items():
+        if k in _CHRONICLE_UI_ONLY_KEYS:
+            continue
+        if k == "config" and isinstance(v, dict):
+            if any(ck not in _CHRONICLE_UI_ONLY_KEYS for ck in v):
+                return True
+            continue
         return True
     return False
 
@@ -5151,7 +5626,16 @@ def _run_chronicle_update(
     is_preinit: bool = False,
 ) -> None:
     next_queued: dict[str, Any] | None = None
+    cancel_handle = _ChronicleCancelHandle()
+    with _chronicle_lock:
+        if story_id in _chronicle_deleted or _chronicle_epochs.get(story_id) != epoch:
+            cancel_handle.cancel()
+        else:
+            _chronicle_cancels[story_id] = cancel_handle
+    _thread_generation_job.job = cancel_handle
     try:
+        if cancel_handle.cancel_event.is_set():
+            return
         with get_story_lock(story_id):
             story = load_story(story_id)
             if story is None or not chronicle.is_chronicle_active(story):
@@ -5238,16 +5722,16 @@ def _run_chronicle_update(
                 )
                 used_schema = True
                 if not (isinstance(raw, str) and raw.strip()):
-                    with _llm_cache_lock:
-                        _chronicle_schema_support[(ch_url, ch_model.lower())] = False
+                    # Transient empty response: fall back to Tier 2 for this turn without caching unsupported.
                     use_tier1 = False
                     used_schema = False
+                else:
+                    _record_chronicle_schema_success(ch_url, ch_model)
             except urllib.error.HTTPError as e:
                 if e.code not in (400, 422, 501):
                     raise
                 e.close()
-                with _llm_cache_lock:
-                    _chronicle_schema_support[(ch_url, ch_model.lower())] = False
+                _record_chronicle_schema_failure(ch_url, ch_model)
                 use_tier1 = False
                 used_schema = False
 
@@ -5330,7 +5814,6 @@ def _run_chronicle_update(
                 return
             if rewind_before_apply and target_seg_id:
                 chronicle.rewind_for_removed_segments(latest, [target_seg_id])
-                _get_rpg_rag_index().rewind_for_segments(latest.id, [target_seg_id])
             if target_seg_id:
                 chronicle.save_checkpoint(latest, target_seg_id)
             follow_up = chronicle.apply_updater_delta(
@@ -5340,6 +5823,8 @@ def _run_chronicle_update(
                 target_seg_id=target_seg_id,
                 repaired_kind=repaired_kind,
             )
+            if rewind_before_apply and target_seg_id and getattr(latest, "lore_backend", "legacy") == "rag":
+                _get_rpg_rag_index().rewind_for_segments(latest.id, [target_seg_id])
             _sync_rpg_chronicle(latest, origin_seg_id=target_seg_id, record_history=True)
             ch_saved = chronicle.ensure_chronicle_state(latest)
             meta_record = {
@@ -5366,206 +5851,221 @@ def _run_chronicle_update(
         if ch_slot is not None:
             extra_call_kw["id_slot"] = ch_slot
 
-        # Follow-up Auto-Cards generation (KEYS:/ENTRY: with Chronicle dossier seeding + card_id linking)
-        for req in (follow_up.get("new_card_requests") or [])[:1]:
-            rem = followup_deadline - time.monotonic()
-            if rem <= 1.0:
-                break
-            with _chronicle_lock:
-                if _chronicle_epochs.get(story_id) != epoch:
-                    return
-            with get_story_lock(story_id):
-                latest = load_story(story_id)
-                if latest is None or not chronicle.is_chronicle_active(latest):
-                    return
-                ch = chronicle.ensure_chronicle_state(latest)
-                gen_msgs = chronicle.build_card_generation_messages(
-                    latest, ch, req["title"], req.get("type", "Lore")
-                )
-            entry_text = _call_llm_messages_oneshot(
-                gen_msgs, max_tokens=260, temperature=0.45, timeout=max(5, int(min(30, rem))), **extra_call_kw
-            )
-            keys_str, entry_clean = chronicle.parse_card_generation_output(entry_text, req["title"])
-            if not entry_clean:
-                continue
-            with get_story_lock(story_id):
-                with _chronicle_lock:
-                    if _chronicle_epochs.get(story_id) != epoch:
-                        return
-                latest = load_story(story_id)
-                if latest is None or not chronicle.is_chronicle_active(latest):
-                    return
-                if chronicle.find_story_card_by_name(latest, req["title"]) is None:
-                    new_card_id = uuid.uuid4().hex[:10]
-                    latest.story_cards.append(
-                        StoryCard(
-                            id=new_card_id,
-                            title=req["title"],
-                            card_type=req.get("type", "Lore"),
-                            keys=keys_str,
-                            entry=entry_clean,
-                        )
-                    )
-                    if target_seg_id:
-                        chronicle.record_checkpoint_created_card(latest, target_seg_id, new_card_id)
-                    ch = chronicle.ensure_chronicle_state(latest)
-                    ckey = chronicle._find_char_key(ch.get("characters") or {}, req["title"])
-                    if ckey and isinstance(ch["characters"].get(ckey), dict):
-                        ch["characters"][ckey]["card_id"] = new_card_id
-                    ch["turns_since_card"] = 0
-                    chronicle.append_log(ch, f"card:+{req['title']}")
-                    save_story(latest)
-
-        # Follow-up Auto-Cards memory compression
-        for comp in (follow_up.get("compress_cards") or [])[:2]:
-            rem = followup_deadline - time.monotonic()
-            if rem <= 1.0:
-                break
-            with _chronicle_lock:
-                if _chronicle_epochs.get(story_id) != epoch:
-                    return
-            with get_story_lock(story_id):
-                latest = load_story(story_id)
-                if latest is None or not chronicle.is_chronicle_active(latest):
-                    return
-                ch = chronicle.ensure_chronicle_state(latest)
-                slot = ch["card_memories"].get(comp["card_id"])
-                if not isinstance(slot, dict) or not slot.get("memory"):
-                    continue
-                ratio = int(ch["config"].get("card_compression_ratio", 25))
-                comp_msgs = chronicle.build_card_compression_messages(comp["title"], slot["memory"], ratio)
-            compressed = _call_llm_messages_oneshot(
-                comp_msgs, max_tokens=300, temperature=0.2, timeout=max(5, int(min(30, rem))), **extra_call_kw
-            )
-            compressed_clean = (compressed or "").strip()
-            if not compressed_clean:
-                continue
-            with get_story_lock(story_id):
-                with _chronicle_lock:
-                    if _chronicle_epochs.get(story_id) != epoch:
-                        return
-                latest = load_story(story_id)
-                if latest is None or not chronicle.is_chronicle_active(latest):
-                    return
-                ch = chronicle.ensure_chronicle_state(latest)
-                if comp["card_id"] in set(ch["config"].get("locked_card_ids") or []):
-                    continue
-                slot = ch["card_memories"].get(comp["card_id"])
-                if isinstance(slot, dict):
-                    old_mem = str(slot.get("memory") or "")
-                    if len(compressed_clean) < len(old_mem):
-                        slot["memory"] = compressed_clean
-                        slot.pop("compress_skip_until_len", None)
-                        chronicle.append_log(ch, f"compressed:{comp['title']}")
-                    else:
-                        slot["compress_skip_until_len"] = len(old_mem) + 400
-                        chronicle.append_log(ch, f"compress-skip:{comp['title']}")
-                    save_story(latest)
-
-        # Follow-up NPC memory reflection (distill aging memories into core_memories)
-        for refl in (follow_up.get("reflect_npcs") or [])[:2]:
-            rem = followup_deadline - time.monotonic()
-            if rem <= 2.0:
-                break
-            with _chronicle_lock:
-                if _chronicle_epochs.get(story_id) != epoch:
-                    return
-            with get_story_lock(story_id):
-                latest = load_story(story_id)
-                if latest is None or not chronicle.is_chronicle_active(latest):
-                    return
-                ch = chronicle.ensure_chronicle_state(latest)
-                npc = (ch.get("characters") or {}).get(refl["char_key"])
-                if not isinstance(npc, dict):
-                    continue
-                refl_msgs = chronicle.build_npc_reflection_messages(
-                    refl["name"],
-                    refl["old_memories"],
-                    npc.get("core_memories") or [],
-                )
-            refl_out = _call_llm_messages_oneshot(
-                refl_msgs, max_tokens=160, temperature=0.25, timeout=max(5, int(min(25, rem))), **extra_call_kw
-            )
-            lines = [
-                re.sub(r"^[-*•\d.)\s]+", "", ln).strip()[:140]
-                for ln in (refl_out or "").splitlines()
-                if ln.strip()
-            ][:2]
-            if not lines:
-                continue
-            with get_story_lock(story_id):
-                with _chronicle_lock:
-                    if _chronicle_epochs.get(story_id) != epoch:
-                        return
-                latest = load_story(story_id)
-                if latest is None or not chronicle.is_chronicle_active(latest):
-                    return
-                ch = chronicle.ensure_chronicle_state(latest)
-                npc = (ch.get("characters") or {}).get(refl["char_key"])
-                if isinstance(npc, dict):
-                    core = list(npc.get("core_memories") or [])
-                    for ln in lines:
-                        if ln and not chronicle._is_near_duplicate(ln, core, threshold=0.60):
-                            core.append(ln)
-                    npc["core_memories"] = core[-5:]
-                    chronicle.append_log(ch, f"reflected:{refl['name']}")
-                    save_story(latest)
-
-        # Follow-up Timeline chapter compression
-        if follow_up.get("compress_timeline") and (followup_deadline - time.monotonic()) > 2.0:
-            with _chronicle_lock:
-                if _chronicle_epochs.get(story_id) != epoch:
-                    return
-            with get_story_lock(story_id):
-                latest = load_story(story_id)
-                if latest is None or not chronicle.is_chronicle_active(latest):
-                    return
-                ch = chronicle.ensure_chronicle_state(latest)
-                tl = ch.get("timeline") or []
-                if len(tl) > chronicle._MAX_TIMELINE_ENTRIES:
-                    batch = tl[:15]
-                    tl_msgs = chronicle.build_timeline_compression_messages(batch)
-                else:
-                    batch = []
-                    tl_msgs = []
-            if batch and tl_msgs:
+        try:
+            # Follow-up Auto-Cards generation (KEYS:/ENTRY: with Chronicle dossier seeding + card_id linking)
+            for req in (follow_up.get("new_card_requests") or [])[:1]:
                 rem = followup_deadline - time.monotonic()
-                chap_sum = _call_llm_messages_oneshot(
-                    tl_msgs, max_tokens=160, temperature=0.2, timeout=max(5, int(min(25, rem))), **extra_call_kw
+                if rem <= 1.0 or cancel_handle.cancel_event.is_set():
+                    break
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) != epoch:
+                        return
+                with get_story_lock(story_id):
+                    latest = load_story(story_id)
+                    if latest is None or not chronicle.is_chronicle_active(latest):
+                        return
+                    ch = chronicle.ensure_chronicle_state(latest)
+                    gen_msgs = chronicle.build_card_generation_messages(
+                        latest, ch, req["title"], req.get("type", "Lore")
+                    )
+                entry_text = _call_llm_messages_oneshot(
+                    gen_msgs, max_tokens=260, temperature=0.45, timeout=max(5, int(min(30, rem))), **extra_call_kw
                 )
-                chap_clean = (chap_sum or "").strip()[:280]
-                if chap_clean:
-                    with get_story_lock(story_id):
-                        with _chronicle_lock:
-                            if _chronicle_epochs.get(story_id) != epoch:
-                                return
-                        latest = load_story(story_id)
-                        if latest is None or not chronicle.is_chronicle_active(latest):
+                keys_str, entry_clean = chronicle.parse_card_generation_output(entry_text, req["title"])
+                if not entry_clean:
+                    continue
+                with get_story_lock(story_id):
+                    with _chronicle_lock:
+                        if _chronicle_epochs.get(story_id) != epoch:
                             return
+                    latest = load_story(story_id)
+                    if latest is None or not chronicle.is_chronicle_active(latest):
+                        return
+                    if chronicle.find_story_card_by_name(latest, req["title"]) is None:
+                        new_card_id = uuid.uuid4().hex[:10]
+                        latest.story_cards.append(
+                            StoryCard(
+                                id=new_card_id,
+                                title=req["title"],
+                                card_type=req.get("type", "Lore"),
+                                keys=keys_str,
+                                entry=entry_clean,
+                            )
+                        )
+                        if target_seg_id:
+                            chronicle.record_checkpoint_created_card(latest, target_seg_id, new_card_id)
                         ch = chronicle.ensure_chronicle_state(latest)
-                        if len(ch.get("timeline") or []) > chronicle._MAX_TIMELINE_ENTRIES:
-                            first_d = batch[0].get("day", 1)
-                            last_d = batch[-1].get("day", first_d)
-                            rng = f"D{first_d}" if first_d == last_d else f"D{first_d}-D{last_d}"
-                            ch.setdefault("chapter_summaries", []).append({"range": rng, "summary": chap_clean})
-                            ch["chapter_summaries"] = ch["chapter_summaries"][-8:]
-                            ch["timeline"] = ch["timeline"][15:]
-                            chronicle.append_log(ch, f"chapter:{rng}")
-                            save_story(latest)
+                        ckey = chronicle._find_char_key(ch.get("characters") or {}, req["title"])
+                        if ckey and isinstance(ch["characters"].get(ckey), dict):
+                            ch["characters"][ckey]["card_id"] = new_card_id
+                        ch["turns_since_card"] = 0
+                        chronicle.append_log(ch, f"card:+{req['title']}")
+                        _sync_rpg_chronicle(latest, origin_seg_id=target_seg_id, record_history=False)
+                        save_story(latest)
+
+            # Follow-up Auto-Cards memory compression
+            for comp in (follow_up.get("compress_cards") or [])[:2]:
+                rem = followup_deadline - time.monotonic()
+                if rem <= 1.0 or cancel_handle.cancel_event.is_set():
+                    break
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) != epoch:
+                        return
+                with get_story_lock(story_id):
+                    latest = load_story(story_id)
+                    if latest is None or not chronicle.is_chronicle_active(latest):
+                        return
+                    ch = chronicle.ensure_chronicle_state(latest)
+                    if comp["card_id"] in set(ch["config"].get("locked_card_ids") or []):
+                        continue
+                    slot = ch["card_memories"].get(comp["card_id"])
+                    if not isinstance(slot, dict) or not slot.get("memory"):
+                        continue
+                    ratio = int(ch["config"].get("card_compression_ratio", 25))
+                    comp_msgs = chronicle.build_card_compression_messages(comp["title"], slot["memory"], ratio)
+                compressed = _call_llm_messages_oneshot(
+                    comp_msgs, max_tokens=300, temperature=0.2, timeout=max(5, int(min(30, rem))), **extra_call_kw
+                )
+                compressed_clean = (compressed or "").strip()
+                if not compressed_clean:
+                    continue
+                with get_story_lock(story_id):
+                    with _chronicle_lock:
+                        if _chronicle_epochs.get(story_id) != epoch:
+                            return
+                    latest = load_story(story_id)
+                    if latest is None or not chronicle.is_chronicle_active(latest):
+                        return
+                    ch = chronicle.ensure_chronicle_state(latest)
+                    if comp["card_id"] in set(ch["config"].get("locked_card_ids") or []):
+                        continue
+                    slot = ch["card_memories"].get(comp["card_id"])
+                    if isinstance(slot, dict):
+                        old_mem = str(slot.get("memory") or "")
+                        if len(compressed_clean) < len(old_mem):
+                            slot["memory"] = compressed_clean
+                            slot.pop("compress_skip_until_len", None)
+                            chronicle.append_log(ch, f"compressed:{comp['title']}")
+                        else:
+                            slot["compress_skip_until_len"] = len(old_mem) + 400
+                            chronicle.append_log(ch, f"compress-skip:{comp['title']}")
+                        _sync_rpg_chronicle(latest, origin_seg_id=target_seg_id, record_history=False)
+                        save_story(latest)
+
+            # Follow-up NPC memory reflection (distill aging memories into core_memories)
+            for refl in (follow_up.get("reflect_npcs") or [])[:2]:
+                rem = followup_deadline - time.monotonic()
+                if rem <= 2.0 or cancel_handle.cancel_event.is_set():
+                    break
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) != epoch:
+                        return
+                with get_story_lock(story_id):
+                    latest = load_story(story_id)
+                    if latest is None or not chronicle.is_chronicle_active(latest):
+                        return
+                    ch = chronicle.ensure_chronicle_state(latest)
+                    npc = (ch.get("characters") or {}).get(refl["char_key"])
+                    if not isinstance(npc, dict):
+                        continue
+                    refl_msgs = chronicle.build_npc_reflection_messages(
+                        refl["name"],
+                        refl["old_memories"],
+                        npc.get("core_memories") or [],
+                    )
+                refl_out = _call_llm_messages_oneshot(
+                    refl_msgs, max_tokens=160, temperature=0.25, timeout=max(5, int(min(25, rem))), **extra_call_kw
+                )
+                lines = [
+                    re.sub(r"^[-*•\d.)\s]+", "", ln).strip()[:140]
+                    for ln in (refl_out or "").splitlines()
+                    if ln.strip()
+                ][:2]
+                if not lines:
+                    continue
+                with get_story_lock(story_id):
+                    with _chronicle_lock:
+                        if _chronicle_epochs.get(story_id) != epoch:
+                            return
+                    latest = load_story(story_id)
+                    if latest is None or not chronicle.is_chronicle_active(latest):
+                        return
+                    ch = chronicle.ensure_chronicle_state(latest)
+                    npc = (ch.get("characters") or {}).get(refl["char_key"])
+                    if isinstance(npc, dict):
+                        core = list(npc.get("core_memories") or [])
+                        for ln in lines:
+                            if ln and not chronicle._is_near_duplicate(ln, core, threshold=0.60):
+                                core.append(ln)
+                        npc["core_memories"] = core[-5:]
+                        chronicle.append_log(ch, f"reflected:{refl['name']}")
+                        _sync_rpg_chronicle(latest, origin_seg_id=target_seg_id, record_history=False)
+                        save_story(latest)
+
+            # Follow-up Timeline chapter compression
+            if follow_up.get("compress_timeline") and (followup_deadline - time.monotonic()) > 2.0 and not cancel_handle.cancel_event.is_set():
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) != epoch:
+                        return
+                with get_story_lock(story_id):
+                    latest = load_story(story_id)
+                    if latest is None or not chronicle.is_chronicle_active(latest):
+                        return
+                    ch = chronicle.ensure_chronicle_state(latest)
+                    tl = ch.get("timeline") or []
+                    if len(tl) > chronicle._MAX_TIMELINE_ENTRIES:
+                        batch = tl[:15]
+                        tl_msgs = chronicle.build_timeline_compression_messages(batch)
+                    else:
+                        batch = []
+                        tl_msgs = []
+                if batch and tl_msgs:
+                    rem = followup_deadline - time.monotonic()
+                    chap_sum = _call_llm_messages_oneshot(
+                        tl_msgs, max_tokens=160, temperature=0.2, timeout=max(5, int(min(25, rem))), **extra_call_kw
+                    )
+                    chap_clean = (chap_sum or "").strip()[:280]
+                    if chap_clean:
+                        with get_story_lock(story_id):
+                            with _chronicle_lock:
+                                if _chronicle_epochs.get(story_id) != epoch:
+                                    return
+                            latest = load_story(story_id)
+                            if latest is None or not chronicle.is_chronicle_active(latest):
+                                return
+                            ch = chronicle.ensure_chronicle_state(latest)
+                            if len(ch.get("timeline") or []) > chronicle._MAX_TIMELINE_ENTRIES:
+                                first_d = batch[0].get("day", 1)
+                                last_d = batch[-1].get("day", first_d)
+                                rng = f"D{first_d}" if first_d == last_d else f"D{first_d}-D{last_d}"
+                                ch.setdefault("chapter_summaries", []).append({"range": rng, "summary": chap_clean})
+                                ch["chapter_summaries"] = ch["chapter_summaries"][-8:]
+                                ch["timeline"] = ch["timeline"][15:]
+                                chronicle.append_log(ch, f"chapter:{rng}")
+                                _sync_rpg_chronicle(latest, origin_seg_id=target_seg_id, record_history=False)
+                                save_story(latest)
+        except Exception as fu_err:
+            if not cancel_handle.cancel_event.is_set():
+                _log_server_error("Chronicle follow-up", fu_err)
     except Exception as e:
-        _log_server_error("Chronicle updater", e)
-        if not is_preinit:
-            if isinstance(e, urllib.error.HTTPError):
-                err_msg = f"Chronicle update failed (HTTP {e.code})"
-            elif isinstance(e, TimeoutError):
-                err_msg = "Chronicle update timed out (90s)"
-            else:
-                err_msg = f"Chronicle update failed ({type(e).__name__})"
-            with _chronicle_lock:
-                if _chronicle_epochs.get(story_id) == epoch:
-                    _chronicle_last_error[story_id] = err_msg
+        if not cancel_handle.cancel_event.is_set():
+            _log_server_error("Chronicle updater", e)
+            if not is_preinit:
+                if isinstance(e, urllib.error.HTTPError):
+                    err_msg = f"Chronicle update failed (HTTP {e.code})"
+                elif isinstance(e, TimeoutError):
+                    err_msg = "Chronicle update timed out (90s)"
+                else:
+                    err_msg = f"Chronicle update failed ({type(e).__name__})"
+                with _chronicle_lock:
+                    if _chronicle_epochs.get(story_id) == epoch:
+                        _chronicle_last_error[story_id] = err_msg
     finally:
+        cancel_handle.clear_socket()
+        _thread_generation_job.job = None
         with _chronicle_cond:
+            if _chronicle_cancels.get(story_id) is cancel_handle:
+                _chronicle_cancels.pop(story_id, None)
             if _chronicle_inflight.get(story_id) == epoch:
                 _chronicle_inflight.pop(story_id, None)
                 if story_id in _chronicle_deleted:
@@ -5794,6 +6294,38 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _cleanup_story_uploads(story_id: str, referenced_names: set[str] | None = None) -> int:
+    """Remove uploaded files belonging to a deleted story (referenced or story-prefixed)."""
+    if not UPLOADS_DIR.exists():
+        return 0
+    removed = 0
+    root = UPLOADS_DIR.resolve()
+    candidates: set[Path] = set()
+    for name in (referenced_names or set()):
+        safe = Path(str(name)).name
+        if safe:
+            candidates.add(UPLOADS_DIR / safe)
+    prefix = f"{story_id}_"
+    with _upload_quota_lock:
+        try:
+            for p in UPLOADS_DIR.iterdir():
+                if p.name.startswith(prefix):
+                    candidates.add(p)
+        except OSError:
+            pass
+        for path in candidates:
+            try:
+                resolved = path.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+                if resolved.is_file() or path.is_symlink():
+                    path.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def _validate_bind_security(
     bind_hosts: list[str],
     env: Any | None = None,
@@ -5804,19 +6336,32 @@ def _validate_bind_security(
     non_loopback = [h for h in bind_hosts if not _is_loopback_host(h)]
     if not non_loopback:
         return []
-    has_token = bool(str(env_map.get("APP_AUTH_TOKEN", "") or "").strip())
+    token = str(env_map.get("APP_AUTH_TOKEN", "") or "").strip()
     allow_unauth = ("--allow-unauthenticated" in args) or (
         str(env_map.get("ALLOW_UNAUTHENTICATED_NON_LOOPBACK", "") or "").strip().lower()
         in {"1", "true", "yes", "on"}
     )
-    if not has_token and not allow_unauth:
-        hosts_str = ", ".join(non_loopback)
+    hosts_str = ", ".join(non_loopback)
+    if not token and not allow_unauth:
         raise RuntimeError(
             f"Refusing to bind beyond loopback ({hosts_str}) without APP_AUTH_TOKEN. "
             "Set APP_AUTH_TOKEN or pass --allow-unauthenticated "
             "(or ALLOW_UNAUTHENTICATED_NON_LOOPBACK=1) on a trusted private network."
         )
+    if token and not allow_unauth and len(token) < MIN_AUTH_TOKEN_LEN:
+        raise RuntimeError(
+            f"Refusing to bind beyond loopback ({hosts_str}) with weak APP_AUTH_TOKEN "
+            f"(minimum {MIN_AUTH_TOKEN_LEN} characters required; got {len(token)})."
+        )
     return non_loopback
+
+
+def _is_tailscale_ip(host: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(str(host or "").strip().strip("[]"))
+        return isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in ipaddress.IPv4Network("100.64.0.0/10")
+    except ValueError:
+        return False
 
 
 def main() -> None:
@@ -5847,6 +6392,17 @@ def main() -> None:
     if ts_dns:
         server_allowed_hosts.add(ts_dns.strip().lower().rstrip("."))
 
+    tls_cert = os.environ.get("TLS_CERT", "").strip()
+    tls_key = os.environ.get("TLS_KEY", "").strip()
+    if bool(tls_cert) != bool(tls_key):
+        raise RuntimeError("Both TLS_CERT and TLS_KEY must be set to enable TLS.")
+    ssl_ctx: ssl.SSLContext | None = None
+    if tls_cert and tls_key:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ssl_ctx.load_cert_chain(certfile=tls_cert, keyfile=tls_key)
+    scheme = "https" if ssl_ctx is not None else "http"
+
     servers: list[ThreadingHTTPServer] = []
     for host in bind_hosts:
         try:
@@ -5864,14 +6420,26 @@ def main() -> None:
                 )
                 sys.exit(1)
             raise
+        if ssl_ctx is not None:
+            srv.socket = ssl_ctx.wrap_socket(srv.socket, server_side=True)
         srv.allowed_hosts = set(server_allowed_hosts)
         servers.append(srv)
-        print(f"AI RPG Harness listening on http://{host}:{APP_PORT}", flush=True)
+        print(f"AI RPG Harness listening on {scheme}://{host}:{APP_PORT}", flush=True)
 
     if ts_ip and ("0.0.0.0" in bind_hosts or ts_ip in bind_hosts):
-        print(f"Tailscale IP URL:  http://{ts_ip}:{APP_PORT}", flush=True)
+        print(f"Tailscale IP URL:  {scheme}://{ts_ip}:{APP_PORT}", flush=True)
     if ts_dns and ("0.0.0.0" in bind_hosts or ts_ip in bind_hosts):
-        print(f"Tailscale DNS URL: http://{ts_dns}:{APP_PORT}", flush=True)
+        print(f"Tailscale DNS URL: {scheme}://{ts_dns}:{APP_PORT}", flush=True)
+    if non_loopback and ssl_ctx is None:
+        non_ts_hosts = [h for h in non_loopback if h != ts_ip and not _is_tailscale_ip(h)]
+        if non_ts_hosts:
+            print(
+                f"WARNING: Binding {', '.join(non_ts_hosts)} over cleartext HTTP without TLS. "
+                "Tokens, API keys, and stories are unencrypted in transit. "
+                "Set TLS_CERT/TLS_KEY or place behind a TLS reverse proxy / Tailscale Serve.",
+                file=sys.stderr,
+                flush=True,
+            )
     if non_loopback and not os.environ.get("APP_AUTH_TOKEN", "").strip():
         print(
             f"Warning: Binding beyond loopback ({', '.join(non_loopback)}) without APP_AUTH_TOKEN set.",

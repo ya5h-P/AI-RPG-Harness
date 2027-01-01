@@ -104,6 +104,7 @@
     btnCloseScenarios: document.getElementById("btn-close-scenarios"),
     scenarioFormHeading: document.getElementById("scenario-modal-title"),
     scenarioNameInput: document.getElementById("scenario-name-input"),
+    scenarioDescriptionInput: document.getElementById("scenario-description-input"),
     scenarioTagsInput: document.getElementById("scenario-tags-input"),
     btnAutoTagScenario: document.getElementById("btn-auto-tag-scenario"),
     scenarioTypeSelect: document.getElementById("scenario-type-select"),
@@ -2721,6 +2722,7 @@
     state.editingScenarioScriptsOverridden = false;
     els.scenarioFormHeading.textContent = "Create Scenario";
     els.scenarioNameInput.value = "";
+    if (els.scenarioDescriptionInput) els.scenarioDescriptionInput.value = "";
     if (els.scenarioTagsInput) els.scenarioTagsInput.value = "";
     if (els.btnAutoTagScenario) els.btnAutoTagScenario.classList.add("hidden");
     els.scenarioTypeSelect.value = "story";
@@ -2762,6 +2764,7 @@
     state.editingScenarioScriptsOverridden = Boolean(sc.scripts_overridden);
     els.scenarioFormHeading.textContent = "Edit Scenario";
     els.scenarioNameInput.value = sc.name;
+    if (els.scenarioDescriptionInput) els.scenarioDescriptionInput.value = sc.description || "";
     if (els.scenarioTagsInput) els.scenarioTagsInput.value = (sc.tags || []).join(", ");
     if (els.btnAutoTagScenario) els.btnAutoTagScenario.classList.remove("hidden");
     els.scenarioTypeSelect.value = sc.scenario_type || "story";
@@ -3173,6 +3176,7 @@
 
     const payload = {
       name,
+      description: els.scenarioDescriptionInput ? els.scenarioDescriptionInput.value.trim() : "",
       scenario_type: scenarioType,
       opening,
       choices: state.editingScenarioChoices,
@@ -8217,26 +8221,29 @@
   }
 
   function renderInlineMd(escapedLine) {
-    const codes = [];
-    let s = escapedLine.replace(/`([^`\n]+)`/g, (_, code) => {
-      const idx = codes.length;
-      codes.push(`<code class="chat-md-inline-code">${code}</code>`);
-      return `\u0000CODE${idx}\u0000`;
-    });
+    const tokens = [];
+    const stash = (html) => {
+      const idx = tokens.length;
+      tokens.push(html);
+      return `\u0000TOK${idx}\u0000`;
+    };
+    let s = escapedLine.replace(/`([^`\n]+)`/g, (_, code) =>
+      stash(`<code class="chat-md-inline-code">${code}</code>`)
+    );
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label, href) => {
       const safe = safeMdUrl(href.replace(/&amp;/g, "&"));
       if (!safe) return label;
-      return `<a href="${escapeHtmlMd(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+      return stash(`<a href="${escapeHtmlMd(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
     });
     s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
     s = s.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
-    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codes[Number(idx)] || "");
+    s = s.replace(/\u0000TOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
     return s;
   }
 
   function renderChatMarkdown(raw) {
-    const src = String(raw || "").replace(/\r\n/g, "\n");
+    const src = String(raw || "").replace(/\r\n/g, "\n").replace(/\u0000/g, "");
     const blocks = [];
     // Extract fenced code blocks first so their contents stay untouched
     const withPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
@@ -8296,7 +8303,7 @@
       if (
         trimmed.includes("|") &&
         i + 1 < lines.length &&
-        /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1]) &&
+        /^\s*\|?(?:\s*:?-+:?\s*\|)+(?:\s*:?-+:?\s*)?$/.test(lines[i + 1]) &&
         lines[i + 1].includes("-")
       ) {
         const splitRow = (r) =>
@@ -8428,13 +8435,14 @@
       const attRow = document.createElement("div");
       attRow.className = "chat-att-row";
       for (const a of seg.attachments) {
-        if (a.kind === "image" && a.url && !a.missing) {
+        const safeUploadUrl = typeof a.url === "string" && /^\/api\/uploads\/[^/\\]+$/.test(a.url) ? a.url : "";
+        if (a.kind === "image" && safeUploadUrl && !a.missing) {
           const link = document.createElement("a");
-          link.href = a.url;
+          link.href = safeUploadUrl;
           link.target = "_blank";
           link.rel = "noopener noreferrer";
           const img = document.createElement("img");
-          img.src = a.url;
+          img.src = safeUploadUrl;
           img.alt = a.name || "image";
           img.loading = "lazy";
           img.className = "chat-att-thumb";
@@ -8466,12 +8474,19 @@
       meta.sources.forEach((src, i) => {
         const item = document.createElement("div");
         item.className = "chat-meta-item";
-        const a = document.createElement("a");
-        a.href = src.url || "#";
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        a.textContent = `[${i + 1}] ${src.title || src.url || "Source"}`;
-        item.appendChild(a);
+        const rawUrl = typeof src.url === "string" ? src.url.trim() : "";
+        if (/^https?:\/\//i.test(rawUrl)) {
+          const a = document.createElement("a");
+          a.href = rawUrl;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = `[${i + 1}] ${src.title || rawUrl}`;
+          item.appendChild(a);
+        } else {
+          const span = document.createElement("span");
+          span.textContent = `[${i + 1}] ${src.title || "Source"}`;
+          item.appendChild(span);
+        }
         list.appendChild(item);
       });
       det.appendChild(list);

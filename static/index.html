@@ -8,7 +8,7 @@
     />
     <meta name="theme-color" content="#000000" />
     <title>AI RPG Harness</title>
-    <link rel="stylesheet" href="/style.css?v=5" />
+    <link rel="stylesheet" href="/style.css?v=0x01" />
   </head>
   <body>
     <div class="app-shell">
@@ -748,6 +748,11 @@
             </div>
 
             <div class="form-field">
+              <label class="field-label" for="scenario-description-input">Description</label>
+              <textarea id="scenario-description-input" rows="2" placeholder="Short summary shown in scenario preview"></textarea>
+            </div>
+
+            <div class="form-field">
               <div class="scenario-tags-head">
                 <label class="field-label" for="scenario-tags-input">Tags (0–7 tags, 1–3 words each, comma-separated)</label>
                 <button type="button" id="btn-auto-tag-scenario" class="ghost-btn small-btn hidden" title="Generate tags using the currently loaded AI model">✨ Auto-Tag</button>
@@ -1238,6 +1243,6 @@
       <option value="Custom"></option>
     </datalist>
 
-    <script src="/app.js"></script>
+    <script src="/app.js?v=0x01"></script>
   </body>
 </html>

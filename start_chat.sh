@@ -1,12 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 export DATA_DIR="${DATA_DIR:-$ROOT/data_chat}"
 
 _load_safe_env() {
   local env_file="$1"
-  [[ -f "$env_file" ]] || return 0
+  [[ -e "$env_file" || -L "$env_file" ]] || return 0
+  if [[ -L "$env_file" || ! -f "$env_file" ]]; then
+    echo "Refusing to load non-regular or symlinked env file: $env_file" >&2
+    return 0
+  fi
+  local owner mode
+  owner="$(stat -c '%u' "$env_file" 2>/dev/null || stat -f '%u' "$env_file" 2>/dev/null || echo "")"
+  mode="$(stat -c '%a' "$env_file" 2>/dev/null || stat -f '%Lp' "$env_file" 2>/dev/null || echo "")"
+  if [[ -n "$owner" && "$owner" != "$(id -u)" ]]; then
+    echo "Refusing to load env file not owned by current user: $env_file" >&2
+    return 0
+  fi
+  if [[ -n "$mode" && "$mode" =~ [0-7][1-7][0-7]|[0-7][0-7][1-7] ]]; then
+    echo "Refusing to load permissive env file (expected chmod 600): $env_file (mode $mode)" >&2
+    return 0
+  fi
   local line key val
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"

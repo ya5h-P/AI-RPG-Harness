@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -157,29 +158,55 @@ def _migrate_db(conn: sqlite3.Connection) -> None:
         conn.executemany("UPDATE stories SET data = ? WHERE id = ?", st_data_updates)
 
 
+def _reject_if_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing to use symlinked database path: {path}")
+
+
+def _chmod_if_needed(path: Path, mode: int) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"Refusing to use symlinked database path: {path}")
+    if stat.S_IMODE(st.st_mode) != mode:
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
 def _harden_db_permissions(db_path: Path) -> None:
     if os.name != "posix":
         return
-    try:
-        os.chmod(db_path.parent, 0o700)
-    except OSError:
-        pass
+    _chmod_if_needed(db_path.parent, 0o700)
     for suffix in ("", "-wal", "-shm"):
         p = db_path.with_name(db_path.name + suffix)
-        if p.exists():
-            try:
-                os.chmod(p, 0o600)
-            except OSError:
-                pass
+        _chmod_if_needed(p, 0o600)
+
+
+def _ensure_db_file(db_path: Path) -> None:
+    _reject_if_symlink(db_path.parent)
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _reject_if_symlink(db_path)
+    if os.name == "posix" and not db_path.exists():
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(db_path), flags, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            _reject_if_symlink(db_path)
+    if os.name == "posix":
+        _harden_db_permissions(db_path)
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _ensure_db_file(db_path)
     key = str(db_path.resolve())
     conn = sqlite3.connect(key, timeout=10.0)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 10000")
         if key not in _INITIALIZED:
             with _INIT_LOCK:
                 if key not in _INITIALIZED:
@@ -374,6 +401,16 @@ def list_scenario_summaries(db_path: Path) -> list[dict[str, Any]]:
                     pass
             
             raw_data = row["raw_data"]
+            if raw_summary and raw_data is None:
+                print(
+                    f"[db] warning: corrupt scenario summary for {row['id']}, rebuilding from data",
+                    file=sys.stderr,
+                )
+                fallback_row = conn.execute(
+                    "SELECT data FROM scenarios WHERE id = ?",
+                    (row["id"],),
+                ).fetchone()
+                raw_data = fallback_row["data"] if fallback_row is not None else None
             if raw_data is None:
                 continue
                 

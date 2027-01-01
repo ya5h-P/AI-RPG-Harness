@@ -384,6 +384,116 @@ class TestChatRAG(unittest.TestCase):
         self.assertGreater(self.rag.delete_story("s_edit"), 0)
         self.assertEqual(self.rag.list_stats("s_edit")["total_chunks"], 0)
 
+    def test_batch4_medium_cjk_search_url_sanitization_and_embed_validation(self) -> None:
+        from unittest import mock
+
+        # #171: Non-ASCII CJK & accented Unicode queries return matches with embeddings disabled
+        now = time.time()
+        self.rag.upsert_segment("s_cjk", "seg1", "user", "东京塔的秘密藏在观景台下面。", now)
+        self.rag.upsert_segment("s_cjk", "seg2", "user", "Café résumé über Alles.", now)
+        hits_cjk = self.rag.search("s_cjk", "东京塔")
+        self.assertTrue(hits_cjk)
+        self.assertIn("东京塔", hits_cjk[0]["text"])
+        hits_acc = self.rag.search("s_cjk", "résumé")
+        self.assertTrue(hits_acc)
+
+        # #197: sanitize_http_url rejects javascript:, data:, protocol-relative //, httpfoo:
+        self.assertEqual(rag.sanitize_http_url("https://example.com/path"), "https://example.com/path")
+        self.assertEqual(rag.sanitize_http_url("http://example.com"), "http://example.com")
+        for bad in ("javascript:alert(1)", "data:text/html,hi", "//evil.example/x", "httpfoo:bar", "ftp://a.b"):
+            self.assertEqual(rag.sanitize_http_url(bad), "", bad)
+
+        # #168: fetch_embeddings rejects empty vectors and NaN/Inf vectors
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body if n < 0 else self._body[:n]
+
+        for bad_body in (
+            b'{"data": [{"index": 0, "embedding": []}]}',
+            b'{"data": [{"index": 0, "embedding": [1.0, NaN]}]}',
+        ):
+            with mock.patch.object(rag._SAFE_EMBED_OPENER, "open", return_value=_FakeResp(bad_body)):
+                self.assertEqual(
+                    rag.fetch_embeddings(["hello"], base_url="http://127.0.0.1:8080", model="m"),
+                    [],
+                )
+
+    def test_batch5_medium_entity_cleanup_pdf_args_bounded_read_and_zip_bomb(self) -> None:
+        import zipfile
+        from unittest import mock
+
+        # #166: delete_segment cleans up entity_links with zero orphans
+        now = time.time()
+        self.rag.upsert_segment("s_clean", "seg_del", "user", "[TITLE] Dragon\n[KEYWORDS] dragon, flame\nFire.", now)
+        self.rag.delete_segment("s_clean", "seg_del")
+        conn = self.rag._connect()
+        try:
+            orphans = conn.execute(
+                "SELECT COUNT(*) FROM entity_links WHERE chunk_id NOT IN (SELECT id FROM chunks)"
+            ).fetchone()[0]
+            self.assertEqual(orphans, 0)
+        finally:
+            conn.close()
+
+        # #199: extract_attachment_text reads text files bounded to max_chars + pdftotext uses '--' & '-l'
+        big_txt = self.tmp_path / "big.txt"
+        big_txt.write_text("A" * 50000, encoding="utf-8")
+        extracted = rag.extract_attachment_text(big_txt, max_chars=200)
+        self.assertTrue(extracted.startswith("A" * 200))
+        self.assertIn("truncated at 200", extracted)
+
+        captured_argv: list[list[str]] = []
+
+        class _FakeProc:
+            def __init__(self):
+                import io
+                self.stdout = io.BytesIO(b"PDF page text")
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def poll(self):
+                return 0
+
+        def _fake_popen(argv, **kw):
+            captured_argv.append(list(argv))
+            return _FakeProc()
+
+        pdf_p = self.tmp_path / "-weird.pdf"
+        pdf_p.write_bytes(b"%PDF-1.4")
+        with mock.patch.object(rag.subprocess, "Popen", side_effect=_fake_popen):
+            out = rag._extract_pdf_text(pdf_p, max_chars=500)
+        self.assertEqual(out, "PDF page text")
+        self.assertIn("--", captured_argv[0])
+        self.assertIn("-l", captured_argv[0])
+
+        # #199: top_k is clamped in ChatRAGIndex.search
+        self.assertEqual(self.rag.search("s_clean", "anything", top_k=50000), [])
+
+        # #167: Oversized DOCX zip bomb is rejected within byte cap
+        bomb_docx = self.tmp_path / "bomb.docx"
+        with zipfile.ZipFile(bomb_docx, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("word/document.xml", " " * 2048)
+        with mock.patch.object(rag, "_MAX_ZIP_XML_BYTES", 512):
+            with self.assertRaises(ValueError):
+                rag._extract_docx_text(bomb_docx)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,14 +41,19 @@ def _find_files_dir(json_path: Path) -> Path | None:
 
 
 def _build_disk_file_index(files_dir: Path | None) -> dict[str, Path]:
-    if not files_dir or not files_dir.is_dir():
+    if not files_dir or files_dir.is_symlink() or not files_dir.is_dir():
         return {}
     idx: dict[str, Path] = {}
     for p in files_dir.iterdir():
-        if p.is_file():
-            prefix = p.name.split("_", 1)[0]
-            idx[prefix] = p
+        if p.is_symlink() or not p.is_file():
+            continue
+        prefix = p.name.split("_", 1)[0]
+        idx.setdefault(prefix, p)
     return idx
+
+
+MAX_IMPORT_BYTES = 100 * 1024 * 1024
+_ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif"}
 
 
 def import_deepseek_chat(
@@ -58,7 +63,13 @@ def import_deepseek_chat(
     title: str | None = None,
     include_think: bool = True,
     copy_images: bool = True,
+    force: bool = False,
 ) -> dict[str, Any]:
+    if json_path.stat().st_size > MAX_IMPORT_BYTES:
+        raise ValueError(f"Export file exceeds {MAX_IMPORT_BYTES // (1024 * 1024)} MB limit")
+    existing = db.load_story_row(harness.DB_PATH, story_id)
+    if existing is not None and not force:
+        raise FileExistsError(f"Story '{story_id}' already exists; pass --force to overwrite")
     with json_path.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
@@ -121,9 +132,12 @@ def import_deepseek_chat(
                         search_queries.append(qs)
                 for r in (fr.get("results") or []):
                     if isinstance(r, dict) and r.get("url"):
+                        clean_url = rag.sanitize_http_url(str(r.get("url") or ""))
+                        if not clean_url:
+                            continue
                         sources.append({
                             "title": str(r.get("title") or "").strip(),
-                            "url": str(r.get("url") or "").strip(),
+                            "url": clean_url,
                             "snippet": str(r.get("snippet") or "").strip()[:300],
                         })
             elif ftype == "FILE":
@@ -134,21 +148,35 @@ def import_deepseek_chat(
                     fname = str(fi.get("file_name") or "file").strip()
                     is_img = bool(fi.get("is_image"))
                     src_path = disk_files.get(fid)
-                    if is_img and src_path and copy_images:
+                    if is_img and src_path and copy_images and not src_path.is_symlink():
+                        ext = src_path.suffix.lower()
                         safe_name = f"{fid}_{src_path.name.split('_', 1)[-1]}"
                         dst = uploads_dir / safe_name
-                        if not dst.exists():
-                            shutil.copy2(src_path, dst)
-                        mime = mimetypes.guess_type(dst.name)[0] or "image/webp"
+                        if (
+                            ext in _ALLOWED_IMAGE_EXTS
+                            and files_dir is not None
+                            and src_path.resolve().is_relative_to(files_dir.resolve())
+                            and dst.resolve().is_relative_to(uploads_dir.resolve())
+                        ):
+                            if not dst.exists():
+                                shutil.copy2(src_path, dst)
+                            mime = mimetypes.guess_type(dst.name)[0] or "image/webp"
+                            attachments.append({
+                                "id": fid or uuid.uuid4().hex[:8],
+                                "name": fname,
+                                "stored_name": safe_name,
+                                "url": f"/api/uploads/{safe_name}",
+                                "mime": mime,
+                                "kind": "image",
+                            })
+                            copied_imgs += 1
+                            continue
                         attachments.append({
                             "id": fid or uuid.uuid4().hex[:8],
                             "name": fname,
-                            "stored_name": safe_name,
-                            "url": f"/api/uploads/{safe_name}",
-                            "mime": mime,
                             "kind": "image",
+                            "missing": True,
                         })
-                        copied_imgs += 1
                     else:
                         if not is_img:
                             missing_docs += 1
@@ -224,7 +252,10 @@ def import_deepseek_chat(
 
     harness.DATA_DIR.mkdir(parents=True, exist_ok=True)
     db.save_story_row(harness.DB_PATH, story.to_dict())
-    db.set_kv(harness.DB_PATH, "scenarios_seeded", "1")
+    if db.get_kv(harness.DB_PATH, "scenarios_seeded") is None:
+        db.set_kv(harness.DB_PATH, "scenarios_seeded", "1")
+    if hasattr(rag_idx, "sync_story_segments"):
+        rag_idx.sync_story_segments(story_id, segments)
 
     return {
         "data_dir": str(harness.DATA_DIR),
@@ -254,6 +285,7 @@ def main() -> int:
     parser.add_argument("--title", default=None)
     parser.add_argument("--no-think", action="store_true", help="Drop THINK blocks during import.")
     parser.add_argument("--no-images", action="store_true", help="Skip copying exported images.")
+    parser.add_argument("--force", action="store_true", help="Overwrite an existing story with the same ID.")
     args = parser.parse_args()
 
     res = import_deepseek_chat(
@@ -262,6 +294,7 @@ def main() -> int:
         title=args.title,
         include_think=not args.no_think,
         copy_images=not args.no_images,
+        force=args.force,
     )
     print(json.dumps(res, indent=2))
     return 0

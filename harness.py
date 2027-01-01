@@ -121,8 +121,80 @@ STARTER_SCENARIOS: list[dict[str, str]] = [
 ]
 
 
-_QUOTED_SPEECH_SPLIT_RE = re.compile(
-    r'("[^"]*"|“[^”]*”|‘[^’]*’|(?<!\w)\'(?:[^\'\\]|(?<=\w)\'(?=\w))*\'(?!\w))'
+def _split_quoted_speech(text: str) -> list[str]:
+    """Split text into alternating [unquoted, quoted, unquoted, ...] spans in O(N)."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    buf_start = 0
+    pairs = {'"': '"', "“": "”", "‘": "’", "'": "'"}
+    while i < n:
+        ch = text[i]
+        close = pairs.get(ch)
+        if close is None or (ch == "'" and i > 0 and text[i - 1].isalnum()):
+            i += 1
+            continue
+        j = i + 1
+        found = -1
+        while j < n and (j - i) <= 2000:
+            cj = text[j]
+            if cj == "\\":
+                j += 2
+                continue
+            if cj == close:
+                if ch == "'" and j > 0 and j + 1 < n and text[j - 1].isalnum() and text[j + 1].isalnum():
+                    j += 1
+                    continue
+                if ch == "'" and j + 1 < n and text[j + 1].isalnum():
+                    j += 1
+                    continue
+                found = j
+                break
+            j += 1
+        if found != -1:
+            out.append(text[buf_start:i])
+            out.append(text[i : found + 1])
+            i = found + 1
+            buf_start = i
+        else:
+            i += 1
+    out.append(text[buf_start:])
+    return out
+
+_FIRST_TO_SECOND_RES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(p, re.IGNORECASE), r)
+    for p, r in (
+        (r"\bi['’]m\b", "you're"),
+        (r"\bi['’]ve\b", "you've"),
+        (r"\bi['’]ll\b", "you'll"),
+        (r"\bi['’]d\b", "you'd"),
+        (r"\bi\s+am\b", "you are"),
+        (r"\bi\s+wasn['’]t\b", "you weren't"),
+        (r"\bi\s+was\b", "you were"),
+        (r"\bi\b", "you"),
+        (r"\bme\b", "you"),
+        (r"\bmyself\b", "yourself"),
+        (r"\bmine\b", "yours"),
+        (r"\bmy\b", "your"),
+    )
+)
+
+_FIRST_TO_THIRD_RES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(p, re.IGNORECASE), r)
+    for p, r in (
+        (r"\bi['’]m\b", "they're"),
+        (r"\bi['’]ve\b", "they've"),
+        (r"\bi['’]ll\b", "they'll"),
+        (r"\bi['’]d\b", "they'd"),
+        (r"\bi\s+am\b", "they are"),
+        (r"\bi\s+wasn['’]t\b", "they weren't"),
+        (r"\bi\s+was\b", "they were"),
+        (r"\bi\b", "they"),
+        (r"\bmyself\b", "themselves"),
+        (r"\bmine\b", "theirs"),
+        (r"\bmy\b", "their"),
+        (r"\bme\b", "them"),
+    )
 )
 
 
@@ -137,50 +209,22 @@ _ROMAN_I_SENTINEL = "\x00ROMAN_I\x00"
 
 def _convert_first_person_to_second(text: str) -> str:
     """Convert first-person pronouns/verbs in `do` mode into second-person (skipping quoted speech)."""
-    replacements = [
-        (r"\bi['’]m\b", "you're"),
-        (r"\bi['’]ve\b", "you've"),
-        (r"\bi['’]ll\b", "you'll"),
-        (r"\bi['’]d\b", "you'd"),
-        (r"\bi\s+am\b", "you are"),
-        (r"\bi\s+wasn['’]t\b", "you weren't"),
-        (r"\bi\s+was\b", "you were"),
-        (r"\bi\b", "you"),
-        (r"\bme\b", "you"),
-        (r"\bmyself\b", "yourself"),
-        (r"\bmine\b", "yours"),
-        (r"\bmy\b", "your"),
-    ]
-    parts = _QUOTED_SPEECH_SPLIT_RE.split(text)
+    parts = _split_quoted_speech(text)
     for i in range(0, len(parts), 2):
         seg = _ROMAN_NUMERAL_I_RE.sub(lambda m: m.group(0)[:-1] + _ROMAN_I_SENTINEL, parts[i])
-        for pattern, repl in replacements:
-            seg = re.sub(pattern, repl, seg, flags=re.IGNORECASE)
+        for pat, repl in _FIRST_TO_SECOND_RES:
+            seg = pat.sub(repl, seg)
         parts[i] = seg.replace(_ROMAN_I_SENTINEL, "I")
     return "".join(parts)
 
 
 def _convert_first_person_to_third(text: str) -> str:
     """Convert first-person pronouns in third-person `do` mode (skipping quoted speech)."""
-    replacements = [
-        (r"\bi['’]m\b", "they're"),
-        (r"\bi['’]ve\b", "they've"),
-        (r"\bi['’]ll\b", "they'll"),
-        (r"\bi['’]d\b", "they'd"),
-        (r"\bi\s+am\b", "they are"),
-        (r"\bi\s+wasn['’]t\b", "they weren't"),
-        (r"\bi\s+was\b", "they were"),
-        (r"\bi\b", "they"),
-        (r"\bmyself\b", "themselves"),
-        (r"\bmine\b", "theirs"),
-        (r"\bmy\b", "their"),
-        (r"\bme\b", "them"),
-    ]
-    parts = _QUOTED_SPEECH_SPLIT_RE.split(text)
+    parts = _split_quoted_speech(text)
     for i in range(0, len(parts), 2):
         seg = _ROMAN_NUMERAL_I_RE.sub(lambda m: m.group(0)[:-1] + _ROMAN_I_SENTINEL, parts[i])
-        for pattern, repl in replacements:
-            seg = re.sub(pattern, repl, seg, flags=re.IGNORECASE)
+        for pat, repl in _FIRST_TO_THIRD_RES:
+            seg = pat.sub(repl, seg)
         parts[i] = seg.replace(_ROMAN_I_SENTINEL, "I")
     return "".join(parts)
 
@@ -296,9 +340,11 @@ def format_player_text(
 def _safe_int(val: Any, default: int) -> int:
     if val is None or isinstance(val, bool):
         return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -616,6 +662,8 @@ _METADATA_HOSTNAMES = {
     "metadata.azure.internal",
 }
 _IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+_IPV4_ALIBABA_METADATA = ipaddress.IPv4Network("100.100.100.200/32")
+_IPV4_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 _IPV6_ULA_NETWORK = ipaddress.IPv6Network("fc00::/7")
 _IPV6_NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV6_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -624,11 +672,23 @@ _IPV6_TEREDO_NETWORK = ipaddress.IPv6Network("2001::/32")
 _IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
 
 
+def _env_flag(name: str, *, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _check_llm_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
     if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
         raise ValueError(f"Blocked unsafe IP address in LLM URL: {ip_obj}")
-    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK:
-        raise ValueError(f"Blocked unsafe IPv4 range in LLM URL: {ip_obj}")
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if ip_obj in _IPV4_THIS_NETWORK:
+            raise ValueError(f"Blocked unsafe IPv4 range in LLM URL: {ip_obj}")
+        if ip_obj in _IPV4_ALIBABA_METADATA:
+            raise ValueError(f"Blocked cloud metadata IP in LLM URL: {ip_obj}")
+        if ip_obj in _IPV4_CGNAT_NETWORK and not _env_flag("ALLOW_CGNAT_LLM_HOSTS", default=False):
+            raise ValueError(f"Blocked CGNAT IP range in LLM URL: {ip_obj}")
     if isinstance(ip_obj, ipaddress.IPv6Address):
         if ip_obj in _IPV6_ULA_NETWORK:
             raise ValueError(f"Blocked private IPv6 metadata range in LLM URL: {ip_obj}")
@@ -642,6 +702,10 @@ def _check_llm_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None
             raise ValueError(f"Blocked unsafe IPv6 transition range in LLM URL: {ip_obj}")
         if ip_obj.ipv4_mapped is not None:
             _check_llm_ip(ip_obj.ipv4_mapped)
+            return
+    if not _env_flag("ALLOW_PRIVATE_LLM_HOSTS", default=True):
+        if ip_obj.is_loopback or ip_obj.is_private:
+            raise ValueError(f"Blocked private/loopback IP address in LLM URL: {ip_obj}")
 
 
 def resolve_safe_llm_ips(host: str) -> list[str]:
@@ -735,6 +799,11 @@ def default_endpoint_config() -> dict[str, Any]:
     }
 
 
+_MAX_PRESET_NAME_LEN = 120
+_MAX_MODEL_LEN = 200
+_MAX_API_KEY_LEN = 512
+
+
 def _normalize_presets(raw_presets: Any) -> list[dict[str, str]]:
     if not isinstance(raw_presets, list):
         return []
@@ -750,7 +819,7 @@ def _normalize_presets(raw_presets: Any) -> list[dict[str, str]]:
             url = validate_llm_url(raw_url)
         except ValueError:
             continue
-        name = str(p.get("name") or url).strip()
+        name = str(p.get("name") or url).strip()[:_MAX_PRESET_NAME_LEN]
         pid = str(p.get("id") or uuid.uuid4().hex[:8])
         if pid in seen_ids:
             pid = uuid.uuid4().hex[:8]
@@ -762,9 +831,9 @@ def _normalize_presets(raw_presets: Any) -> list[dict[str, str]]:
             "id": pid,
             "name": name,
             "llm_url": url,
-            "model": str(p.get("model") or "").strip(),
+            "model": str(p.get("model") or "").strip()[:_MAX_MODEL_LEN],
             "provider_type": ptype,
-            "api_key": str(p.get("api_key") or "").strip(),
+            "api_key": str(p.get("api_key") or "").strip()[:_MAX_API_KEY_LEN],
         })
     return out
 
@@ -795,7 +864,10 @@ def load_endpoint_config() -> dict[str, Any]:
 
 
 def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Persist active LLM endpoint & saved presets atomically to SQLite."""
+    """Persist active LLM endpoint & saved presets atomically to SQLite.
+
+    Prefer env vars (LLM_API_KEY / CHRONICLE_API_KEY) over DB-stored keys.
+    """
     with _SETTINGS_LOCK:
         cur = load_endpoint_config()
         presets = _normalize_presets(cfg["presets"]) if "presets" in cfg else list(cur["presets"])
@@ -826,14 +898,14 @@ def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
         if cfg.get("clear_api_key"):
             api_key = ""
         elif "api_key" in cfg and str(cfg["api_key"]).strip():
-            api_key = str(cfg["api_key"]).strip()
+            api_key = str(cfg["api_key"]).strip()[:_MAX_API_KEY_LEN]
         elif same_origin:
-            api_key = cur["api_key"]
+            api_key = cur["api_key"][:_MAX_API_KEY_LEN]
         else:
             api_key = ""
-        model = str(cfg["model"]).strip() if "model" in cfg else cur["model"]
+        model = (str(cfg["model"]).strip() if "model" in cfg else cur["model"])[:_MAX_MODEL_LEN]
 
-        preset_name = str(cfg.get("save_preset_name") or "").strip()
+        preset_name = str(cfg.get("save_preset_name") or "").strip()[:_MAX_PRESET_NAME_LEN]
         if preset_name:
             existing = next((p for p in presets if p["name"].lower() == preset_name.lower()), None)
             entry = {
@@ -859,12 +931,12 @@ def save_endpoint_config(cfg: dict[str, Any]) -> dict[str, Any]:
         if cfg.get("clear_chronicle_api_key") or not ch_url:
             ch_api_key = ""
         elif "chronicle_api_key" in cfg and str(cfg["chronicle_api_key"]).strip():
-            ch_api_key = str(cfg["chronicle_api_key"]).strip()
+            ch_api_key = str(cfg["chronicle_api_key"]).strip()[:_MAX_API_KEY_LEN]
         elif ch_same_origin:
-            ch_api_key = str(cur.get("chronicle_api_key") or "")
+            ch_api_key = str(cur.get("chronicle_api_key") or "")[:_MAX_API_KEY_LEN]
         else:
             ch_api_key = ""
-        ch_model = str(cfg["chronicle_model"]).strip() if "chronicle_model" in cfg else str(cur.get("chronicle_model") or "")
+        ch_model = (str(cfg["chronicle_model"]).strip() if "chronicle_model" in cfg else str(cur.get("chronicle_model") or ""))[:_MAX_MODEL_LEN]
 
         saved = {
             "llm_url": url,
@@ -1064,13 +1136,21 @@ def _dedupe_story_cards(raw_cards: list[Any]) -> list[StoryCard]:
     return cards
 
 
-def _normalize_choices_tree(items: list[Any] | None, depth: int = 0) -> list[dict[str, Any]]:
+def _normalize_choices_tree(
+    items: list[Any] | None,
+    depth: int = 0,
+    _budget: list[int] | None = None,
+) -> list[dict[str, Any]]:
     if not isinstance(items, list) or depth > 12:
         return []
+    budget = _budget if _budget is not None else [500]
     out: list[dict[str, Any]] = []
-    for ch in items:
+    for ch in items[:50]:
+        if budget[0] <= 0:
+            break
         if not isinstance(ch, dict) or ch.get("deletedAt"):
             continue
+        budget[0] -= 1
         opt_state = ch.get("state") if isinstance(ch.get("state"), dict) else {}
         inst_obj = ch.get("ai_instructions") if ch.get("ai_instructions") is not None else opt_state.get("instructions")
         if isinstance(inst_obj, dict):
@@ -1101,7 +1181,7 @@ def _normalize_choices_tree(items: list[Any] | None, depth: int = 0) -> list[dic
             "story_cards": norm_cards,
             "builtin_script": _normalize_builtin_script(ch.get("builtin_script")),
             "attached_scripts": _normalize_attached_scripts(ch.get("attached_scripts")),
-            "choices": _normalize_choices_tree(raw_children, depth + 1),
+            "choices": _normalize_choices_tree(raw_children, depth + 1, budget),
         })
     return out
 
@@ -1705,13 +1785,12 @@ def rank_memories(memories: list[MemoryItem], query_text: str) -> list[tuple[Mem
     for d in docs:
         df.update(set(d))
 
+    idf_map = {tok: math.log((n_docs + 1) / (cnt + 1)) + 1.0 for tok, cnt in df.items()}
+    default_idf = math.log(n_docs + 1) + 1.0
+
     def tfidf_vec(tokens: list[str]) -> dict[str, float]:
         tf = Counter(tokens)
-        vec: dict[str, float] = {}
-        for tok, cnt in tf.items():
-            idf = math.log((n_docs + 1) / (df.get(tok, 0) + 1)) + 1.0
-            vec[tok] = cnt * idf
-        return vec
+        return {tok: cnt * idf_map.get(tok, default_idf) for tok, cnt in tf.items()}
 
     q_vec = tfidf_vec(query_tokens)
     q_norm = math.sqrt(sum(v * v for v in q_vec.values())) or 1.0
@@ -1746,11 +1825,19 @@ def _format_story_card_entry(card: StoryCard) -> str:
     return entry
 
 
+from functools import lru_cache as _lru_cache
+
+
+@_lru_cache(maxsize=512)
+def _compile_kw_re(kw: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE)
+
+
 def _score_triggered_story_cards(
     story: Story,
     scan_segments: int = 4,
 ) -> list[StoryCard]:
-    if not story.story_cards:
+    if not story.story_cards or scan_segments <= 0:
         return []
     scan_texts = [seg.text for seg in story.segments[-scan_segments:]] if story.segments else []
     if not scan_texts and story.world_description.strip():
@@ -1774,7 +1861,7 @@ def _score_triggered_story_cards(
                 continue
             non_spaced = bool(_NON_SPACED_SCRIPT_RE.search(kw))
             kw_lower = kw.lower()
-            pattern = None if non_spaced else re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE)
+            pattern = None if non_spaced else _compile_kw_re(kw)
             for seg_pos, txt in enumerate(scan_texts):
                 hits = scan_texts_lower[seg_pos].count(kw_lower) if non_spaced else len(pattern.findall(txt))
                 if hits > 0:
@@ -1787,7 +1874,7 @@ def _score_triggered_story_cards(
     deduped: list[StoryCard] = []
     seen_entries: set[str] = set()
     for _, _, _, card in scored_cards:
-        norm = re.sub(r"\s+", " ", card.entry.strip()).lower()
+        norm = " ".join(card.entry.split()).lower()
         if norm in seen_entries:
             continue
         seen_entries.add(norm)
@@ -1812,10 +1899,11 @@ def _select_story_cards_within_budget(
         if cost > available:
             if not card.is_pinned:
                 continue
+            sanitized_entry = _sanitize_section_text(card.entry.strip())
             if include_titles:
-                prefix = rendered[: len(rendered) - len(_sanitize_section_text(card.entry.strip()))]
+                prefix = rendered[: len(rendered) - len(sanitized_entry)]
                 body_avail = available - _token_quarters(prefix)
-                entry = _trim_to_quarters(card.entry.strip(), body_avail)
+                entry = _trim_to_quarters(sanitized_entry, body_avail)
             else:
                 entry = _trim_to_quarters(card.entry.strip(), available)
             if not entry:
@@ -1823,6 +1911,8 @@ def _select_story_cards_within_budget(
             card = replace(card, entry=entry)
             rendered = _format_story_card_entry(card) if include_titles else entry
             cost = _token_quarters(rendered)
+            if cost > available:
+                continue
         selected.append(card)
         remaining = available - cost
     return selected
@@ -1875,11 +1965,14 @@ def _restore_story_snapshot(story: Story, snap: Any) -> None:
         raw_mems = snap.get("memories") if isinstance(snap.get("memories"), list) else []
         story.memories = [MemoryItem.from_dict(m) for m in raw_mems if isinstance(m, dict)]
         if "last_summarized_count" in snap:
-            story.last_summarized_count = max(0, int(snap["last_summarized_count"]))
+            story.last_summarized_count = max(0, _safe_int(snap["last_summarized_count"], 0))
         if "last_memory_bank_count" in snap:
-            story.last_memory_bank_count = max(0, int(snap["last_memory_bank_count"]))
+            story.last_memory_bank_count = max(0, _safe_int(snap["last_memory_bank_count"], 0))
         if isinstance(snap.get("script_state"), dict):
+            existing_cps = (story.script_state or {}).get("chronicle_checkpoints")
             story.script_state = copy.deepcopy(snap["script_state"])
+            if existing_cps is not None and "chronicle_checkpoints" not in story.script_state:
+                story.script_state["chronicle_checkpoints"] = existing_cps
         if isinstance(snap.get("quests"), list):
             story.quests = copy.deepcopy(snap["quests"])
         if isinstance(snap.get("story_cards"), list):
@@ -1891,7 +1984,10 @@ def _restore_story_snapshot(story: Story, snap: Any) -> None:
 
 
 def _push_bounded_snapshot(stack: list[dict[str, Any]], story: Story, limit: int = 25) -> list[dict[str, Any]]:
-    stack.append(_capture_story_snapshot(story))
+    snap = _capture_story_snapshot(story)
+    if isinstance(snap.get("script_state"), dict):
+        snap["script_state"].pop("chronicle_checkpoints", None)
+    stack.append(snap)
     return stack[-limit:]
 
 
@@ -2065,7 +2161,7 @@ def import_story_cards_aidungeon(story: Story, raw_cards: list[Any]) -> dict[str
         if not val or (not keys and not (is_pinned or use_cc)):
             skipped += 1
             continue
-        sig: tuple[str, ...] = (keys, val) if keys else ("", val, str(item.get("title") or "").strip())
+        sig: tuple[str, ...] = (keys.lower(), val) if keys else ("", val, str(item.get("title") or "").strip().lower())
         if sig in seen:
             duplicates += 1
             continue
@@ -2204,6 +2300,8 @@ def run_story_scripts(
         code = sc.get(hook, "").strip()
         if not code:
             continue
+        if hook == "context" and (not extra_info or "memoryLength" not in extra_info):
+            info_payload["memoryLength"] = len(_effective_plot_essentials(story))
         res = run_js_hook(
             hook=hook,
             code=code,
@@ -2234,7 +2332,8 @@ def run_story_scripts(
                 story.story_cards = [StoryCard.from_dict(c) for c in cards_payload]
                 if _seed_inner_self_config_card(story):
                     cards_payload = _serialize_cards_for_script(story.story_cards)
-            current_text = res.get("text")
+            if isinstance(res.get("text"), str):
+                current_text = res["text"]
             if res.get("stop"):
                 stopped = True
                 break
@@ -3081,14 +3180,16 @@ def build_context_plan(
     if _prompt_total_tokens(messages) > prompt_budget:
         if not replaced_wholesale:
             # 1. Drop oldest history turns while keeping kept_segments & dropped_segments in sync
-            while len(turn_entries) > 1 and _prompt_total_tokens(messages) > prompt_budget:
+            running_tokens = _prompt_total_tokens(messages)
+            while len(turn_entries) > 1 and running_tokens > prompt_budget:
                 dropped_turn = turn_entries.pop(0)
+                running_tokens -= estimate_tokens(dropped_turn.get("content", "")) + _MESSAGE_FRAMING_TOKENS
                 if dropped_turn["seg_count"] > 0 and kept_segments:
                     drop_n = min(dropped_turn["seg_count"], max(0, len(kept_segments) - 1))
                     if drop_n > 0:
                         kept_segments = kept_segments[drop_n:]
                         dropped_segments += drop_n
-                messages = _assemble_messages()
+            messages = _assemble_messages()
 
             # 2. Trim optional tail context blocks before ever touching the active player turn/anchor
             if _prompt_total_tokens(messages) > prompt_budget:
@@ -3727,7 +3828,7 @@ _SCRIPT_RE_IS_TAG = re.compile(
 )
 _SCRIPT_RE_IS_CREDIT = re.compile(r"(?i:lewd\s*leah.{0,25}(?-i:\bIS\b)|(?-i:\bIS\b).{0,25}lewd\s*leah)")
 _SCRIPT_RE_AC_TEXT = re.compile(
-    r"\bauto[\s-]*cards?\b|\bAC\s*[⭐️⭐🎴]|\[\s*[^]]*\bAC\b[^]]*\]|\bAC-enabled\b",
+    r"\bauto[\s-]*cards?\b|\bAC\s*[⭐️⭐🎴]|\[[^\]]{0,200}\bAC\b[^\]]{0,200}\]|\bAC-enabled\b",
     re.I,
 )
 _SCRIPT_RE_AC_CREDIT = re.compile(r"(?i:lewd\s*leah.{0,25}(?-i:\bAC\b)|(?-i:\bAC\b).{0,25}lewd\s*leah)")
@@ -4178,7 +4279,12 @@ def create_scenario(
         third_person=bool(third_person),
         character_name=character_name.strip(),
         tags=normalize_scenario_tags(tags or []),
-        story_cards=[StoryCard.from_dict(c) for c in (story_cards or [])],
+        story_cards=[
+            StoryCard.from_dict(c)
+            if isinstance(c, dict)
+            else (_ for _ in ()).throw(ValueError("Each story card must be an object"))
+            for c in (story_cards or [])
+        ],
         builtin_script=_normalize_builtin_script(builtin_script),
         attached_scripts=_normalize_attached_scripts(attached_scripts),
         scripts_overridden=bool(scripts_overridden),
@@ -4226,6 +4332,10 @@ def list_scenario_summaries() -> list[dict[str, Any]]:
     return items
 
 
+class ImporterTimeoutError(TimeoutError, RuntimeError):
+    """Raised when an external scenario importer exceeds its timeout."""
+
+
 def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 120) -> dict[str, Any]:
     """Fetch full Scenario JSON from play.aidungeon.com via the Playwright helper."""
     target = str(url_or_id or "").strip()
@@ -4236,14 +4346,17 @@ def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 120) -> dict[str,
         raise RuntimeError(f"Missing importer script: {script_path}")
 
     env = {**os.environ, "IMPORT_TIMEOUT_MS": str(max(10, int(timeout) - 5) * 1000)}
-    proc = subprocess.Popen(
-        ["node", str(script_path), target],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-        env=env,
-    )
+    try:
+        proc = subprocess.Popen(
+            ["node", str(script_path), target],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            env=env,
+        )
+    except FileNotFoundError as e:
+        raise FileNotFoundError("Node.js (>=22.13) is required for URL imports") from e
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -4262,7 +4375,7 @@ def fetch_aidungeon_url_payload(url_or_id: str, timeout: int = 120) -> dict[str,
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 pass
-        raise RuntimeError(f"AI Dungeon URL import timed out after {timeout}s")
+        raise ImporterTimeoutError(f"AI Dungeon URL import timed out after {timeout}s")
     if proc.returncode != 0:
         err = (stderr or stdout or "Unknown Playwright importer failure").strip()
         if proc.returncode == 2:
@@ -4323,12 +4436,22 @@ def import_aidungeon_json(raw: dict[str, Any], *, save: bool = True) -> Scenario
     ).strip()
     story_summary = str(
         st.get("storySummary")
+        or src.get("storySummary")
+        or src.get("story_summary")
+        or sc_obj.get("storySummary")
+        or details.get("storySummary")
         or raw.get("storySummary")
         or raw.get("story_summary")
         or ""
     ).strip()
 
-    instructions_obj = st.get("instructions") or raw.get("instructions")
+    instructions_obj = (
+        st.get("instructions")
+        or src.get("instructions")
+        or sc_obj.get("instructions")
+        or details.get("instructions")
+        or raw.get("instructions")
+    )
     if isinstance(instructions_obj, dict):
         ai_instructions = str(
             instructions_obj.get("scenario")
@@ -4338,13 +4461,20 @@ def import_aidungeon_json(raw: dict[str, Any], *, save: bool = True) -> Scenario
     elif isinstance(instructions_obj, str):
         ai_instructions = instructions_obj.strip()
     else:
-        ai_instructions = str(raw.get("ai_instructions") or "").strip()
+        ai_instructions = str(
+            src.get("ai_instructions")
+            or sc_obj.get("ai_instructions")
+            or details.get("ai_instructions")
+            or raw.get("ai_instructions")
+            or ""
+        ).strip()
 
+    details_state = details.get("state") if isinstance(details.get("state"), dict) else {}
     opening = str(
         src.get("prompt")
         or src.get("opening")
         or st.get("prompt")
-        or (details.get("state") or {}).get("prompt")
+        or details_state.get("prompt")
         or raw.get("opening")
         or ""
     ).strip()
@@ -4363,7 +4493,7 @@ def import_aidungeon_json(raw: dict[str, Any], *, save: bool = True) -> Scenario
     for card_list in card_sources:
         if isinstance(card_list, list):
             flat_cards.extend(card_list)
-    cards = _dedupe_story_cards(flat_cards)
+    cards = _dedupe_story_cards(flat_cards)[:500]
 
     raw_options = (
         raw.get("choices")
@@ -4478,8 +4608,14 @@ def create_story_from_scenario(
     enable_auto_cards: bool = False,
     attached_scripts: list[dict[str, Any]] | None = None,
 ) -> Story:
-    scenario = load_scenario(scenario_id) if scenario_id else None
-    if scenario is None:
+    if title is not None and not isinstance(title, str):
+        raise ValueError("title must be a string")
+    if scenario_id:
+        scenario = load_scenario(scenario_id)
+        if scenario is None:
+            raise ValueError(f"Scenario not found: {scenario_id}")
+    else:
+        scenario = None
         scenarios = list_scenario_summaries()
         if scenarios:
             scenario = load_scenario(scenarios[0]["id"])
@@ -4570,7 +4706,7 @@ def create_story_from_scenario(
     elif scenario and scenario.scenario_type == "character_creator":
         if quickstart:
             if not str(answers.get("character.name") or "").strip():
-                answers["character.name"] = random.choice(_QUICKSTART_NAMES)
+                answers["character.name"] = eff_char_name.strip() or random.choice(_QUICKSTART_NAMES)
             if not str(answers.get("character.gender") or "").strip():
                 answers["character.gender"] = random.choice(_QUICKSTART_GENDERS)
             if not selected_card_ids and scenario.story_cards:

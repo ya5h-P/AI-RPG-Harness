@@ -94,6 +94,11 @@ _is_our_server_pid() {
     [[ "$(basename "${args[0]}")" == python* ]] || return 1
     local cwd=""
     cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+    if [[ -r "/proc/$pid/environ" ]]; then
+      if tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx 'CHAT_MODE=1'; then
+        return 1
+      fi
+    fi
     local a
     for a in "${args[@]:1}"; do
       if [[ "$a" == "$ROOT/server.py" ]]; then
