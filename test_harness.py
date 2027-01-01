@@ -4431,7 +4431,15 @@ class ScenarioTagsTest(_IsolatedStateMixin):
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(resp.status, 201)
                 sc_id = data["scenario"]["id"]
-                self.assertEqual(data["scenario"]["tags"], ["Dark Fantasy", "RPG", "Dungeon Crawl"])
+                deadline = time.monotonic() + 2.0
+                persisted_tags = []
+                while time.monotonic() < deadline:
+                    loaded = harness.load_scenario(sc_id)
+                    if loaded and loaded.tags:
+                        persisted_tags = loaded.tags
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(persisted_tags, ["Dark Fantasy", "RPG", "Dungeon Crawl"])
 
                 # Regenerate tags via /auto-tags endpoint
                 server._call_llm_oneshot = lambda sys_p, user_p, max_tokens=200, timeout=60: '["Necromancy", "Survival"]'
@@ -6812,6 +6820,85 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
                 self._req("POST", "/api/stories/dl33/retry-cycle", bad_body)
             self.assertEqual(cm_rc.exception.code, 400)
             cm_rc.exception.close()
+
+    def test_batch1_prefill_sse_toctou_and_autotag_resurrection(self):
+        # 1. (#211) _build_chat_payload does not append bare '\n' assistant prefill
+        cfg = {"llm_url": "http://127.0.0.1:8080", "model": "gemma-4", "backend": "llama.cpp"}
+        msgs = [{"role": "user", "content": "Hello"}]
+        payload = server._build_chat_payload(
+            cfg, msgs, stream=True, temperature=0.7, max_tokens=64,
+            enable_thinking=False, reasoning_effort="off",
+        )
+        self.assertEqual(payload["messages"], msgs)
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+
+        # 2. (#215) HTTP/1.1 GET /generate/stream closes cleanly (<1s) and respects _sse_sem
+        st = harness.Story(id="b1_sse", title="SSE Close Test", scenario_id="tavern")
+        harness.save_story(st)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2.0)
+        try:
+            t0 = time.monotonic()
+            conn.request("GET", "/api/stories/b1_sse/generate/stream")
+            resp = conn.getresponse()
+            body = resp.read().decode("utf-8")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(resp.status, 200)
+            self.assertIn("event: done", body)
+            self.assertLess(elapsed, 1.0)
+        finally:
+            conn.close()
+
+        orig_sem = getattr(self.httpd, "_sse_sem", None)
+        self.httpd._sse_sem = threading.BoundedSemaphore(1)
+        self.httpd._sse_sem.acquire()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as cm_sse:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.port}/api/stories/b1_sse/generate/stream",
+                    timeout=2,
+                )
+            self.assertEqual(cm_sse.exception.code, 503)
+            cm_sse.exception.close()
+        finally:
+            self.httpd._sse_sem.release()
+            self.httpd._sse_sem = orig_sem
+
+        # 3. (#125) TOCTOU race in _reserve_generation_job_for_stream
+        orig_time = server.time.time
+
+        def _inject_inflight():
+            with server._chronicle_lock:
+                server._chronicle_inflight["b1_toctou"] = True
+            return orig_time()
+
+        try:
+            with mock.patch.object(server.time, "time", side_effect=_inject_inflight), \
+                 mock.patch.object(server, "_can_run_chronicle_concurrently", return_value=True):
+                job, conflict = server._reserve_generation_job_for_stream("b1_toctou")
+            self.assertIsNotNone(job)
+            self.assertEqual(conflict, "")
+            server._release_generation_job("b1_toctou", job)
+
+            with server._chronicle_lock:
+                server._chronicle_inflight.pop("b1_toctou", None)
+            with mock.patch.object(server.time, "time", side_effect=_inject_inflight), \
+                 mock.patch.object(server, "_can_run_chronicle_concurrently", return_value=False):
+                job2, conflict2 = server._reserve_generation_job_for_stream("b1_toctou")
+            self.assertIsNone(job2)
+            self.assertEqual(conflict2, "chronicle")
+        finally:
+            with server._chronicle_lock:
+                server._chronicle_inflight.pop("b1_toctou", None)
+
+        # 4. (#214) _auto_tag_imported_scenario does not resurrect a deleted scenario
+        sc = harness.create_scenario(name="Ephemeral", opening="Gone soon.")
+        harness.delete_scenario(sc.id)
+        with mock.patch.object(server, "generate_scenario_tags", return_value=["Fantasy"]), \
+             mock.patch.object(server, "save_scenario") as mock_save:
+            res = self.orig_auto_tag(sc)
+        self.assertIsNone(res)
+        mock_save.assert_not_called()
+        self.assertIsNone(harness.load_scenario(sc.id))
 
 
 if __name__ == "__main__":

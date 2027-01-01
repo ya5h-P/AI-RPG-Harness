@@ -859,13 +859,6 @@ def _build_chat_payload(
             )
         else:
             payload["reasoning_effort"] = "none"
-            if (
-                allow_assistant_prefill
-                and response_format is None
-                and messages
-                and messages[-1].get("role") != "assistant"
-            ):
-                payload["messages"] = [*messages, {"role": "assistant", "content": "\n"}]
     elif thinking_on:
         if _is_openrouter(cfg):
             if reasoning_budget_tokens is not None:
@@ -897,6 +890,7 @@ _maintenance_pending: set[str] = set()
 _url_import_semaphore = threading.BoundedSemaphore(
     max(1, int(os.environ.get("MAX_CONCURRENT_URL_IMPORTS", "2") or 2))
 )
+_auto_tag_semaphore = threading.BoundedSemaphore(2)
 MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
 STREAM_TOTAL_DEADLINE_SECONDS = max(
     30.0, float(os.environ.get("LLM_STREAM_DEADLINE_SECONDS", "600") or 600)
@@ -1028,21 +1022,33 @@ def _can_run_chronicle_concurrently() -> bool:
 
 
 def _reserve_generation_job_for_stream(story_id: str) -> tuple[_GenerationJob | None, str]:
-    with _chronicle_lock:
-        ch_busy = story_id in _chronicle_inflight
-    allow_concurrent = _can_run_chronicle_concurrently() if ch_busy else False
-    now = time.time()
-    with _generation_jobs_lock:
+    allow_concurrent: bool | None = None
+    while True:
         with _chronicle_lock:
-            if story_id in _chronicle_inflight and not allow_concurrent:
-                return None, "chronicle"
-            _prune_generation_jobs_locked(now)
-            existing = _generation_jobs.get(story_id)
-            if existing is not None and not existing.done:
-                return None, "generating"
-            job = _GenerationJob(story_id)
-            _generation_jobs[story_id] = job
-            return job, ""
+            ch_busy = story_id in _chronicle_inflight
+        if ch_busy and allow_concurrent is None:
+            allow_concurrent = _can_run_chronicle_concurrently()
+        now = time.time()
+        with _generation_jobs_lock:
+            with _chronicle_lock:
+                if story_id in _chronicle_inflight:
+                    if allow_concurrent is None:
+                        need_eval = True
+                    elif not allow_concurrent:
+                        return None, "chronicle"
+                    else:
+                        need_eval = False
+                else:
+                    need_eval = False
+                if not need_eval:
+                    _prune_generation_jobs_locked(now)
+                    existing = _generation_jobs.get(story_id)
+                    if existing is not None and not existing.done:
+                        return None, "generating"
+                    job = _GenerationJob(story_id)
+                    _generation_jobs[story_id] = job
+                    return job, ""
+        allow_concurrent = _can_run_chronicle_concurrently()
 
 
 def _preceding_user_text(story: Story, ai_seg_id: str) -> str:
@@ -1789,6 +1795,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def _send_sse_headers(self) -> None:
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -2077,8 +2084,16 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
-                self._send_sse_headers()
-                self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_client_dict()})
+                sse_sem = getattr(self.server, "_sse_sem", None)
+                if sse_sem is not None and not sse_sem.acquire(blocking=False):
+                    self._send_error_json(503, "Too many active stream connections")
+                    return
+                try:
+                    self._send_sse_headers()
+                    self._send_sse_event("done", {"segment": None, "reasoning": "", "story": story.to_client_dict()})
+                finally:
+                    if sse_sem is not None:
+                        sse_sem.release()
                 return
             if len(rest) == 2 and rest[1] == "chronicle":
                 story_id = rest[0]
@@ -2267,7 +2282,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._send_error_json(400, str(e))
                 return
-            sc = _auto_tag_imported_scenario(sc)
+            _schedule_auto_tag_imported_scenario(sc)
             self._send_json(201, {"scenario": sc.to_dict()})
             return
 
@@ -2295,7 +2310,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._send_error_json(400, str(e))
                 return
-            sc = _auto_tag_imported_scenario(sc)
+            _schedule_auto_tag_imported_scenario(sc)
             self._send_json(201, {"scenario": sc.to_dict()})
             return
 
@@ -4682,7 +4697,7 @@ def generate_scenario_tags(sc: Scenario) -> list[str]:
         _SCENARIO_TAG_SYSTEM_PROMPT,
         user_prompt,
         max_tokens=200,
-        timeout=180,
+        timeout=30,
     )
     tags = _parse_llm_tags_response(raw, max_tags=7, canonical_map=canonical_map)
     if tags:
@@ -4690,20 +4705,40 @@ def generate_scenario_tags(sc: Scenario) -> list[str]:
     return tags
 
 
-def _auto_tag_imported_scenario(sc: Scenario) -> Scenario:
+def _auto_tag_imported_scenario(sc: Scenario) -> Scenario | None:
     try:
         tags = generate_scenario_tags(sc)
         if tags:
             with get_scenario_lock(sc.id):
                 latest = load_scenario(sc.id)
-                if latest is not None:
-                    latest.tags = tags
-                    return save_scenario(latest)
-                sc.tags = tags
-                return save_scenario(sc)
+                if latest is None:
+                    print(
+                        f"[auto-tag] Skipping save for deleted scenario {sc.id}",
+                        file=sys.stderr,
+                    )
+                    return None
+                latest.tags = tags
+                return save_scenario(latest)
     except Exception as e:
         print(f"[auto-tag] Warning: failed to tag imported scenario {sc.id}: {e}", file=sys.stderr)
     return sc
+
+
+def _schedule_auto_tag_imported_scenario(sc: Scenario) -> None:
+    if not _auto_tag_semaphore.acquire(blocking=False):
+        return
+
+    def _worker() -> None:
+        try:
+            _auto_tag_imported_scenario(sc)
+        finally:
+            _auto_tag_semaphore.release()
+
+    threading.Thread(
+        target=_worker,
+        name=f"auto-tag-{sc.id[:8]}",
+        daemon=True,
+    ).start()
 
 
 def _trim_transcript_for_summary(
