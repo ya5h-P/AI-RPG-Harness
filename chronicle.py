@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import re
 import time
@@ -119,8 +120,13 @@ def _clamp(val: int, lo: int, hi: int) -> int:
 
 
 def _slug(name: str) -> str:
-    s = re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
-    return s[:48] or f"npc_{uuid.uuid4().hex[:6]}"
+    raw = str(name or "").strip().lower()
+    s = re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
+    if s:
+        return s[:48]
+    if raw:
+        return f"npc_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:8]}"
+    return f"npc_{uuid.uuid4().hex[:6]}"
 
 
 def _clean_str(value: Any, max_len: int = 300) -> str:
@@ -197,7 +203,7 @@ def format_short_stamp(day: int, minutes: int) -> str:
 def advance_clock(clock: dict[str, Any], delta_minutes: int) -> int:
     """Advance clock dict in place by delta_minutes; returns applied delta."""
     delta = _clamp(_safe_int(delta_minutes, 0), -1440, 60 * 24 * 365)
-    cur_total = _total_minutes(_safe_int(clock.get("day"), 1), _safe_int(clock.get("minutes"), 540))
+    cur_total = _total_minutes(max(1, _safe_int(clock.get("day"), 1)), _safe_int(clock.get("minutes"), 540))
     new_total = max(0, cur_total + delta)
     clock["day"] = (new_total // 1440) + 1
     clock["minutes"] = new_total % 1440
@@ -206,7 +212,10 @@ def advance_clock(clock: dict[str, Any], delta_minutes: int) -> int:
 
 
 def _total_minutes(day: int, minutes: int) -> int:
-    return (max(1, int(day)) - 1) * 1440 + (int(minutes) % 1440)
+    d = int(day)
+    if d <= 0:
+        return -1
+    return (d - 1) * 1440 + int(minutes)
 
 
 _PLACEHOLDER_VALUES = frozenset({"unknown", "n/a", "na", "none", "unspecified", "null", "tbd"})
@@ -237,7 +246,14 @@ def _is_near_duplicate(candidate: str, existing: list[str], *, threshold: float 
         item_norm = _LEADING_STAMP_RE.sub("", str(item or "")).strip().lower()
         if not item_norm:
             continue
-        if cand_norm == item_norm or (len(cand_norm) >= 16 and (cand_norm in item_norm or item_norm in cand_norm)):
+        if cand_norm == item_norm:
+            return True
+        if (
+            len(cand_norm) >= 16
+            and len(item_norm) >= 16
+            and min(len(cand_norm), len(item_norm)) / max(len(cand_norm), len(item_norm)) >= 0.5
+            and (cand_norm in item_norm or item_norm in cand_norm)
+        ):
             return True
         if not cand_toks:
             continue
@@ -2237,7 +2253,7 @@ def parse_card_generation_output(raw: str, fallback_title: str) -> tuple[str, st
     if not text:
         return fallback_title, ""
     keys_match = re.search(r"(?im)^KEYS\s*:\s*(.+)$", text)
-    entry_match = re.search(r"(?ims)^ENTRY\s*:\s*(.+)$", text)
+    entry_match = re.search(r"(?ims)^ENTRY\s*:\s*(.+?)(?=\nKEYS\s*:|\Z)", text)
     if entry_match:
         entry = entry_match.group(1).strip()
         raw_keys = keys_match.group(1).strip() if keys_match else ""
@@ -2902,7 +2918,11 @@ def apply_updater_delta(
     # Prune long-absent minor NPCs if characters exceed cap (preserve present, touched, or card-linked NPCs)
     if len(chars) > _MAX_TRACKED_CHARACTERS:
         card_terms: set[str] = set()
+        valid_card_ids: set[str] = set()
         for card in getattr(story, "story_cards", None) or []:
+            cid_str = str(getattr(card, "id", "") or "").strip()
+            if cid_str:
+                valid_card_ids.add(cid_str)
             t_l = str(getattr(card, "title", "") or "").strip().lower()
             if t_l:
                 card_terms.add(t_l)
@@ -2916,6 +2936,11 @@ def apply_updater_delta(
                 evictable.append(((0, 0, k), k))
                 continue
             if k in touched_char_keys or c.get("present"):
+                continue
+            c_cid = str(c.get("card_id") or "").strip()
+            if c_cid and (c_cid in valid_card_ids or c_cid in locked_ids):
+                continue
+            if c.get("pinned_memories") or c.get("core_memories"):
                 continue
             cname_l = str(c.get("name") or "").strip().lower()
             alias_ls = [str(a).strip().lower() for a in (c.get("aliases") or [])]

@@ -1981,6 +1981,7 @@ def cycle_retry_variant(
     push_undo_snapshot(story)
     seg.variant_idx = new_idx
     seg.text = seg.variants[new_idx]
+    chronicle.rewind_for_removed_segments(story, [seg.id])
     return True
 
 

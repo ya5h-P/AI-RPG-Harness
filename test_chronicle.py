@@ -1318,6 +1318,99 @@ class TestChronicleCore(unittest.TestCase):
         self.assertIn("chronicle_checkpoints", st_m.script_state)
         self.assertIn("chronicle", st_m.script_state)
 
+    def test_batch6_parser_eviction_slug_clock_and_dedup(self) -> None:
+        # #233: Reversed ENTRY/KEYS must not swallow KEYS into entry
+        keys_str, entry = chronicle.parse_card_generation_output(
+            "ENTRY: Elena runs the tavern.\nKEYS: Elena, tavern", "Elena"
+        )
+        self.assertEqual(entry, "Elena runs the tavern.")
+        self.assertIn("tavern", keys_str.lower())
+
+        # #233: Card-linked and pinned/core-memory NPCs survive eviction past 80
+        st = self._make_story(name="Maya", opening="The hall is crowded.")
+        card_v = harness.StoryCard(id="c_vance", title="Captain Vance", keys="Captain Vance", entry="Old commander.")
+        st.story_cards.append(card_v)
+        ch = chronicle.ensure_chronicle_state(st)
+        ch["characters"]["old_hero"] = {
+            "name": "Vancey",
+            "aliases": [],
+            "card_id": "c_vance",
+            "last_seen_day": 1,
+            "last_seen_minutes": 10,
+            "memories": [],
+            "present": False,
+        }
+        ch["characters"]["pinned_npc"] = {
+            "name": "Old Sage",
+            "aliases": [],
+            "card_id": "",
+            "last_seen_day": 1,
+            "last_seen_minutes": 11,
+            "memories": [],
+            "pinned_memories": ["Swore a blood oath"],
+            "present": False,
+        }
+        for i in range(85):
+            ch["characters"][f"minor_{i}"] = {
+                "name": f"Minor {i}",
+                "aliases": [],
+                "card_id": "",
+                "last_seen_day": 1,
+                "last_seen_minutes": 20 + i,
+                "memories": [],
+                "present": False,
+            }
+        chronicle.apply_updater_delta(st, {"time": {"delta_minutes": 5}})
+        self.assertIn("old_hero", ch["characters"])
+        self.assertIn("pinned_npc", ch["characters"])
+        self.assertLessEqual(len(ch["characters"]), 80)
+
+        # #232: Deterministic non-ASCII _slug, unseen sentinel < Day 1 00:00, advance_clock overflow
+        self.assertEqual(chronicle._slug("エレナ"), chronicle._slug("エレナ"))
+        self.assertTrue(chronicle._slug("エレナ").startswith("npc_"))
+        self.assertNotEqual(chronicle._slug("エレナ"), chronicle._slug("カエル"))
+        self.assertLess(chronicle._total_minutes(0, 0), chronicle._total_minutes(1, 0))
+        clk = {"day": 1, "minutes": 1500, "period": "Morning"}
+        chronicle.advance_clock(clk, 0)
+        self.assertEqual((clk["day"], clk["minutes"]), (2, 60))
+        clk_neg = {"day": 2, "minutes": -60, "period": "Morning"}
+        chronicle.advance_clock(clk_neg, 0)
+        self.assertEqual((clk_neg["day"], clk_neg["minutes"]), (1, 1380))
+
+        # #231: Asymmetric _is_near_duplicate must not match short existing items
+        self.assertFalse(chronicle._is_near_duplicate("Elena hid the ledger in the cellar", ["in"]))
+        self.assertFalse(chronicle._is_near_duplicate("ornate silver pocket watch", ["a"]))
+        self.assertFalse(chronicle._is_near_duplicate("the royal red signet ring", ["red"]))
+        self.assertTrue(
+            chronicle._is_near_duplicate(
+                "Elena hid the ledger in the cellar",
+                ["Elena hid the ledger in the cellar tonight"],
+            )
+        )
+
+        # #127: cycle_retry_variant rewinds Chronicle checkpoint for the cycled segment
+        st_r = self._make_story(name="Maya", opening="Start.")
+        seg = harness.Segment(
+            id="ai_v1",
+            kind="ai",
+            text="Marcus steps out of the shadows.",
+            variants=["Marcus steps out of the shadows.", "The alley is completely empty."],
+            variant_idx=0,
+        )
+        st_r.segments.append(seg)
+        chronicle.save_checkpoint(st_r, seg.id)
+        chronicle.apply_updater_delta(
+            st_r,
+            {
+                "time": {"set_day": 1, "set_minutes": 600},
+                "characters": [{"op": "upsert", "name": "Marcus", "role": "Spy"}],
+            },
+        )
+        self.assertIn("marcus", chronicle.ensure_chronicle_state(st_r)["characters"])
+        self.assertTrue(harness.cycle_retry_variant(st_r, direction=1))
+        self.assertEqual(seg.text, "The alley is completely empty.")
+        self.assertNotIn("marcus", chronicle.ensure_chronicle_state(st_r)["characters"])
+
 
 class TestChronicleServerIntegration(unittest.TestCase):
     def setUp(self) -> None:
@@ -2063,6 +2156,77 @@ class TestChronicleServerIntegration(unittest.TestCase):
             server._run_chronicle_update(st.id, ep_em, "Second turn entering the warehouse.")
         self.assertEqual(len(em_calls), 2)
         self.assertEqual(em_calls[1], 700)
+        self.assertIsNone(server._chronicle_last_error.get(st.id))
+
+    def test_batch6_segment_edit_rewind_and_pending_error_clear(self) -> None:
+        # #127: PATCH /api/stories/<id>/segments/<seg_id> rewinds Chronicle state
+        st = harness.Story(
+            id="s_b6_edit",
+            title="Edit Rewind",
+            character_name="Maya",
+            attached_scripts=[{"script_id": chronicle.NATIVE_CHRONICLE_ID, "enabled": True}],
+            segments=[
+                harness.Segment(id="open1", kind="opening", text="Night falls."),
+                harness.Segment(id="ai1", kind="ai", text="Marcus arrives with a letter."),
+            ],
+        )
+        chronicle.ensure_chronicle_state(st)
+        chronicle.save_checkpoint(st, "ai1")
+        chronicle.apply_updater_delta(
+            st,
+            {
+                "time": {"set_day": 1, "set_minutes": 600},
+                "characters": [{"op": "upsert", "name": "Marcus", "role": "Courier"}],
+            },
+        )
+        harness.save_story(st)
+        self.assertIn("marcus", chronicle.ensure_chronicle_state(harness.load_story(st.id))["characters"])
+
+        status, _ = self._req("PATCH", f"/api/stories/{st.id}/segments/ai1", {"text": "The street is silent."})
+        self.assertEqual(status, 200)
+        reloaded = harness.load_story(st.id)
+        self.assertNotIn("marcus", chronicle.ensure_chronicle_state(reloaded)["characters"])
+
+        # #126: Promoting a queued _chronicle_pending update clears stale _chronicle_last_error
+        calls = 0
+
+        def fail_once_then_skip(messages, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("transient aux outage")
+            return '{"time":{"delta_minutes":2}}'
+
+        ep = server._bump_chronicle_epoch(st.id)
+        with server._chronicle_lock:
+            server._chronicle_inflight[st.id] = ep
+            server._chronicle_pending[st.id] = {
+                "latest_ai_text": "Second beat.",
+                "recent_user_text": "",
+                "target_seg_id": "ai1",
+                "offscreen_tick_hint": False,
+            }
+        observed_err_during_second: list[str | None] = []
+
+        def spy_call(messages, **kwargs):
+            if calls >= 1:
+                observed_err_during_second.append(server._chronicle_last_error.get(st.id))
+            return fail_once_then_skip(messages, **kwargs)
+
+        with (
+            patch.object(server, "_should_use_json_schema", return_value=False),
+            patch.object(server, "_call_llm_messages_oneshot", side_effect=spy_call),
+        ):
+            server._run_chronicle_update(st.id, ep, "First beat.")
+            # Wait for promoted thread to finish
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                with server._chronicle_lock:
+                    if st.id not in server._chronicle_inflight:
+                        break
+                time.sleep(0.02)
+        self.assertTrue(observed_err_during_second)
+        self.assertIsNone(observed_err_during_second[0])
         self.assertIsNone(server._chronicle_last_error.get(st.id))
 
 

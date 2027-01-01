@@ -3051,10 +3051,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
-                target = next((s for s in story.segments if s.id == seg_id), None)
-                if target is None:
+                target_idx = next((i for i, s in enumerate(story.segments) if s.id == seg_id), -1)
+                if target_idx < 0:
                     self._send_error_json(404, "Segment not found")
                     return
+                target = story.segments[target_idx]
                 has_text = "text" in body
                 new_text = str(body["text"]).strip() if has_text else None
                 if has_text and new_text and new_text.lower() in ("/erase-to-here", "/eth"):
@@ -3077,6 +3078,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     push_undo_snapshot(story)
                     if text_changed and new_text is not None:
                         target.text = new_text
+                        affected_ids = [s.id for s in story.segments[target_idx:]]
+                        chronicle.rewind_for_removed_segments(story, affected_ids)
                     if kind_changed and new_kind is not None:
                         target.kind = new_kind
                     _bump_chronicle_epoch(story_id)
@@ -5570,6 +5573,7 @@ def _run_chronicle_update(
                         next_epoch = _chronicle_epochs.get(story_id, 0) + 1
                         _chronicle_epochs[story_id] = next_epoch
                         _chronicle_inflight[story_id] = next_epoch
+                        _chronicle_last_error.pop(story_id, None)
                         next_queued["_epoch"] = next_epoch
             _chronicle_cond.notify_all()
         if next_queued is not None:
