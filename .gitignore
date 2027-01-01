@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 node_modules/
 data/
+data_chat/
+ds_chat/
 logs/
 stories/
 scripts/
@@ -11,5 +13,6 @@ scenarios/*
 settings.json
 metadata.json
 .server.pid
+.chat_server.pid
 .playwright-mcp/
 .DS_Store

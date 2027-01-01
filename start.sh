@@ -32,9 +32,34 @@ Options:
 EOF
 }
 
+_curl_probe() {
+  local url="$1"
+  if [[ -n "${APP_AUTH_TOKEN:-}" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$APP_AUTH_TOKEN" | curl -sf --max-time 3 -K - "$url" >/dev/null 2>&1
+  else
+    curl -sf --max-time 3 "$url" >/dev/null 2>&1
+  fi
+}
+
+_server_bound_tailscale() {
+  if [[ "$APP_HOST" != "127.0.0.1" && "$APP_HOST" != "localhost" && "$APP_HOST" != "::1" ]]; then
+    return 0
+  fi
+  if [[ -f "$PID_FILE" ]]; then
+    local pid=""
+    pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]]; then
+      if tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep -qx -- '--tailscale'; then
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
 cmd_status() {
   local llm_base="${LLM_URL:-http://127.0.0.1:${LLM_PORT}}"
-  if curl -sf "${llm_base%/}/health" >/dev/null 2>&1 || curl -sf "${llm_base%/}/v1/models" >/dev/null 2>&1; then
+  if curl -sf --max-time 3 "${llm_base%/}/health" >/dev/null 2>&1 || curl -sf --max-time 3 "${llm_base%/}/v1/models" >/dev/null 2>&1; then
     echo "LLM server   : RUNNING (${llm_base})"
   else
     echo "LLM server   : STOPPED (expected at ${llm_base})"
@@ -43,13 +68,9 @@ cmd_status() {
   if [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]]; then
     probe_host="127.0.0.1"
   fi
-  local curl_auth=()
-  if [[ -n "${APP_AUTH_TOKEN:-}" ]]; then
-    curl_auth=(-H "Authorization: Bearer ${APP_AUTH_TOKEN}")
-  fi
-  if curl -sf "${curl_auth[@]}" "http://${probe_host}:${APP_PORT}/api/llm/status" >/dev/null 2>&1; then
+  if _curl_probe "http://${probe_host}:${APP_PORT}/api/llm/status"; then
     echo "Web UI       : RUNNING (http://${probe_host}:${APP_PORT})"
-    if command -v tailscale >/dev/null 2>&1; then
+    if _server_bound_tailscale && command -v tailscale >/dev/null 2>&1; then
       ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
       if [[ -n "$ts_ip" ]]; then
         echo "Phone/TS URL : http://${ts_ip}:${APP_PORT}"
@@ -193,7 +214,7 @@ _start_bg_unlocked() {
     umask 077
     : >>"$log_file"
     chmod 600 "$log_file" 2>/dev/null || true
-    nohup env PORT="$APP_PORT" LLM_URL="$LLM_URL" python3 "$ROOT/server.py" "${SERVER_ARGS[@]}" >>"$log_file" 2>&1 </dev/null 9>&- &
+    nohup env PORT="$APP_PORT" LLM_URL="$LLM_URL" python3 "$ROOT/server.py" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} >>"$log_file" 2>&1 </dev/null 9>&- &
     echo $! >"$PID_FILE"
     chmod 600 "$PID_FILE" 2>/dev/null || true
   )
@@ -202,21 +223,24 @@ _start_bg_unlocked() {
   if [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" ]]; then
     probe_host="127.0.0.1"
   fi
-  local curl_auth=()
-  if [[ -n "${APP_AUTH_TOKEN:-}" ]]; then
-    curl_auth=(-H "Authorization: Bearer ${APP_AUTH_TOKEN}")
-  fi
-  local deadline=$((SECONDS + 5))
+  sleep 0.2
+  local exec_grace=$((SECONDS + 2))
+  local deadline=$((SECONDS + 10))
   while (( SECONDS < deadline )); do
-    if ! _is_our_server_pid "$child_pid"; then
+    if ! [[ "$child_pid" =~ ^[0-9]+$ ]] || ! kill -0 "$child_pid" 2>/dev/null; then
       echo "Web UI exited during startup. Check $log_file" >&2
       rm -f "$PID_FILE"
       return 1
     fi
-    if curl -sf "${curl_auth[@]}" "http://${probe_host}:${APP_PORT}/api/llm/status" >/dev/null 2>&1; then
+    if (( SECONDS >= exec_grace )) && ! _is_our_server_pid "$child_pid"; then
+      echo "Web UI exited during startup. Check $log_file" >&2
+      rm -f "$PID_FILE"
+      return 1
+    fi
+    if _curl_probe "http://${probe_host}:${APP_PORT}/api/llm/status"; then
       break
     fi
-    sleep 0.15
+    sleep 0.2
   done
   cmd_status
   echo "Logs: $log_file"
@@ -260,4 +284,4 @@ if [[ "$BG_MODE" -eq 1 ]]; then
 fi
 
 echo "Starting AI RPG Harness web UI on port ${APP_PORT}..."
-PORT="$APP_PORT" LLM_URL="$LLM_URL" exec python3 "$ROOT/server.py" "${SERVER_ARGS[@]}"
+PORT="$APP_PORT" LLM_URL="$LLM_URL" exec python3 "$ROOT/server.py" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
