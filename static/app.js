@@ -770,6 +770,7 @@
     if (!isRagBackend) {
       const cards = story?.story_cards || [];
       const currentFilter = els.storyCardsTypeFilter.value;
+      delete els.storyCardsTypeFilter.dataset.ragMode;
       const types = Array.from(new Set(cards.map((c) => c.card_type || "Custom"))).sort();
       els.storyCardsTypeFilter.innerHTML = '<option value="">All Types</option>';
       for (const t of types) {
@@ -848,6 +849,7 @@
         });
       }
       if (sel) {
+        delete sel.dataset.ragMode;
         sel.innerHTML =
           '<option value="">All Lore</option>' +
           '<option value="card">Cards</option>' +

@@ -3276,6 +3276,10 @@ def build_chat_messages(
 def inspect_story_context(
     story: Story,
     max_context_limit: int | None = None,
+    *,
+    rag_index: Any = None,
+    rag_mode: str = "legacy",
+    embedding_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return structured context sections for the Context Viewer."""
     return build_context_plan(
@@ -3283,6 +3287,9 @@ def inspect_story_context(
         apply_context_scripts=False,
         bump_memory_uses=False,
         max_context_limit=max_context_limit,
+        rag_index=rag_index,
+        rag_mode=rag_mode,
+        embedding_cfg=embedding_cfg,
     )
 
 

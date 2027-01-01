@@ -448,6 +448,7 @@ class ChatRAGIndex:
                         INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
                     END;
                 """)
+                conn.execute("PRAGMA application_id = 0x43485247;")
                 # Non-destructive migration for pre-existing chat_rag.db files
                 existing_cols = {
                     r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()
@@ -458,6 +459,7 @@ class ChatRAGIndex:
                     ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
                     ("embedding", "BLOB DEFAULT NULL"),
                     ("embed_model", "TEXT NOT NULL DEFAULT ''"),
+                    ("content_hash", "TEXT NOT NULL DEFAULT ''"),
                 ]
                 for col_name, col_def in migrations:
                     if col_name not in existing_cols:
@@ -505,6 +507,7 @@ class ChatRAGIndex:
                     (story_id, segment_id),
                 )
                 inserted = 0
+                seg_hash = hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:24]
                 if should_index_text(text, st):
                     pieces = _split_chunks(text)
                     for idx, piece in enumerate(pieces):
@@ -513,12 +516,12 @@ class ChatRAGIndex:
                             """INSERT INTO chunks
                                (story_id, segment_id, chunk_idx, role, source_type, text,
                                 created_at, date_label, msg_ref, attachments_json, muted,
-                                valid_from, entities_json)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)""",
+                                valid_from, entities_json, content_hash)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)""",
                             (
                                 story_id, segment_id, idx, role, st, piece,
                                 ts, date_lbl, msg_ref, att_json, date_lbl,
-                                json.dumps(ents, ensure_ascii=False),
+                                json.dumps(ents, ensure_ascii=False), seg_hash,
                             ),
                         )
                         cid = int(cur.lastrowid)
@@ -575,53 +578,98 @@ class ChatRAGIndex:
         with _DB_LOCK:
             conn = self._connect()
             try:
+                old_ids = [
+                    r["id"] for r in conn.execute(
+                        "SELECT id FROM chunks WHERE story_id = ? AND segment_id = ?",
+                        (story_id, segment_id),
+                    ).fetchall()
+                ]
+                if old_ids:
+                    conn.executemany("DELETE FROM entity_links WHERE chunk_id = ?", [(cid,) for cid in old_ids])
                 conn.execute(
                     "DELETE FROM chunks WHERE story_id = ? AND segment_id = ?",
                     (story_id, segment_id),
                 )
-                # Non-destructive migration for pre-existing chat_rag.db files
-                existing_cols = {
-                    r["name"] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()
-                }
-                migrations = [
-                    ("valid_from", "TEXT DEFAULT NULL"),
-                    ("invalid_at", "TEXT DEFAULT NULL"),
-                    ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
-                    ("embedding", "BLOB DEFAULT NULL"),
-                    ("embed_model", "TEXT NOT NULL DEFAULT ''"),
-                ]
-                for col_name, col_def in migrations:
-                    if col_name not in existing_cols:
-                        conn.execute(f"ALTER TABLE chunks ADD COLUMN {col_name} {col_def}")
-                conn.execute("UPDATE chunks SET valid_from = date_label WHERE valid_from IS NULL AND date_label != ''")
                 conn.commit()
             finally:
                 conn.close()
 
+    def delete_story(self, story_id: str) -> int:
+        with _DB_LOCK:
+            conn = self._connect()
+            try:
+                old_ids = [
+                    r["id"] for r in conn.execute(
+                        "SELECT id FROM chunks WHERE story_id = ?",
+                        (story_id,),
+                    ).fetchall()
+                ]
+                if old_ids:
+                    conn.executemany("DELETE FROM entity_links WHERE chunk_id = ?", [(cid,) for cid in old_ids])
+                cur = conn.execute("DELETE FROM chunks WHERE story_id = ?", (story_id,))
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
     def sync_story_segments(self, story_id: str, segments: list[Any]) -> int:
-        valid_ids = {str(getattr(s, "id", "") or (s.get("id") if isinstance(s, dict) else "")) for s in segments}
-        valid_ids.discard("")
+        seg_map: dict[str, Any] = {}
+        for s in segments:
+            sid = str(getattr(s, "id", "") or (s.get("id") if isinstance(s, dict) else ""))
+            if sid:
+                seg_map[sid] = s
+        valid_ids = set(seg_map.keys())
+        to_reindex: list[tuple[str, str, str, float | None, list[dict[str, Any]] | None]] = []
         with _DB_LOCK:
             conn = self._connect()
             try:
                 rows = conn.execute(
+                    "SELECT segment_id, content_hash FROM chunks WHERE story_id = ? AND source_type != 'file_upload'",
+                    (story_id,),
+                ).fetchall()
+                stored_hashes: dict[str, str] = {}
+                for r in rows:
+                    stored_hashes.setdefault(str(r["segment_id"]), str(r["content_hash"] or ""))
+                all_rows = conn.execute(
                     "SELECT DISTINCT segment_id FROM chunks WHERE story_id = ?",
                     (story_id,),
                 ).fetchall()
                 stale = [
                     r["segment_id"]
-                    for r in rows
+                    for r in all_rows
                     if r["segment_id"] not in valid_ids and not str(r["segment_id"]).startswith("curated_")
                 ]
                 if stale:
+                    for sid in stale:
+                        old_ids = [
+                            x["id"] for x in conn.execute(
+                                "SELECT id FROM chunks WHERE story_id = ? AND segment_id = ?",
+                                (story_id, sid),
+                            ).fetchall()
+                        ]
+                        if old_ids:
+                            conn.executemany("DELETE FROM entity_links WHERE chunk_id = ?", [(cid,) for cid in old_ids])
                     conn.executemany(
                         "DELETE FROM chunks WHERE story_id = ? AND segment_id = ?",
                         [(story_id, sid) for sid in stale],
                     )
                     conn.commit()
-                return len(stale)
+                for sid, s in seg_map.items():
+                    if sid not in stored_hashes:
+                        continue
+                    txt = str(getattr(s, "text", None) if not isinstance(s, dict) else s.get("text", "") or "")
+                    cur_hash = hashlib.sha256(txt.encode("utf-8")).hexdigest()[:24]
+                    if stored_hashes[sid] and stored_hashes[sid] != cur_hash:
+                        kind = str(getattr(s, "kind", "") if not isinstance(s, dict) else s.get("kind", "") or "")
+                        role = "assistant" if kind == "ai" else "user"
+                        ts_val = getattr(s, "timestamp", None) if not isinstance(s, dict) else s.get("timestamp")
+                        atts = getattr(s, "attachments", None) if not isinstance(s, dict) else s.get("attachments")
+                        to_reindex.append((sid, role, txt, ts_val, atts))
             finally:
                 conn.close()
+        for sid, role, txt, ts_val, atts in to_reindex:
+            self.upsert_segment(story_id, sid, role, txt, ts_val, attachments=atts)
+        return len(stale)
 
     def mute_chunk(self, chunk_id: int, muted: bool = True, *, story_id: str) -> bool:
         with _DB_LOCK:
@@ -1665,6 +1713,39 @@ def format_rpg_lore_block(entries: list[dict[str, Any]]) -> str:
     return "World Lore:\n" + "\n".join(lines)
 
 
+_RPG_CHUNK_META_COLS = (
+    "id, story_id, entry_key, entry_kind, title, keys_text, entry_text, description, "
+    "card_id, source_type, is_pinned, is_muted, is_manual, story_day_from, story_day_invalid, "
+    "superseded_by, origin_seg_id, content_hash, updated_at, embed_model"
+)
+
+
+def _extract_rpg_query_entities(text: str, max_entities: int = 16) -> list[str]:
+    """RPG-specific query entity extractor (no chat [TITLE]/[KEYWORDS] assumptions)."""
+    src = (text or "").strip()
+    if not src:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        tok = re.sub(r"^[^A-Za-z0-9\u00C0-\uFFFF]+|[^A-Za-z0-9\u00C0-\uFFFF]+$", "", raw).strip().lower()
+        if not tok or len(tok) < 2 or tok in _STOPWORDS or tok in seen:
+            return
+        seen.add(tok)
+        out.append(tok)
+
+    for m in re.finditer(r"\b[A-Z][a-zA-Z0-9'\-]{1,}(?:\s+[A-Z][a-zA-Z0-9'\-]{1,}){0,2}\b", src):
+        _add(m.group(0))
+        if len(out) >= max_entities:
+            return out[:max_entities]
+    for tok in re.findall(r"[A-Za-z0-9_\-]{3,}", src):
+        _add(tok)
+        if len(out) >= max_entities:
+            break
+    return out[:max_entities]
+
+
 class RPGRAGIndex:
     """SQLite WAL + weighted 4-column FTS5 + 1-hop entity graph + bi-temporal rewind index for RPGs."""
 
@@ -1711,10 +1792,8 @@ class RPGRAGIndex:
                     );
                     CREATE INDEX IF NOT EXISTS idx_rpg_chunks_story_kind
                         ON chunks(story_id, entry_kind);
-                    CREATE INDEX IF NOT EXISTS idx_rpg_chunks_story_card
-                        ON chunks(story_id, card_id);
-                    CREATE INDEX IF NOT EXISTS idx_rpg_chunks_story_seg
-                        ON chunks(story_id, origin_seg_id);
+                    CREATE INDEX IF NOT EXISTS idx_rpg_chunks_story_order
+                        ON chunks(story_id, is_pinned DESC, updated_at DESC, id DESC);
 
                     CREATE TABLE IF NOT EXISTS entity_links (
                         story_id TEXT NOT NULL,
@@ -1723,8 +1802,7 @@ class RPGRAGIndex:
                         relation TEXT NOT NULL DEFAULT 'mention',
                         PRIMARY KEY(story_id, entity, chunk_id)
                     );
-                    CREATE INDEX IF NOT EXISTS idx_rpg_entity_links_lookup
-                        ON entity_links(story_id, entity);
+                    DROP INDEX IF EXISTS idx_rpg_entity_links_lookup;
                     CREATE INDEX IF NOT EXISTS idx_rpg_entity_links_chunk
                         ON entity_links(chunk_id);
 
@@ -1738,7 +1816,7 @@ class RPGRAGIndex:
                         created_at REAL NOT NULL DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS idx_rpg_history_story_seg
-                        ON entry_history(story_id, seg_id);
+                        ON entry_history(story_id, seg_id, id DESC);
 
                     CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                         title,
@@ -1765,6 +1843,7 @@ class RPGRAGIndex:
                         VALUES (new.id, new.title, new.keys_text, new.entry_text, new.description);
                     END;
                 """)
+                conn.execute("PRAGMA application_id = 0x52504752;")
                 conn.commit()
             finally:
                 conn.close()
@@ -1845,7 +1924,7 @@ class RPGRAGIndex:
             conn = self._connect()
             try:
                 existing = conn.execute(
-                    "SELECT * FROM chunks WHERE story_id = ? AND entry_key = ?",
+                    f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key = ?",
                     (sid, ekey),
                 ).fetchone()
                 if existing and not force and existing["content_hash"] == c_hash and emb_blob is None:
@@ -1873,27 +1952,41 @@ class RPGRAGIndex:
                 if existing:
                     chunk_id = int(existing["id"])
                     day_from = story_day_from if story_day_from is not None else existing["story_day_from"]
-                    new_emb = emb_blob if emb_blob is not None else (
-                        None if existing["entry_text"] != entry_text or existing["title"] != title else existing["embedding"]
-                    )
-                    new_emb_model = embed_model if emb_blob is not None else (
-                        "" if new_emb is None else existing["embed_model"]
-                    )
-                    conn.execute(
-                        """UPDATE chunks SET
-                            entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
-                            card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
-                            story_day_from=?, story_day_invalid=?, superseded_by=?,
-                            origin_seg_id=?, content_hash=?, updated_at=?, embedding=?, embed_model=?
-                           WHERE id=?""",
-                        (
-                            kind, title, keys_text, entry_text, description,
-                            card_id or existing["card_id"], src, pin_i, mute_i, man_i,
-                            day_from, story_day_invalid, superseded_by,
-                            origin_seg_id or existing["origin_seg_id"], c_hash, now,
-                            new_emb, new_emb_model, chunk_id,
-                        ),
-                    )
+                    text_changed = existing["entry_text"] != entry_text or existing["title"] != title
+                    if emb_blob is not None or text_changed:
+                        new_emb = emb_blob if emb_blob is not None else None
+                        new_emb_model = embed_model if emb_blob is not None else ""
+                        conn.execute(
+                            """UPDATE chunks SET
+                                entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
+                                card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
+                                story_day_from=?, story_day_invalid=?, superseded_by=?,
+                                origin_seg_id=?, content_hash=?, updated_at=?, embedding=?, embed_model=?
+                               WHERE id=?""",
+                            (
+                                kind, title, keys_text, entry_text, description,
+                                card_id or existing["card_id"], src, pin_i, mute_i, man_i,
+                                day_from, story_day_invalid, superseded_by,
+                                origin_seg_id or existing["origin_seg_id"], c_hash, now,
+                                new_emb, new_emb_model, chunk_id,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE chunks SET
+                                entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
+                                card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
+                                story_day_from=?, story_day_invalid=?, superseded_by=?,
+                                origin_seg_id=?, content_hash=?, updated_at=?
+                               WHERE id=?""",
+                            (
+                                kind, title, keys_text, entry_text, description,
+                                card_id or existing["card_id"], src, pin_i, mute_i, man_i,
+                                day_from, story_day_invalid, superseded_by,
+                                origin_seg_id or existing["origin_seg_id"], c_hash, now,
+                                chunk_id,
+                            ),
+                        )
                 else:
                     cur = conn.execute(
                         """INSERT INTO chunks(
@@ -1929,7 +2022,7 @@ class RPGRAGIndex:
             conn = self._connect()
             try:
                 existing = conn.execute(
-                    "SELECT * FROM chunks WHERE story_id = ? AND entry_key = ?",
+                    f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key = ?",
                     (story_id, entry_key),
                 ).fetchone()
                 if not existing:
@@ -1944,6 +2037,18 @@ class RPGRAGIndex:
                 conn.execute("DELETE FROM chunks WHERE id = ?", (existing["id"],))
                 conn.commit()
                 return True
+            finally:
+                conn.close()
+
+    def delete_story(self, story_id: str) -> int:
+        with _RPG_DB_LOCK:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM entity_links WHERE story_id = ?", (story_id,))
+                conn.execute("DELETE FROM entry_history WHERE story_id = ?", (story_id,))
+                cur = conn.execute("DELETE FROM chunks WHERE story_id = ?", (story_id,))
+                conn.commit()
+                return int(cur.rowcount or 0)
             finally:
                 conn.close()
 
@@ -1963,7 +2068,7 @@ class RPGRAGIndex:
             conn = self._connect()
             try:
                 existing = conn.execute(
-                    "SELECT * FROM chunks WHERE story_id = ? AND entry_key = ?",
+                    f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key = ?",
                     (story_id, old_entry_key),
                 ).fetchone()
                 if not existing or existing["superseded_by"] == new_entry_key:
@@ -2005,7 +2110,7 @@ class RPGRAGIndex:
             conn = self._connect()
             try:
                 existing = conn.execute(
-                    "SELECT * FROM chunks WHERE story_id = ? AND entry_key = ?",
+                    f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key = ?",
                     (story_id, entry_key),
                 ).fetchone()
                 if not existing:
@@ -2076,7 +2181,8 @@ class RPGRAGIndex:
                                     entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
                                     card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
                                     story_day_from=?, story_day_invalid=?, superseded_by=?,
-                                    origin_seg_id=?, content_hash=?, updated_at=?
+                                    origin_seg_id=?, content_hash=?, updated_at=?,
+                                    embedding=NULL, embed_model=''
                                    WHERE id=?""",
                                 (
                                     prev.get("entry_kind", "card"), prev.get("title", ""),
@@ -2143,7 +2249,7 @@ class RPGRAGIndex:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT * FROM chunks WHERE story_id = ? AND entry_key = ?",
+                f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key = ?",
                 (story_id, entry_key),
             ).fetchone()
             return self._row_to_dict(row) if row else None
@@ -2191,7 +2297,7 @@ class RPGRAGIndex:
         try:
             total = conn.execute(f"SELECT COUNT(*) FROM chunks WHERE {clause}", params).fetchone()[0]
             rows = conn.execute(
-                f"SELECT * FROM chunks WHERE {clause} ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE {clause} ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT ? OFFSET ?",
                 [*params, max(1, min(int(limit), 500)), max(0, int(offset))],
             ).fetchall()
             stats = self._compute_stats(conn, story_id)
@@ -2264,10 +2370,13 @@ class RPGRAGIndex:
         *,
         prune_missing_cards: bool = True,
     ) -> int:
-        """Idempotently sync a story's legacy story_cards list into rpg_rag.db."""
+        """Idempotently sync a story's legacy story_cards list into rpg_rag.db in a single transaction."""
+        sid = str(story_id or "").strip()
+        if not sid:
+            return 0
         active_keys: set[str] = set()
         seen_sigs: set[tuple[str, str]] = set()
-        synced = 0
+        to_upsert: list[tuple[str, str, str, str, str, str, str, bool]] = []
         for card in (cards or []):
             if isinstance(card, dict):
                 cid = str(card.get("id") or "")
@@ -2287,49 +2396,86 @@ class RPGRAGIndex:
                 pinned = bool(getattr(card, "is_pinned", False))
             if not entry.strip():
                 continue
-            sig = (keys.strip().lower(), entry.strip())
-            if sig in seen_sigs:
-                continue
-            seen_sigs.add(sig)
             if not cid:
                 cid = hashlib.sha1(f"{title}|{keys}|{entry}".encode("utf-8")).hexdigest()[:12]
             ekey = f"card:{cid}"
             active_keys.add(ekey)
+            sig = (keys.strip().lower(), entry.strip())
+            if sig in seen_sigs:
+                continue
+            seen_sigs.add(sig)
             kind = ctype if ctype in _RPG_ENTRY_KINDS else (
                 "npc" if ctype in ("character", "person") else (
                     "location" if ctype in ("place", "setting") else "card"
                 )
             )
-            self.upsert_entry(
-                story_id,
-                ekey,
-                entry_kind=kind,
-                title=title,
-                keys_text=keys,
-                entry_text=entry,
-                description=desc,
-                card_id=cid,
-                source_type="manual_card",
-                is_pinned=pinned,
-                is_manual=True,
-            )
-            synced += 1
-        if prune_missing_cards:
-            with _RPG_DB_LOCK:
-                conn = self._connect()
-                try:
-                    rows = conn.execute(
-                        "SELECT id, entry_key FROM chunks WHERE story_id = ? AND entry_key LIKE 'card:%' "
-                        "AND source_type = 'manual_card'",
-                        (story_id,),
+            to_upsert.append((ekey, kind, title, keys, entry, desc, cid, pinned))
+
+        now = time.time()
+        synced = 0
+        with _RPG_DB_LOCK:
+            conn = self._connect()
+            try:
+                existing_rows = {
+                    r["entry_key"]: r
+                    for r in conn.execute(
+                        f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND entry_key LIKE 'card:%'",
+                        (sid,),
                     ).fetchall()
-                    for r in rows:
-                        if r["entry_key"] not in active_keys:
+                }
+                for ekey, kind, title, keys, entry, desc, cid, pinned in to_upsert:
+                    existing = existing_rows.get(ekey)
+                    pin_i = int(bool(pinned))
+                    mute_i = int(bool(existing["is_muted"])) if existing else 0
+                    man_i = int(bool(existing["is_manual"])) if existing else 1
+                    src = existing["source_type"] if existing else "manual_card"
+                    sup = existing["superseded_by"] if existing else None
+                    c_hash = _rpg_content_hash(kind, title, keys, entry, desc, src, pin_i, mute_i, man_i, sup)
+                    if existing and existing["content_hash"] == c_hash:
+                        synced += 1
+                        continue
+                    if existing:
+                        chunk_id = int(existing["id"])
+                        text_changed = existing["entry_text"] != entry or existing["title"] != title
+                        if text_changed:
+                            conn.execute(
+                                """UPDATE chunks SET
+                                    entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
+                                    card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
+                                    content_hash=?, updated_at=?, embedding=NULL, embed_model=''
+                                   WHERE id=?""",
+                                (kind, title, keys, entry, desc, cid or existing["card_id"], src, pin_i, mute_i, man_i, c_hash, now, chunk_id),
+                            )
+                        else:
+                            conn.execute(
+                                """UPDATE chunks SET
+                                    entry_kind=?, title=?, keys_text=?, entry_text=?, description=?,
+                                    card_id=?, source_type=?, is_pinned=?, is_muted=?, is_manual=?,
+                                    content_hash=?, updated_at=?
+                                   WHERE id=?""",
+                                (kind, title, keys, entry, desc, cid or existing["card_id"], src, pin_i, mute_i, man_i, c_hash, now, chunk_id),
+                            )
+                    else:
+                        cur = conn.execute(
+                            """INSERT INTO chunks(
+                                story_id, entry_key, entry_kind, title, keys_text, entry_text, description,
+                                card_id, source_type, is_pinned, is_muted, is_manual,
+                                content_hash, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (sid, ekey, kind, title, keys, entry, desc, cid, src, pin_i, mute_i, man_i, c_hash, now),
+                        )
+                        chunk_id = int(cur.lastrowid)
+                    self._replace_entity_links(conn, sid, chunk_id, title, keys, entry, None)
+                    synced += 1
+
+                if prune_missing_cards:
+                    for ekey, r in existing_rows.items():
+                        if r["source_type"] == "manual_card" and ekey not in active_keys:
                             conn.execute("DELETE FROM entity_links WHERE chunk_id = ?", (r["id"],))
                             conn.execute("DELETE FROM chunks WHERE id = ?", (r["id"],))
-                    conn.commit()
-                finally:
-                    conn.close()
+                conn.commit()
+            finally:
+                conn.close()
         return synced
 
     def export_cards_json(self, story_id: str) -> list[dict[str, Any]]:
@@ -2337,7 +2483,7 @@ class RPGRAGIndex:
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM chunks WHERE story_id = ? AND is_muted = 0 AND superseded_by IS NULL "
+                f"SELECT {_RPG_CHUNK_META_COLS} FROM chunks WHERE story_id = ? AND is_muted = 0 AND superseded_by IS NULL "
                 "AND source_type IN ('manual_card', 'auto_card', 'chronicle_delta') "
                 "AND entry_kind != 'scene' ORDER BY is_pinned DESC, id ASC",
                 (story_id,),
@@ -2497,11 +2643,13 @@ class RPGRAGIndex:
             fts_q = _build_fts_query(combined_query, max_terms=18)
             if fts_q:
                 try:
+                    sup_clause = "" if include_superseded else " AND c.superseded_by IS NULL"
                     fts_rows = conn.execute(
-                        """SELECT c.id, bm25(chunks_fts, 3.0, 2.5, 1.0, 0.8) AS score
+                        f"""SELECT c.id, bm25(chunks_fts, 3.0, 2.5, 1.0, 0.8) AS score
                            FROM chunks_fts
                            JOIN chunks c ON c.id = chunks_fts.rowid
                            WHERE chunks_fts MATCH ? AND c.story_id = ? AND c.is_muted = 0
+                             AND c.is_pinned = 0 AND TRIM(c.entry_text) != ''{sup_clause}
                            ORDER BY score ASC LIMIT 80""",
                         (fts_q, story_id),
                     ).fetchall()
@@ -2516,7 +2664,7 @@ class RPGRAGIndex:
 
             # Signal C: 1-hop entity graph expansion with soft hub decay
             if texts:
-                for ent in extract_entities(combined_query, max_entities=16):
+                for ent in _extract_rpg_query_entities(combined_query, max_entities=16):
                     seed_entities.add(ent)
                 if bm25_cids[:5]:
                     for cid in bm25_cids[:5]:
@@ -2526,29 +2674,33 @@ class RPGRAGIndex:
                 if seed_entities:
                     se_list = list(seed_entities)[:32]
                     ph = ",".join("?" for _ in se_list)
-                    deg_rows = conn.execute(
-                        f"SELECT entity, COUNT(*) AS deg FROM entity_links "
-                        f"WHERE story_id = ? AND entity IN ({ph}) GROUP BY entity",
-                        [story_id, *se_list],
-                    ).fetchall()
-                    deg_map = {r["entity"]: max(1, int(r["deg"])) for r in deg_rows}
                     g_rows = conn.execute(
                         f"SELECT entity, chunk_id FROM entity_links "
                         f"WHERE story_id = ? AND entity IN ({ph})",
                         [story_id, *se_list],
                     ).fetchall()
-                    graph_accum: dict[int, tuple[float, str]] = {}
+                    deg_map: dict[str, int] = {}
+                    for gr in g_rows:
+                        ent = gr["entity"]
+                        deg_map[ent] = deg_map.get(ent, 0) + 1
+                    graph_accum: dict[int, tuple[float, float, str]] = {}
                     for gr in g_rows:
                         cid = int(gr["chunk_id"])
                         if cid not in by_id or by_id[cid]["is_pinned"]:
                             continue
                         ent = gr["entity"]
-                        contrib = 1.0 / math.sqrt(deg_map.get(ent, 1))
+                        contrib = 1.0 / math.sqrt(max(1, deg_map.get(ent, 1)))
                         prev = graph_accum.get(cid)
-                        if not prev or contrib > prev[0]:
-                            graph_accum[cid] = (prev[0] + contrib if prev else contrib, ent)
+                        if not prev:
+                            graph_accum[cid] = (contrib, contrib, ent)
+                        else:
+                            total_s, best_c, best_e = prev
+                            if contrib > best_c:
+                                graph_accum[cid] = (total_s + contrib, contrib, ent)
+                            else:
+                                graph_accum[cid] = (total_s + contrib, best_c, best_e)
                     graph_ranked = sorted(graph_accum.items(), key=lambda kv: kv[1][0], reverse=True)[:40]
-                    for r_idx, (cid, (_, via_ent)) in enumerate(graph_ranked, start=1):
+                    for r_idx, (cid, (_, _, via_ent)) in enumerate(graph_ranked, start=1):
                         _add_rrf(cid, 0.7, r_idx, f"graph:{via_ent}")
 
             # Signal D: Optional vector cosine (OFF unless enabled in LLM menu / per-story override)

@@ -7004,6 +7004,55 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
         proc = subprocess.run(["node", "-e", js_check], capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_batch3_rag_isolation_context_and_delete_cascade(self):
+        # 1. (#250) GET /api/stories/missing/rag returns 404 (no fallthrough to chat RAG)
+        with self.assertRaises(urllib.error.HTTPError) as cm_404:
+            self._req("GET", "/api/stories/nonexistent_story_b3/rag")
+        self.assertEqual(cm_404.exception.code, 404)
+        cm_404.exception.close()
+
+        # 2. (#250) Chat-mode stories rejected with 400 on rag-debug, rag-migrate, rag-action
+        chat_st = harness.Story(id="b3_chat", title="Chat Story", scenario_id="tavern", mode="chat")
+        chat_st.segments.append(harness.Segment(id="cseg1", kind="do", text="My sapphire amulet is hidden."))
+        harness.save_story(chat_st)
+        server._get_rag_index().upsert_segment("b3_chat", "cseg1", "user", "My sapphire amulet is hidden.", time.time())
+        for method, path, payload in (
+            ("GET", "/api/stories/b3_chat/rag-debug", None),
+            ("POST", "/api/stories/b3_chat/rag-migrate", {}),
+            ("POST", "/api/stories/b3_chat/rag-action", {"action": "reindex"}),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as cm_chat:
+                self._req(method, path, payload)
+            self.assertEqual(cm_chat.exception.code, 400)
+            cm_chat.exception.close()
+
+        # 3. (#213) GET /api/stories/<id>/context reports RAG backend & non-zero RAG tokens
+        rpg_st = harness.Story(
+            id="b3_rpg",
+            title="RPG RAG Context",
+            scenario_id="tavern",
+            lore_backend="legacy",
+            story_cards=[
+                harness.StoryCard(id="sc1", title="Eldoria", card_type="Location", keys="Eldoria", entry="Eldoria is a floating crystal citadel."),
+            ],
+            segments=[harness.Segment(id="rseg1", kind="do", text="I look up toward Eldoria.")],
+        )
+        harness.save_story(rpg_st)
+        st_m, _ = self._req("POST", "/api/stories/b3_rpg/rag-migrate", {})
+        self.assertEqual(st_m, 200)
+        st_c, ctx = self._req("GET", "/api/stories/b3_rpg/context")
+        self.assertEqual(st_c, 200)
+        self.assertNotEqual(ctx.get("rag_mode"), "legacy")
+        self.assertGreater(ctx.get("rag_used_tokens", 0), 0)
+
+        # 4. (#157) DELETE segment & DELETE story cascade to chat_rag.db and rpg_rag.db
+        st_ds, _ = self._req("DELETE", "/api/stories/b3_chat/segments/cseg1")
+        self.assertEqual(st_ds, 200)
+        self.assertEqual(server._get_rag_index().list_stats("b3_chat")["total_chunks"], 0)
+        st_del, _ = self._req("DELETE", "/api/stories/b3_rpg")
+        self.assertEqual(st_del, 200)
+        self.assertEqual(server._get_rpg_rag_index().list_stats("b3_rpg")["total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

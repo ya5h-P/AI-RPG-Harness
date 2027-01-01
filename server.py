@@ -143,6 +143,7 @@ LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080").rstrip("/")
 _BOOT_LLM_URL = LLM_URL
 CHAT_MODE = os.environ.get("CHAT_MODE", "").strip().lower() in ("1", "true", "yes")
 _RAG_INSTANCE_LOCK = threading.Lock()
+_RPG_RAG_INSTANCE_LOCK = threading.Lock()
 _RAG_INSTANCE: rag.ChatRAGIndex | None = None
 _RPG_RAG_INSTANCE: rag.RPGRAGIndex | None = None
 _RPG_RAG_SETTINGS_PATH = DATA_DIR / "rpg_rag_settings.json"
@@ -159,7 +160,7 @@ def _get_rag_index() -> rag.ChatRAGIndex:
 def _get_rpg_rag_index() -> rag.RPGRAGIndex:
     global _RPG_RAG_INSTANCE
     target = migrate_rpg_rag.RPG_RAG_DB_PATH
-    with _RAG_INSTANCE_LOCK:
+    with _RPG_RAG_INSTANCE_LOCK:
         if _RPG_RAG_INSTANCE is None or _RPG_RAG_INSTANCE.db_path != target:
             _RPG_RAG_INSTANCE = rag.RPGRAGIndex(target)
         return _RPG_RAG_INSTANCE
@@ -2048,6 +2049,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
+                if getattr(story, "mode", "rpg") == "chat":
+                    self._send_error_json(400, "RPG RAG is not available for chat-mode stories")
+                    return
                 lgc = story.last_generation_context or {}
                 self._send_json(200, {
                     "story_id": story.id,
@@ -2062,7 +2066,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             if len(rest) == 2 and rest[1] == "rag":
                 story_obj = load_story(rest[0])
-                if story_obj is not None and getattr(story_obj, "mode", "rpg") != "chat":
+                if story_obj is None:
+                    self._send_error_json(404, "Story not found")
+                    return
+                if getattr(story_obj, "mode", "rpg") != "chat":
                     qs = urllib.parse.parse_qs(parsed.query)
                     q = str((qs.get("q") or [""])[0]).strip()
                     kind = str((qs.get("kind") or [""])[0]).strip()
@@ -2695,6 +2702,13 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             if action == "rag-migrate":
                 with get_story_lock(story_id):
+                    story = load_story(story_id)
+                    if story is None:
+                        self._send_error_json(404, "Story not found")
+                        return
+                    if getattr(story, "mode", "rpg") == "chat":
+                        self._send_error_json(400, "RPG RAG is not available for chat-mode stories")
+                        return
                     try:
                         report = migrate_rpg_rag.migrate_story_to_rag(
                             story_id, _get_rpg_rag_index(), dry_run=bool(body.get("dry_run", False))
@@ -2708,6 +2722,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 story = load_story(story_id)
                 if story is None:
                     self._send_error_json(404, "Story not found")
+                    return
+                if getattr(story, "mode", "rpg") == "chat":
+                    self._send_error_json(400, "RPG RAG is not available for chat-mode stories")
                     return
                 op = str(body.get("action") or "").strip().lower()
                 ekey = str(body.get("entry_key") or "").strip()
@@ -3109,6 +3126,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     _chronicle_deleted.add(story_id)
                 else:
                     _chronicle_epochs.pop(story_id, None)
+            try:
+                _get_rag_index().delete_story(story_id)
+            except Exception:
+                pass
+            try:
+                _get_rpg_rag_index().delete_story(story_id)
+            except Exception:
+                pass
             self._send_json(200, {"deleted": True})
             return
 
@@ -3128,6 +3153,16 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     return
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
+                if getattr(story, "mode", "rpg") == "chat":
+                    try:
+                        _get_rag_index().delete_segment(story_id, seg_id)
+                    except Exception:
+                        pass
+                elif getattr(story, "lore_backend", "legacy") == "rag":
+                    try:
+                        _get_rpg_rag_index().rewind_for_segments(story_id, [seg_id])
+                    except Exception:
+                        pass
             self._send_json(200, {"story": story.to_client_dict()})
             return
 
@@ -3158,7 +3193,15 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
     def _build_context_report(self, story: Story) -> dict[str, Any]:
         max_ctx = get_effective_max_context()
-        report = inspect_story_context(story, max_context_limit=max_ctx)
+        is_rpg_mode = getattr(story, "mode", "rpg") != "chat"
+        rpg_cfg = _load_rpg_rag_settings() if is_rpg_mode else {}
+        report = inspect_story_context(
+            story,
+            max_context_limit=max_ctx,
+            rag_index=(_get_rpg_rag_index() if is_rpg_mode else None),
+            rag_mode=(rpg_cfg.get("rpg_rag_mode", "hybrid") if is_rpg_mode else "legacy"),
+            embedding_cfg=(_resolve_rpg_embedding_cfg(story, rpg_cfg) if is_rpg_mode else None),
+        )
         if max_ctx is not None:
             report["max_context"] = max_ctx
         remote_ok = True

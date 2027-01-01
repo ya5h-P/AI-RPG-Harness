@@ -218,6 +218,95 @@ class TestRPGRAG(unittest.TestCase):
         self.assertEqual(n2, 1)
         self.assertEqual(self.rag.list_stats("s_leg")["total"], 1)
 
+    def test_batch3_rewind_clears_embedding_and_sync_preserves_mute(self) -> None:
+        # #238: rewind clears stale future embedding/embed_model
+        sid = "s_b3_rew"
+        self.rag.upsert_entry(
+            sid, "npc:lyra", entry_kind="npc", title="Lyra", keys_text="Lyra",
+            entry_text="Lyra is at the tavern.", source_type="chronicle_delta",
+            origin_seg_id="seg1", record_history=True, embedding=[1.0, 0.0], embed_model="m1",
+        )
+        self.rag.upsert_entry(
+            sid, "npc:lyra", entry_kind="npc", title="Lyra", keys_text="Lyra",
+            entry_text="Lyra fled to the citadel.", source_type="chronicle_delta",
+            origin_seg_id="seg2", record_history=True, embedding=[0.0, 1.0], embed_model="m1",
+        )
+        reverted = self.rag.rewind_for_segments(sid, ["seg2"])
+        self.assertGreaterEqual(reverted, 1)
+        conn = self.rag._connect()
+        try:
+            row = conn.execute(
+                "SELECT entry_text, embedding, embed_model FROM chunks WHERE story_id = ? AND entry_key = ?",
+                (sid, "npc:lyra"),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["entry_text"], "Lyra is at the tavern.")
+        self.assertIsNone(row["embedding"])
+        self.assertEqual(row["embed_model"], "")
+
+        # #238: legacy sync preserves is_muted=True and doesn't prune live duplicate-sig card
+        sid2 = "s_b3_sync"
+        c1 = StoryCard(id="c1", title="Kael", card_type="NPC", keys="Kael", entry="Scout captain.")
+        c2 = StoryCard(id="c2", title="Kael Copy", card_type="NPC", keys="kael", entry="Scout captain.")
+        self.rag.upsert_entry(sid2, "card:c2", title="Kael Copy", keys_text="kael", entry_text="Scout captain.", card_id="c2", source_type="manual_card")
+        self.rag.sync_story_cards_legacy(sid2, [c1], prune_missing_cards=False)
+        self.rag.set_flags(sid2, "card:c1", is_muted=True)
+        self.rag.sync_story_cards_legacy(sid2, [c1, c2], prune_missing_cards=True)
+        self.assertTrue(self.rag.get_entry(sid2, "card:c1")["is_muted"])
+        self.assertIsNotNone(self.rag.get_entry(sid2, "card:c2"))
+
+    def test_batch3_bm25_starvation_graph_sum_and_app_id(self) -> None:
+        # #237: 85 superseded rows must not starve active row out of BM25 LIMIT 80
+        sid = "s_b3_bm25"
+        for i in range(85):
+            self.rag.upsert_entry(
+                sid, f"card:old{i}", title=f"Old Dragon {i}", keys_text="dragon",
+                entry_text=f"Superseded dragon lore entry {i}.", superseded_by="card:live",
+            )
+        self.rag.upsert_entry(
+            sid, "card:live", title="Live Dragon", keys_text="wyrm",
+            entry_text="The ancient dragon sleeps beneath the caldera.",
+        )
+        res = self.rag.search_lore(sid, ["Tell me about the dragon."], card_budget_tokens=1500)
+        self.assertTrue(any(it["entry_key"] == "card:live" for it in res["dynamic"]))
+
+        # #237: Signal C sums multiple edges (alpha deg=1, beta deg=2, gamma deg=2 -> total 2.0 > 1.0)
+        sid_g = "s_b3_graph"
+        self.rag.upsert_entry(
+            sid_g, "card:multi", title="Target Multi", keys_text="zzz_multi",
+            entry_text="Distinct multi-edge lore entry.",
+            relations=[("alpha", "mention"), ("beta", "mention"), ("gamma", "mention")],
+        )
+        self.rag.upsert_entry(
+            sid_g, "card:single", title="Target Single", keys_text="zzz_single",
+            entry_text="Distinct single-edge lore entry.",
+            relations=[("delta", "mention")],
+        )
+        self.rag.upsert_entry(
+            sid_g, "card:other", title="Other", keys_text="zzz_other",
+            entry_text="Other body.",
+            relations=[("beta", "mention"), ("gamma", "mention")],
+        )
+        gres = self.rag.search_lore(sid_g, ["alpha beta gamma delta"], card_budget_tokens=1500)
+        dyn_keys = [it["entry_key"] for it in gres["dynamic"]]
+        self.assertIn("card:multi", dyn_keys)
+        self.assertIn("card:single", dyn_keys)
+        self.assertLess(dyn_keys.index("card:multi"), dyn_keys.index("card:single"))
+
+        # #250 & #241: distinct application_id and no redundant lookup index; #157 delete_story
+        conn = self.rag._connect()
+        try:
+            app_id = conn.execute("PRAGMA application_id").fetchone()[0]
+            idxs = {r["name"] for r in conn.execute("PRAGMA index_list(entity_links)").fetchall()}
+        finally:
+            conn.close()
+        self.assertEqual(app_id, 0x52504752)
+        self.assertNotIn("idx_rpg_entity_links_lookup", idxs)
+        self.assertGreater(self.rag.delete_story(sid_g), 0)
+        self.assertEqual(self.rag.list_stats(sid_g)["total"], 0)
+        self.assertEqual(self.rag.list_stats(sid_g)["entity_links"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
