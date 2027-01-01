@@ -8,7 +8,7 @@
     />
     <meta name="theme-color" content="#000000" />
     <title>AI RPG Harness</title>
-    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/style.css?v=5" />
   </head>
   <body>
     <div class="app-shell">
@@ -246,6 +246,27 @@
               <button type="button" id="btn-cancel-retry-changes" class="secondary-btn">Cancel</button>
             </div>
 
+            <div id="chat-tools-bar" class="chat-tools-bar hidden">
+              <button type="button" id="btn-chat-search" class="ghost-btn small-btn chat-chip" aria-pressed="false" title="Enable DeepSeek-style multi-query web search with citations">
+                Web Search
+              </button>
+              <button type="button" id="btn-chat-deep-recall" class="ghost-btn small-btn chat-chip" aria-pressed="false" title="Enable LLM query rewriting before RAG recall (resolves pronouns like 'that model', adds ~3-5s on slow models)">
+                Deep Recall
+              </button>
+              <button type="button" id="btn-chat-attach" class="ghost-btn small-btn chat-chip" title="Attach images or documents">
+                Attach File
+              </button>
+              <input
+                type="file"
+                id="chat-file-input"
+                class="hidden"
+                multiple
+                accept=".webp,.png,.jpg,.jpeg,.gif,.md,.txt,.pdf,.docx,.pptx,.xml,.json,.csv,.py,.js,.ts,.html,.css,.yaml,.yml,.sh,.log"
+              />
+              <span id="chat-search-status" class="chat-status-pill hidden"></span>
+              <div id="chat-pending-files" class="chat-pending-files"></div>
+            </div>
+
             <div class="input-row">
               <textarea
                 id="player-input"
@@ -272,6 +293,7 @@
 
         <!-- Right Drawer: Adventure & AI Settings -->
         <aside id="drawer-settings" class="drawer drawer-right hidden" aria-label="Settings">
+          <div id="settings-resize-handle" class="drawer-resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize settings panel" title="Drag to resize (double-click to reset)"></div>
           <div class="drawer-header">
             <h2>Settings</h2>
             <button type="button" id="btn-close-settings" class="close-btn" aria-label="Close">×</button>
@@ -495,7 +517,7 @@
                 <div class="context-length-field">
                   <div class="context-label-row">
                     <label class="field-label" for="setting-context-length">Context Length</label>
-                    <span id="setting-context-max-label" class="context-max-label">Max: 131,072</span>
+                    <span id="setting-context-max-label" class="context-max-label">Max: 262,144</span>
                   </div>
                   <div class="context-slider-row">
                     <input
@@ -503,7 +525,7 @@
                       class="context-slider"
                       type="range"
                       min="1024"
-                      max="131072"
+                      max="262144"
                       step="512"
                       aria-label="Context Length slider"
                     />
@@ -513,7 +535,7 @@
                       type="number"
                       step="512"
                       min="1024"
-                      max="131072"
+                      max="262144"
                     />
                   </div>
                 </div>
@@ -646,6 +668,32 @@
                       aria-label="Thinking Limit tokens"
                     />
                   </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="plot-card">
+              <div class="plot-card-head">
+                <div>
+                  <span class="plot-card-title">Lore &amp; RAG</span>
+                  <span class="plot-card-sub">World lore retrieval &amp; archival</span>
+                </div>
+              </div>
+              <div class="drawer-section" style="gap: 10px;">
+                <div class="checkbox-row" style="justify-content:space-between;cursor:default;">
+                  <label for="setting-rag-mode">Retrieval Mode</label>
+                  <select id="setting-rag-mode" class="compact-select" style="width:auto;min-width:140px;font-size:0.84rem;">
+                    <option value="hybrid">Hybrid RAG</option>
+                    <option value="legacy">Legacy (keys)</option>
+                  </select>
+                </div>
+                <label class="checkbox-row">
+                  <input id="setting-scene-archive" type="checkbox" />
+                  <span>Archive cold scenes to RAG (opt-in)</span>
+                </label>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08);">
+                  <span id="setting-rag-backend-status" style="font-size:0.82rem;opacity:0.85;">Backend: Legacy JSON</span>
+                  <button type="button" id="btn-setting-rag-migrate" class="secondary-btn small-btn">Migrate to RAG</button>
                 </div>
               </div>
             </div>
@@ -1091,44 +1139,82 @@
           <button type="button" id="btn-close-endpoint" class="close-btn" aria-label="Close">×</button>
         </div>
         <div class="play-setup-body">
-          <div class="form-field">
-            <label class="field-label" for="ep-url-input">Base URI</label>
-            <input id="ep-url-input" type="url" placeholder="http://127.0.0.1:8080" />
-          </div>
-
-          <div class="form-field">
-            <label class="field-label" for="ep-key-input">API Key</label>
-            <div class="import-url-row">
-              <input id="ep-key-input" type="password" placeholder="Optional (leave blank for local servers)" autocomplete="off" />
-              <button id="btn-ep-clear-key" type="button" class="ghost-btn hidden" title="Clear saved API key">Clear</button>
-            </div>
-          </div>
-
-          <div class="form-field">
-            <label class="field-label" for="ep-model-select">Model</label>
-            <div class="ep-model-row">
-              <div id="ep-model-static" class="ep-model-static is-empty" aria-live="polite">No model detected</div>
-              <select id="ep-model-select" class="hidden" aria-label="Choose offered model"></select>
-              <input id="ep-model-input" type="hidden" />
-              <button id="btn-ep-refresh-models" type="button" class="secondary-btn" title="Fetch available models from /v1/models">↻ Fetch</button>
-            </div>
-          </div>
-
-          <div id="ep-model-info" class="ep-model-info">
-            <div class="ep-model-info-head">
-              <span class="field-label">Active Model Info</span>
-              <span id="ep-info-status" class="ep-info-status offline">Offline</span>
-            </div>
-            <div class="ep-model-info-grid">
-              <div class="ep-info-item">
-                <span class="ep-info-label">Max Context</span>
-                <span id="ep-info-context" class="ep-info-value">—</span>
+          <div class="ep-two-col">
+            <section class="ep-box">
+              <div class="ep-box-head">
+                <span class="field-label">Roleplay Model</span>
               </div>
-              <div class="ep-info-item">
-                <span class="ep-info-label">Thinking Levels</span>
-                <div id="ep-info-thinking" class="ep-info-thinking">—</div>
+              <div class="form-field">
+                <label class="field-label" for="ep-url-input">Base URI</label>
+                <input id="ep-url-input" type="url" placeholder="http://127.0.0.1:8080" />
               </div>
-            </div>
+
+              <div class="form-field">
+                <label class="field-label" for="ep-key-input">API Key</label>
+                <div class="import-url-row">
+                  <input id="ep-key-input" type="password" placeholder="Optional (leave blank for local servers)" autocomplete="off" />
+                  <button id="btn-ep-clear-key" type="button" class="ghost-btn hidden" title="Clear saved API key">Clear</button>
+                </div>
+              </div>
+
+              <div class="form-field">
+                <label class="field-label" for="ep-model-select">Model</label>
+                <div class="ep-model-row">
+                  <div id="ep-model-static" class="ep-model-static is-empty" aria-live="polite">No model detected</div>
+                  <select id="ep-model-select" class="hidden" aria-label="Choose offered model"></select>
+                  <input id="ep-model-input" type="hidden" />
+                  <button id="btn-ep-refresh-models" type="button" class="secondary-btn" title="Fetch available models from /v1/models">↻ Fetch</button>
+                </div>
+              </div>
+
+              <div id="ep-model-info" class="ep-model-info">
+                <div class="ep-model-info-head">
+                  <span class="field-label">Active Model Info</span>
+                  <span id="ep-info-status" class="ep-info-status offline">Offline</span>
+                </div>
+                <div class="ep-model-info-grid">
+                  <div class="ep-info-item">
+                    <span class="ep-info-label">Max Context</span>
+                    <span id="ep-info-context" class="ep-info-value">—</span>
+                  </div>
+                  <div class="ep-info-item">
+                    <span class="ep-info-label">Thinking Levels</span>
+                    <div id="ep-info-thinking" class="ep-info-thinking">—</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section class="ep-box">
+              <div class="ep-box-head">
+                <span class="field-label">Embedding Model</span>
+                <label style="display:flex;align-items:center;gap:5px;cursor:pointer;font-size:0.78rem;">
+                  <input type="checkbox" id="ep-rpg-emb-enabled" /> Enabled
+                </label>
+              </div>
+              <div id="ep-rpg-emb-fields" class="ep-box-fields hidden">
+                <div class="form-field">
+                  <label class="field-label" for="ep-rpg-emb-url">Base URI</label>
+                  <input id="ep-rpg-emb-url" type="url" placeholder="http://127.0.0.1:8082 or Gemini OpenAI URL" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="ep-rpg-emb-key">API Key</label>
+                  <input id="ep-rpg-emb-key" type="password" placeholder="Optional (leave blank for local servers)" autocomplete="off" />
+                </div>
+                <div class="form-field">
+                  <label class="field-label" for="ep-rpg-emb-model">Model</label>
+                  <input id="ep-rpg-emb-model" type="text" placeholder="e.g. gemini-embedding-001" />
+                </div>
+              </div>
+              <div class="form-field" style="margin-top:auto;">
+                <label class="field-label" for="ep-rpg-emb-override">This Story Override</label>
+                <select id="ep-rpg-emb-override" class="compact-select">
+                  <option value="inherit">Inherit global setting</option>
+                  <option value="on">Always On for this story</option>
+                  <option value="off">Always Off for this story</option>
+                </select>
+              </div>
+            </section>
           </div>
 
           <div id="ep-status-msg" class="context-warning-banner hidden"></div>

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import errno
 import gzip
@@ -28,9 +29,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import chronicle
+import rag
+import migrate_rpg_rag
 from harness import (
+    DATA_DIR,
     DEFAULT_AI_INSTRUCTIONS,
+    RAG_DB_PATH,
     THINKING_HEADROOM,
+    UPLOADS_DIR,
     MemoryItem,
     Scenario,
     Segment,
@@ -132,6 +139,267 @@ def _log_server_error(context: str, exc: BaseException) -> None:
 
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:8080").rstrip("/")
 _BOOT_LLM_URL = LLM_URL
+CHAT_MODE = os.environ.get("CHAT_MODE", "").strip().lower() in ("1", "true", "yes")
+_RAG_INSTANCE_LOCK = threading.Lock()
+_RAG_INSTANCE: rag.ChatRAGIndex | None = None
+_RPG_RAG_INSTANCE: rag.RPGRAGIndex | None = None
+_RPG_RAG_SETTINGS_PATH = DATA_DIR / "rpg_rag_settings.json"
+
+
+def _get_rag_index() -> rag.ChatRAGIndex:
+    global _RAG_INSTANCE
+    with _RAG_INSTANCE_LOCK:
+        if _RAG_INSTANCE is None or _RAG_INSTANCE.db_path != RAG_DB_PATH:
+            _RAG_INSTANCE = rag.ChatRAGIndex(RAG_DB_PATH)
+        return _RAG_INSTANCE
+
+
+def _get_rpg_rag_index() -> rag.RPGRAGIndex:
+    global _RPG_RAG_INSTANCE
+    target = migrate_rpg_rag.RPG_RAG_DB_PATH
+    with _RAG_INSTANCE_LOCK:
+        if _RPG_RAG_INSTANCE is None or _RPG_RAG_INSTANCE.db_path != target:
+            _RPG_RAG_INSTANCE = rag.RPGRAGIndex(target)
+        return _RPG_RAG_INSTANCE
+
+
+def _default_rpg_rag_settings() -> dict[str, Any]:
+    return {
+        "rpg_rag_mode": "hybrid",
+        "rpg_rag_scene_archive": False,
+        "embedding_enabled": False,
+        "embedding_url": "",
+        "embedding_model": "",
+        "embedding_api_key": "",
+    }
+
+
+def _load_rpg_rag_settings() -> dict[str, Any]:
+    cfg = _default_rpg_rag_settings()
+    try:
+        if _RPG_RAG_SETTINGS_PATH.is_file():
+            raw = json.loads(_RPG_RAG_SETTINGS_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                mode = str(raw.get("rpg_rag_mode") or "hybrid").strip().lower()
+                cfg["rpg_rag_mode"] = mode if mode in ("hybrid", "legacy") else "hybrid"
+                cfg["rpg_rag_scene_archive"] = bool(raw.get("rpg_rag_scene_archive", False))
+                cfg["embedding_enabled"] = bool(raw.get("embedding_enabled", False))
+                cfg["embedding_url"] = str(raw.get("embedding_url") or "").strip()
+                cfg["embedding_model"] = str(raw.get("embedding_model") or "").strip()
+                cfg["embedding_api_key"] = str(raw.get("embedding_api_key") or "").strip()
+    except Exception:
+        pass
+    return cfg
+
+
+def _save_rpg_rag_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    cfg = _load_rpg_rag_settings()
+    if "rpg_rag_mode" in patch:
+        mode = str(patch.get("rpg_rag_mode") or "hybrid").strip().lower()
+        cfg["rpg_rag_mode"] = mode if mode in ("hybrid", "legacy") else "hybrid"
+    if "rpg_rag_scene_archive" in patch:
+        cfg["rpg_rag_scene_archive"] = bool(patch.get("rpg_rag_scene_archive"))
+    if "embedding_enabled" in patch:
+        cfg["embedding_enabled"] = bool(patch.get("embedding_enabled"))
+    if "embedding_url" in patch:
+        cfg["embedding_url"] = str(patch.get("embedding_url") or "").strip()
+    if "embedding_model" in patch:
+        cfg["embedding_model"] = str(patch.get("embedding_model") or "").strip()
+    if "embedding_api_key" in patch:
+        new_key = str(patch.get("embedding_api_key") or "").strip()
+        if new_key and not new_key.startswith("••••"):
+            cfg["embedding_api_key"] = new_key
+        elif new_key == "":
+            cfg["embedding_api_key"] = ""
+    _RPG_RAG_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _RPG_RAG_SETTINGS_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    try:
+        os.chmod(_RPG_RAG_SETTINGS_PATH, 0o600)
+    except OSError:
+        pass
+    return cfg
+
+
+def _public_rpg_rag_settings(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    c = dict(cfg or _load_rpg_rag_settings())
+    key = c.pop("embedding_api_key", "")
+    c["embedding_api_key_set"] = bool(key)
+    c["embedding_api_key"] = ("••••" + key[-4:]) if len(key) >= 4 else ("••••" if key else "")
+    return c
+
+
+def _resolve_rpg_embedding_cfg(story: Story, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    c = cfg or _load_rpg_rag_settings()
+    override = str(getattr(story.settings, "embedding_override", "inherit") or "inherit").lower()
+    if override == "off":
+        return None
+    enabled = (override == "on") or bool(c.get("embedding_enabled"))
+    url = str(c.get("embedding_url") or "").strip()
+    if not enabled or not url:
+        return None
+    return {
+        "enabled": True,
+        "base_url": url,
+        "model": str(c.get("embedding_model") or "").strip(),
+        "api_key": str(c.get("embedding_api_key") or "").strip(),
+    }
+
+
+def _sync_rpg_chronicle(story: Story, origin_seg_id: str = "", *, record_history: bool = True) -> None:
+    if getattr(story, "mode", "rpg") == "chat":
+        return
+    try:
+        migrate_rpg_rag.index_chronicle_state(
+            _get_rpg_rag_index(),
+            story,
+            origin_seg_id=origin_seg_id,
+            record_history=record_history,
+        )
+    except Exception as exc:
+        print(f"[rpg_rag] chronicle sync error for {story.id}: {exc}", file=sys.stderr)
+
+
+def _sync_rag_story(story_id: str) -> None:
+    try:
+        story = load_story(story_id)
+        if story is None or getattr(story, "mode", "rpg") != "chat":
+            return
+        _get_rag_index().sync_story_segments(story_id, story.segments)
+    except Exception as exc:
+        print(f"[rag] sync error for {story_id}: {exc}", file=sys.stderr)
+
+
+def _rewrite_rag_query(
+    cfg: dict[str, Any],
+    model_name: str | None,
+    recent_turns: str,
+    user_text: str,
+) -> str:
+    """Resolve pronouns & references from recent turns into concrete retrieval terms (SimpleMem pattern)."""
+    fallback = re.sub(r"\s+", " ", user_text or "").strip()
+    if not fallback:
+        return ""
+    prompt = (
+        "Rewrite the user's latest message into a concise memory-search query (keywords, entity names, "
+        "aliases, and topics—resolve pronouns like 'it', 'that', 'she', 'the model' using the recent turns). "
+        "Return ONLY the rewritten search query string, max 25 words.\n\n"
+        f"Recent turns:\n{recent_turns[:900]}\n\n"
+        f"Latest message: {fallback[:500]}"
+    )
+    try:
+        rewritten = _call_llm_messages_oneshot(
+            [
+                {"role": "system", "content": "Output only a short keyword/entity search query string."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=80,
+            temperature=0.1,
+            timeout=15,
+            max_retries=0,
+            endpoint_cfg=cfg,
+        ).strip().strip('"').strip("'")
+        if rewritten and len(rewritten) >= 3:
+            return f"{fallback} {rewritten}"
+    except Exception:
+        pass
+    return fallback
+
+
+def _plan_search_queries(
+    cfg: dict[str, Any],
+    model_name: str | None,
+    user_text: str,
+) -> list[str]:
+    q_fallback = [re.sub(r"\s+", " ", user_text or "").strip()[:160]]
+    q_fallback = [q for q in q_fallback if q]
+    if not q_fallback:
+        return []
+    prompt = (
+        "Generate 1 to 3 concise, high-signal web search queries to answer the user's message accurately. "
+        "Include key names, versions, or years when helpful. "
+        "Return ONLY a JSON array of strings, nothing else.\n\n"
+        f"User message: {user_text[:800]}"
+    )
+    try:
+        content = _call_llm_messages_oneshot(
+            [
+                {"role": "system", "content": "You output only a JSON array of 1-3 web search query strings."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=120,
+            temperature=0.2,
+            timeout=15,
+            max_retries=0,
+            endpoint_cfg=cfg,
+        ).strip()
+        m = re.search(r"\[.*\]", content, re.S)
+        if m:
+            arr = json.loads(m.group(0))
+            if isinstance(arr, list):
+                cleaned = [str(x).strip() for x in arr if isinstance(x, str) and str(x).strip()]
+                if cleaned:
+                    return cleaned[:3]
+    except Exception:
+        pass
+    return q_fallback
+
+
+def _attach_images_to_messages(
+    messages: list[dict[str, Any]],
+    attachments: list[dict[str, Any]],
+) -> None:
+    if not messages or not attachments:
+        return
+    last_user_idx = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
+        None,
+    )
+    if last_user_idx is None:
+        return
+    target = messages[last_user_idx]
+    base_text = str(target.get("content") or "")
+    doc_notes: list[str] = []
+    img_parts: list[dict[str, Any]] = []
+
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        kind = str(att.get("kind") or "")
+        name = str(att.get("name") or "attachment")
+        if kind == "image":
+            stored = str(att.get("stored_name") or "")
+            if not stored or "/" in stored or ".." in stored:
+                continue
+            p = UPLOADS_DIR / stored
+            if not p.is_file():
+                continue
+            try:
+                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                mime = str(att.get("mime") or mimetypes.guess_type(p.name)[0] or "image/png")
+                img_parts.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                })
+            except Exception:
+                continue
+        else:
+            ext_txt = str(att.get("extracted_text") or "").strip()
+            if ext_txt:
+                doc_notes.append(f'<<ATTACHED_FILE name="{name}">>\n{ext_txt}\n<</ATTACHED_FILE>>')
+            else:
+                doc_notes.append(f"[Attached file: {name}]")
+
+    full_text = base_text
+    if doc_notes:
+        full_text = (
+            full_text + "\n\n" + "\n\n".join(doc_notes)
+            if full_text
+            else "\n\n".join(doc_notes)
+        )
+    if img_parts:
+        target["content"] = [{"type": "text", "text": full_text}, *img_parts]
+    else:
+        target["content"] = full_text
 _llm_cache_lock = threading.Lock()
 _detected_llama_urls: set[str] = set()
 _discovered_models_cache: dict[str, list[str]] = {}
@@ -1603,7 +1871,36 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings":
-            self._send_json(200, {"settings": asdict(load_default_settings())})
+            self._send_json(200, {
+                "settings": asdict(load_default_settings()),
+                "chat_mode": CHAT_MODE,
+                "rpg_rag": _public_rpg_rag_settings(),
+            })
+            return
+
+        if path.startswith("/api/uploads/"):
+            fname = urllib.parse.unquote(path[len("/api/uploads/"):])
+            if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                self._send_error_json(400, "Invalid upload path")
+                return
+            fpath = (UPLOADS_DIR / fname).resolve()
+            try:
+                fpath.relative_to(UPLOADS_DIR.resolve())
+            except ValueError:
+                self._send_error_json(403, "Forbidden")
+                return
+            if not fpath.is_file():
+                self._send_error_json(404, "Upload not found")
+                return
+            ctype = mimetypes.guess_type(fpath.name)[0] or "application/octet-stream"
+            data = fpath.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(data)
             return
 
         if path == "/api/scenarios":
@@ -1650,6 +1947,89 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/stories/"):
             rest = [p for p in path[len("/api/stories/"):].split("/") if p]
+            if len(rest) == 2 and rest[1] == "rag-debug":
+                story = load_story(rest[0])
+                if story is None:
+                    self._send_error_json(404, "Story not found")
+                    return
+                lgc = story.last_generation_context or {}
+                self._send_json(200, {
+                    "story_id": story.id,
+                    "lore_backend": getattr(story, "lore_backend", "legacy"),
+                    "rag_mode": lgc.get("rag_mode", _load_rpg_rag_settings().get("rpg_rag_mode", "hybrid")),
+                    "rag_latency_ms": lgc.get("rag_latency_ms", 0.0),
+                    "rag_used_tokens": lgc.get("rag_used_tokens", 0),
+                    "rag_budget_tokens": lgc.get("rag_budget_tokens", 0),
+                    "card_reasons": lgc.get("card_reasons", []),
+                    "stats": _get_rpg_rag_index().list_stats(story.id),
+                })
+                return
+            if len(rest) == 2 and rest[1] == "rag":
+                story_obj = load_story(rest[0])
+                if story_obj is not None and getattr(story_obj, "mode", "rpg") != "chat":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    q = str((qs.get("q") or [""])[0]).strip()
+                    kind = str((qs.get("kind") or [""])[0]).strip()
+                    source = str((qs.get("source") or [""])[0]).strip()
+                    status = str((qs.get("status") or [""])[0]).strip()
+                    try:
+                        limit = max(1, min(500, int((qs.get("limit") or ["200"])[0])))
+                    except (TypeError, ValueError):
+                        limit = 200
+                    try:
+                        offset = max(0, int((qs.get("offset") or ["0"])[0]))
+                    except (TypeError, ValueError):
+                        offset = 0
+                    res = _get_rpg_rag_index().list_entries(
+                        rest[0], q=q, kind=kind, source=source, status=status, limit=limit, offset=offset
+                    )
+                    res["lore_backend"] = getattr(story_obj, "lore_backend", "legacy")
+                    res["legacy_card_count"] = len(story_obj.story_cards or [])
+                    res["rag_mode"] = _load_rpg_rag_settings().get("rpg_rag_mode", "hybrid")
+                    self._send_json(200, res)
+                    return
+                qs = urllib.parse.parse_qs(parsed.query)
+                q = str((qs.get("q") or [""])[0]).strip()
+                source_type = str((qs.get("source_type") or [""])[0]).strip()
+                only_muted = str((qs.get("only_muted") or [""])[0]).strip() in ("1", "true", "yes")
+                only_superseded = str((qs.get("only_superseded") or [""])[0]).strip() in ("1", "true", "yes")
+                try:
+                    limit = max(1, min(200, int((qs.get("limit") or ["50"])[0])))
+                except (TypeError, ValueError):
+                    limit = 50
+                try:
+                    offset = max(0, int((qs.get("offset") or ["0"])[0]))
+                except (TypeError, ValueError):
+                    offset = 0
+                rag = _get_rag_index()
+                stats = rag.list_stats(rest[0])
+                if q:
+                    hits = rag.search(
+                        rest[0],
+                        q,
+                        top_k=min(100, limit),
+                        max_tokens=20000,
+                        include_muted=True,
+                        include_superseded=True,
+                        min_bm25=0.0,
+                    )
+                    if source_type in ("user_chat", "assistant_chat", "file_upload"):
+                        hits = [h for h in hits if h.get("source_type") == source_type]
+                    if only_muted:
+                        hits = [h for h in hits if h.get("muted")]
+                    if only_superseded:
+                        hits = [h for h in hits if h.get("superseded_by")]
+                else:
+                    hits = rag.list_chunks(
+                        rest[0],
+                        source_type=source_type,
+                        only_muted=only_muted,
+                        only_superseded=only_superseded,
+                        limit=limit,
+                        offset=offset,
+                    )
+                self._send_json(200, {"stats": stats, "hits": hits, "offset": offset, "limit": limit})
+                return
             if len(rest) == 2 and rest[1] == "context":
                 story = load_story(rest[0])
                 if story is None:
@@ -1682,7 +2062,10 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
-                self._send_json(200, {"cards": export_story_cards_aidungeon(story)})
+                if getattr(story, "lore_backend", "legacy") == "rag":
+                    self._send_json(200, {"cards": _get_rpg_rag_index().export_cards_json(story.id)})
+                else:
+                    self._send_json(200, {"cards": export_story_cards_aidungeon(story)})
                 return
             if len(rest) == 3 and rest[1] == "generate" and rest[2] == "stream":
                 story_id = rest[0]
@@ -2080,6 +2463,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json(404, "Story not found")
                     return
                 stats = import_story_cards_aidungeon(story, raw_cards)
+                if getattr(story, "mode", "rpg") != "chat":
+                    _get_rpg_rag_index().sync_story_cards_legacy(
+                        story.id, story.story_cards, prune_missing_cards=False
+                    )
+                    story.lore_backend = "rag"
                 save_story(story)
             self._send_json(200, {"stats": stats, "story": story.to_client_dict()})
             return
@@ -2144,6 +2532,115 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if action == "summarize":
                 self._handle_summarize(story_id)
                 return
+            if action == "uploads":
+                self._handle_chat_upload(story_id, body)
+                return
+            if action == "rag-mute":
+                chunk_id = body.get("chunk_id")
+                muted = bool(body.get("muted", True))
+                if not isinstance(chunk_id, int) or isinstance(chunk_id, bool):
+                    self._send_error_json(400, "chunk_id must be an integer")
+                    return
+                ok = _get_rag_index().mute_chunk(chunk_id, muted=muted)
+                self._send_json(200, {"ok": ok, "chunk_id": chunk_id, "muted": muted})
+                return
+            if action == "rag-embed":
+                rag = _get_rag_index()
+                updated = rag.embed_missing_chunks(story_id)
+                self._send_json(200, {"updated": updated, "stats": rag.list_stats(story_id)})
+                return
+            if action == "rag-migrate":
+                with get_story_lock(story_id):
+                    try:
+                        report = migrate_rpg_rag.migrate_story_to_rag(
+                            story_id, _get_rpg_rag_index(), dry_run=bool(body.get("dry_run", False))
+                        )
+                    except ValueError as exc:
+                        self._send_error_json(404, str(exc))
+                        return
+                self._send_json(200, report)
+                return
+            if action == "rag-action":
+                story = load_story(story_id)
+                if story is None:
+                    self._send_error_json(404, "Story not found")
+                    return
+                op = str(body.get("action") or "").strip().lower()
+                ekey = str(body.get("entry_key") or "").strip()
+                rpg_rag = _get_rpg_rag_index()
+                if op == "create":
+                    cid = uuid.uuid4().hex[:10]
+                    ekey = ekey or f"card:{cid}"
+                    rpg_rag.upsert_entry(
+                        story_id,
+                        ekey,
+                        entry_kind=str(body.get("entry_kind") or "card"),
+                        title=str(body.get("title") or "").strip(),
+                        keys_text=str(body.get("keys_text") or "").strip(),
+                        entry_text=str(body.get("entry_text") or "").strip(),
+                        description=str(body.get("description") or "").strip(),
+                        card_id=cid if ekey.startswith("card:") else "",
+                        source_type="manual_card",
+                        is_pinned=bool(body.get("is_pinned", False)),
+                        is_manual=True,
+                    )
+                    self._send_json(200, {"ok": True, "entry_key": ekey, "entry": rpg_rag.get_entry(story_id, ekey)})
+                    return
+                if op == "update" and ekey:
+                    existing = rpg_rag.get_entry(story_id, ekey)
+                    if not existing:
+                        self._send_error_json(404, "Entry not found")
+                        return
+                    rpg_rag.upsert_entry(
+                        story_id,
+                        ekey,
+                        entry_kind=str(body.get("entry_kind") or existing["entry_kind"]),
+                        title=str(body.get("title") if "title" in body else existing["title"]).strip(),
+                        keys_text=str(body.get("keys_text") if "keys_text" in body else existing["keys_text"]).strip(),
+                        entry_text=str(body.get("entry_text") if "entry_text" in body else existing["entry_text"]).strip(),
+                        description=str(body.get("description") if "description" in body else existing["description"]).strip(),
+                        card_id=existing.get("card_id") or "",
+                        source_type=existing.get("source_type") or "manual_card",
+                        is_pinned=bool(body.get("is_pinned") if "is_pinned" in body else existing["is_pinned"]),
+                        is_muted=bool(body.get("is_muted") if "is_muted" in body else existing["is_muted"]),
+                        is_manual=True,
+                    )
+                    self._send_json(200, {"ok": True, "entry_key": ekey, "entry": rpg_rag.get_entry(story_id, ekey)})
+                    return
+                if op == "reindex":
+                    links = rpg_rag.rebuild_entity_graph(story_id)
+                    emb_cfg = _resolve_rpg_embedding_cfg(story)
+                    embedded = 0
+                    if emb_cfg:
+                        embedded = rpg_rag.embed_missing_entries(
+                            story_id,
+                            base_url=emb_cfg["base_url"],
+                            model=emb_cfg["model"],
+                            api_key=emb_cfg["api_key"],
+                        )
+                    self._send_json(200, {"ok": True, "entity_links": links, "embedded": embedded, "stats": rpg_rag.list_stats(story_id)})
+                    return
+                if not ekey:
+                    self._send_error_json(400, "entry_key required")
+                    return
+                ok = False
+                if op == "pin":
+                    ok = rpg_rag.set_flags(story_id, ekey, is_pinned=True, is_manual=True)
+                elif op == "unpin":
+                    ok = rpg_rag.set_flags(story_id, ekey, is_pinned=False, is_manual=True)
+                elif op == "mute":
+                    ok = rpg_rag.set_flags(story_id, ekey, is_muted=True, is_manual=True)
+                elif op == "unmute":
+                    ok = rpg_rag.set_flags(story_id, ekey, is_muted=False, is_manual=True)
+                elif op == "restore":
+                    ok = rpg_rag.restore_entry(story_id, ekey)
+                elif op == "delete":
+                    ok = rpg_rag.delete_entry(story_id, ekey)
+                else:
+                    self._send_error_json(400, f"Unknown rag-action: {op}")
+                    return
+                self._send_json(200, {"ok": ok, "entry_key": ekey, "stats": rpg_rag.list_stats(story_id)})
+                return
 
         if len(parts) == 5 and parts[0] == "api" and parts[1] == "stories" and parts[3] == "chronicle" and parts[4] == "update":
             story_id = parts[2]
@@ -2197,7 +2694,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             raw_settings = body.get("settings") if isinstance(body.get("settings"), dict) else body
             with _SETTINGS_LOCK:
                 saved = save_default_settings(merge_story_settings(load_default_settings(), raw_settings))
-            self._send_json(200, {"settings": asdict(saved)})
+                rpg_patch = body.get("rpg_rag") if isinstance(body.get("rpg_rag"), dict) else {
+                    k: body[k] for k in (
+                        "rpg_rag_mode", "rpg_rag_scene_archive",
+                        "embedding_enabled", "embedding_url", "embedding_model", "embedding_api_key",
+                    ) if k in body
+                }
+                rpg_saved = _save_rpg_rag_settings(rpg_patch) if rpg_patch else _load_rpg_rag_settings()
+            self._send_json(200, {"settings": asdict(saved), "rpg_rag": _public_rpg_rag_settings(rpg_saved)})
             return
 
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "scripts":
@@ -2232,6 +2736,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json(404, "Story not found")
                     return
                 summary = chronicle.apply_manual_override(story, body)
+                _sync_rpg_chronicle(story, record_history=False)
                 if _chronicle_patch_needs_epoch_bump(body):
                     _bump_chronicle_epoch(story_id)
                 save_story(story)
@@ -2664,7 +3169,54 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             if result:
                 _bump_chronicle_epoch(story_id)
                 save_story(story)
+                if getattr(story, "mode", "rpg") == "chat":
+                    _sync_rag_story(story_id)
         self._send_json(200, {result_key: result, "story": story.to_client_dict()})
+
+    def _handle_chat_upload(self, story_id: str, body: dict[str, Any]) -> None:
+        story = load_story(story_id)
+        if story is None:
+            self._send_error_json(404, "Story not found")
+            return
+        raw_name = str(body.get("name") or "").strip()
+        b64_data = str(body.get("data_b64") or "").strip()
+        if not raw_name or not b64_data:
+            self._send_error_json(400, "name and data_b64 are required")
+            return
+        if "," in b64_data and b64_data.startswith("data:"):
+            b64_data = b64_data.split(",", 1)[1]
+        safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).name).strip("._") or "file"
+        ext = Path(safe_base).suffix.lower()
+        if ext not in rag.ALLOWED_UPLOAD_EXTENSIONS:
+            self._send_error_json(400, f"Unsupported file type: {ext or '(none)'}")
+            return
+        try:
+            raw_bytes = base64.b64decode(b64_data, validate=False)
+        except Exception:
+            self._send_error_json(400, "Invalid base64 payload")
+            return
+        if len(raw_bytes) > 15 * 1024 * 1024:
+            self._send_error_json(413, "File exceeds 15 MB limit")
+            return
+        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        fid = uuid.uuid4().hex[:12]
+        stored_name = f"{fid}_{safe_base}"
+        dest = UPLOADS_DIR / stored_name
+        dest.write_bytes(raw_bytes)
+        is_img = ext in rag.IMAGE_EXTENSIONS
+        mime = str(body.get("mime") or mimetypes.guess_type(stored_name)[0] or "application/octet-stream")
+        att: dict[str, Any] = {
+            "id": fid,
+            "name": Path(raw_name).name,
+            "stored_name": stored_name,
+            "url": f"/api/uploads/{stored_name}",
+            "mime": mime,
+            "size": len(raw_bytes),
+            "kind": "image" if is_img else "doc",
+        }
+        if not is_img:
+            att["extracted_text"] = rag.extract_attachment_text(dest)
+        self._send_json(200, {"attachment": att})
 
     def _handle_append(self, story_id: str, body: dict[str, Any]) -> None:
         if self._reject_if_generating(story_id):
@@ -2793,6 +3345,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             raw_text = str(body.get("text") or "")
             retry = bool(body.get("retry", False))
             retry_instructions = str(body.get("retry_instructions") or "").strip()
+            req_attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+            search_enabled = bool(body.get("search_enabled", False))
+            deep_recall = bool(body.get("deep_recall", False))
             if mode is not None and mode not in ("say", "do", "story", "guide"):
                 self._send_error_json(400, "Mode must be one of: say, do, story, guide")
                 return
@@ -2806,14 +3361,17 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             guide_text = ""
             previous_draft = ""
             prior_variants: list[str] = []
+            chat_meta: dict[str, Any] = {}
+            is_chat_story = False
             with get_story_lock(story_id):
                 story = load_story(story_id)
                 if story is None:
                     self._send_error_json(404, "Story not found")
                     return
+                is_chat_story = getattr(story, "mode", "rpg") == "chat"
                 self._dismiss_prior_script_message(story)
 
-                if mode is not None and raw_text.strip():
+                if mode is not None and (raw_text.strip() or (is_chat_story and req_attachments)):
                     if mode == "guide":
                         hook_res = run_story_scripts(story, "input", raw_text.strip())
                         if hook_res.get("stop"):
@@ -2822,6 +3380,24 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         else:
                             mod_guide = hook_res.get("text")
                             guide_text = (raw_text if mod_guide is None else str(mod_guide)).strip()
+                    elif is_chat_story:
+                        push_undo_snapshot(story)
+                        clean_text = raw_text.strip()
+                        if not clean_text and req_attachments:
+                            clean_text = " ".join(
+                                f"[Attachment: {a.get('name', 'file')}]"
+                                for a in req_attachments if isinstance(a, dict)
+                            )
+                        user_seg = Segment(
+                            id=uuid.uuid4().hex[:10],
+                            kind="say",
+                            text=clean_text,
+                            raw_input=raw_text,
+                            attachments=[dict(a) for a in req_attachments if isinstance(a, dict)],
+                        )
+                        story.segments.append(user_seg)
+                        story.updated_at = time.time()
+                        save_story(story)
                     else:
                         user_seg, _ = self._apply_player_input_to_story(story, str(mode), raw_text)
                         if user_seg is None:
@@ -2831,6 +3407,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     _bump_chronicle_epoch(story_id)
                     popped_retry_seg = story.segments.pop()
                     chronicle.rewind_for_removed_segments(story, [popped_retry_seg.id])
+                    if getattr(story, "mode", "rpg") != "chat":
+                        _get_rpg_rag_index().rewind_for_segments(story.id, [popped_retry_seg.id])
                     previous_draft = popped_retry_seg.text
                     prior_variants = (
                         list(popped_retry_seg.variants)
@@ -2860,6 +3438,8 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     eff_for_plan, thinking_for_plan = _resolve_story_reasoning_effort(
                         story.settings, active_cfg, model_id=resolved_model
                     )
+                    rpg_cfg = _load_rpg_rag_settings()
+                    is_rpg_mode = (getattr(story, "mode", "rpg") != "chat")
                     plan = build_context_plan(
                         story,
                         apply_context_scripts=True,
@@ -2870,6 +3450,9 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         max_context_limit=max_ctx,
                         thinking_active=thinking_for_plan,
                         reasoning_effort_override=eff_for_plan,
+                        rag_index=(_get_rpg_rag_index() if is_rpg_mode else None),
+                        rag_mode=(rpg_cfg.get("rpg_rag_mode", "hybrid") if is_rpg_mode else "legacy"),
+                        embedding_cfg=(_resolve_rpg_embedding_cfg(story, rpg_cfg) if is_rpg_mode else None),
                     )
                     context_stopped = bool(plan.get("script_stop"))
                     replaced_wholesale = bool(plan.get("replaced_wholesale", False))
@@ -2879,11 +3462,17 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                             m["id"] for m in plan.get("used_memories", []) if isinstance(m, dict) and m.get("id")
                         }
                     messages = plan["messages"]
+                    kept_seg_ids = set(plan.get("kept_segment_ids") or [])
                     settings = story.settings
                     story.last_generation_context = {
                         "context_limit": plan["context_limit"],
                         "sections": plan["sections"],
                         "triggered_cards": plan["triggered_cards"],
+                        "card_reasons": plan.get("card_reasons", []),
+                        "rag_mode": plan.get("rag_mode", "legacy"),
+                        "rag_latency_ms": plan.get("rag_latency_ms", 0.0),
+                        "rag_used_tokens": plan.get("rag_used_tokens", 0),
+                        "rag_budget_tokens": plan.get("rag_budget_tokens", 0),
                         "used_memories": plan["used_memories"],
                         "warnings": plan.get("warnings", []),
                         "reserved_response_tokens": plan.get("reserved_response_tokens", settings.max_tokens),
@@ -2894,6 +3483,100 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                         "captured_at": time.time(),
                     }
                     save_story(story)
+
+                # Chat mode: auto-RAG recall (outside lock) + optional DeepSeek-style web search + attachments
+                if not context_stopped and is_chat_story:
+                    query_basis = (
+                        user_seg.text
+                        if user_seg is not None
+                        else _preceding_user_text(story, story.segments[-1].id) if story.segments else ""
+                    )
+                    recalled_hits: list[dict[str, Any]] = []
+                    rag_query = query_basis
+                    if query_basis.strip():
+                        if deep_recall:
+                            job.emit("chat_status", {"status": "Rewriting memory query..."})
+                            recent_ctx = "\n".join(
+                                f"{'USER' if s.kind != 'ai' else 'ASST'}: {s.text[:220]}"
+                                for s in story.segments[-4:-1]
+                            )
+                            rag_query = _rewrite_rag_query(active_cfg, resolved_model, recent_ctx, query_basis)
+                        try:
+                            recalled_hits = _get_rag_index().search(
+                                story_id,
+                                rag_query,
+                                top_k=6,
+                                max_tokens=1800,
+                                exclude_segment_ids=kept_seg_ids,
+                                min_bm25=0.35,
+                                use_rerank=True,
+                            )
+                        except Exception as exc:
+                            print(f"[rag] search error: {exc}", file=sys.stderr)
+                    ephemeral_blocks: list[str] = []
+                    rag_text = rag.format_rag_context_block(recalled_hits)
+                    if rag_text:
+                        ephemeral_blocks.append(rag_text)
+                        chat_meta["recalled"] = [
+                            {
+                                "id": h["id"],
+                                "segment_id": h["segment_id"],
+                                "date_label": h["date_label"],
+                                "role": h["role"],
+                                "msg_ref": h["msg_ref"],
+                                "snippet": h["text"][:180],
+                                "muted": h["muted"],
+                                "superseded": bool(h.get("superseded_by")),
+                                "via": h.get("via") or "bm25",
+                                "score": h["score"],
+                            }
+                            for h in recalled_hits
+                        ]
+
+                    if search_enabled and query_basis.strip():
+                        job.emit("chat_status", {"status": "Planning web search..."})
+                        planned_q = _plan_search_queries(active_cfg, resolved_model, query_basis)
+                        job.emit("chat_status", {"status": f"Searching: {', '.join(planned_q)}"})
+                        ws_res = rag.deepseek_style_search(
+                            planned_q,
+                            user_question=query_basis,
+                            max_total_results=6,
+                            open_top_n=2,
+                            excerpt_chars=3000,
+                        )
+                        web_block = rag.format_web_results_block(ws_res.get("results") or [])
+                        if web_block:
+                            ephemeral_blocks.append(web_block)
+                        chat_meta["search_queries"] = ws_res.get("queries") or []
+                        chat_meta["search_provider"] = ws_res.get("provider") or "none"
+                        chat_meta["sources"] = [
+                            {
+                                "title": r.get("title", ""),
+                                "url": r.get("url", ""),
+                                "domain": r.get("domain", ""),
+                                "snippet": r.get("snippet", ""),
+                            }
+                            for r in (ws_res.get("results") or [])
+                        ]
+
+                    if ephemeral_blocks:
+                        messages = [dict(m) for m in messages]
+                        prefix = "\n\n".join(ephemeral_blocks)
+                        target_idx = next(
+                            (i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"),
+                            -1,
+                        )
+                        if target_idx >= 0 and isinstance(messages[target_idx].get("content"), str):
+                            messages[target_idx]["content"] = f"{prefix}\n\n{messages[target_idx]['content']}"
+                        else:
+                            messages.append({"role": "user", "content": prefix})
+
+                    if user_seg is not None and user_seg.attachments:
+                        messages = [dict(m) for m in messages]
+                        _attach_images_to_messages(messages, user_seg.attachments)
+
+                    if chat_meta:
+                        job.emit("chat_meta", chat_meta)
 
             if input_stopped or context_stopped:
                 _release_generation_job(story_id, job)
@@ -2923,6 +3606,7 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                     "replaced_wholesale": replaced_wholesale,
                     "has_inline_script_prefix": has_inline_script_prefix,
                     "popped_retry_seg": popped_retry_seg,
+                    "chat_meta": chat_meta if chat_meta else None,
                 },
                 daemon=True,
             )
@@ -3031,6 +3715,7 @@ def _run_generation_job(
     replaced_wholesale: bool = False,
     has_inline_script_prefix: bool = False,
     popped_retry_seg: Segment | None = None,
+    chat_meta: dict[str, Any] | None = None,
 ) -> None:
     """Execute one LLM generation in the background, decoupled from client socket lifetime."""
     story_id = job.story_id
@@ -3621,6 +4306,42 @@ def _run_generation_job(
             job.emit("text_replace", {"text": persisted_text})
 
         chronicle_updating = False
+        if not cancelled and ai_seg is not None and getattr(story, "mode", "rpg") == "chat":
+            if chat_meta:
+                with get_story_lock(story_id):
+                    latest_cm = load_story(story_id)
+                    if latest_cm is not None:
+                        for s_obj in reversed(latest_cm.segments):
+                            if s_obj.id == ai_seg.id:
+                                s_obj.meta = dict(s_obj.meta or {})
+                                s_obj.meta.update(chat_meta)
+                                ai_seg = s_obj
+                                save_story(latest_cm)
+                                story = latest_cm
+                                break
+            try:
+                rag = _get_rag_index()
+                if user_seg is not None:
+                    rag.upsert_segment(
+                        story_id=story_id,
+                        segment_id=user_seg.id,
+                        role="user",
+                        text=user_seg.text,
+                        created_at=user_seg.created_at,
+                        source_type="user_chat",
+                        attachments=user_seg.attachments,
+                    )
+                rag.upsert_segment(
+                    story_id=story_id,
+                    segment_id=ai_seg.id,
+                    role="assistant",
+                    text=ai_seg.text,
+                    created_at=ai_seg.created_at,
+                    source_type="assistant_chat",
+                )
+            except Exception as rag_err:
+                print(f"[rag] index update error: {rag_err}", file=sys.stderr)
+
         if not cancelled and ai_seg is not None and chronicle.is_chronicle_active(story) and not replaced_wholesale:
             should_run_ch = True
             with get_story_lock(story_id):
@@ -4390,6 +5111,7 @@ def _run_chronicle_update(
                 return
             if rewind_before_apply and target_seg_id:
                 chronicle.rewind_for_removed_segments(latest, [target_seg_id])
+                _get_rpg_rag_index().rewind_for_segments(latest.id, [target_seg_id])
             if target_seg_id:
                 chronicle.save_checkpoint(latest, target_seg_id)
             follow_up = chronicle.apply_updater_delta(
@@ -4399,6 +5121,7 @@ def _run_chronicle_update(
                 target_seg_id=target_seg_id,
                 repaired_kind=repaired_kind,
             )
+            _sync_rpg_chronicle(latest, origin_seg_id=target_seg_id, record_history=True)
             ch_saved = chronicle.ensure_chronicle_state(latest)
             meta_record = {
                 "elapsed_ms": int(call_meta.get("elapsed_ms") or 0),

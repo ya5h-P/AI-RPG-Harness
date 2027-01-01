@@ -193,6 +193,10 @@
     settingContextMaxLabel: document.getElementById("setting-context-max-label"),
     settingAutoSummarize: document.getElementById("setting-auto-summarize"),
     settingMemoryBank: document.getElementById("setting-memory-bank"),
+    settingSceneArchive: document.getElementById("setting-scene-archive"),
+    settingRagMode: document.getElementById("setting-rag-mode"),
+    settingRagBackendStatus: document.getElementById("setting-rag-backend-status"),
+    btnSettingRagMigrate: document.getElementById("btn-setting-rag-migrate"),
     settingRawOutput: document.getElementById("setting-raw-output"),
     settingFollowLatest: document.getElementById("setting-follow-latest"),
     settingThinkingToggleRow: document.getElementById("setting-thinking-toggle-row"),
@@ -680,31 +684,428 @@
     });
   }
 
+  const rpgRagState = {
+    kind: "",
+    status: "active",
+    items: [],
+    stats: {},
+  };
+
   function renderStoryCardsList() {
-    const cards = state.currentStory?.story_cards || [];
-    const currentFilter = els.storyCardsTypeFilter.value;
-    const types = Array.from(new Set(cards.map((c) => c.card_type || "Custom"))).sort();
-    els.storyCardsTypeFilter.innerHTML = '<option value="">All Types</option>';
-    for (const t of types) {
-      const opt = document.createElement("option");
-      opt.value = t;
-      opt.textContent = t;
-      els.storyCardsTypeFilter.appendChild(opt);
+    if (state.currentStory?.mode === "chat") {
+      renderRagAsCards();
+      return;
     }
-    if (types.includes(currentFilter)) {
-      els.storyCardsTypeFilter.value = currentFilter;
+    const story = state.currentStory;
+    const isRagBackend = story?.lore_backend === "rag";
+    if (!isRagBackend) {
+      const cards = story?.story_cards || [];
+      const currentFilter = els.storyCardsTypeFilter.value;
+      const types = Array.from(new Set(cards.map((c) => c.card_type || "Custom"))).sort();
+      els.storyCardsTypeFilter.innerHTML = '<option value="">All Types</option>';
+      for (const t of types) {
+        const opt = document.createElement("option");
+        opt.value = t;
+        opt.textContent = t;
+        els.storyCardsTypeFilter.appendChild(opt);
+      }
+      if (types.includes(currentFilter)) {
+        els.storyCardsTypeFilter.value = currentFilter;
+      }
+      renderCardEditors(els.storyCardsList, cards, {
+        search: els.storyCardsSearch.value,
+        cardType: els.storyCardsTypeFilter.value,
+        allowAiGenerate: true,
+        onInput: () => scheduleAdventureSave(),
+        onChange: () => {
+          renderStoryCardsList();
+          persistAdventureSettings().catch((err) => showError(err.message));
+        },
+      });
+      if (story?.id && cards.length > 0) {
+        const banner = document.createElement("div");
+        banner.className = "rpg-rag-migrate-banner";
+        const msg = document.createElement("span");
+        msg.textContent = `Legacy JSON cards (${cards.length}). Migrate to Hybrid RAG (backs up DB).`;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "secondary-btn small-btn";
+        btn.textContent = "Migrate to RAG";
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          btn.textContent = "Migrating...";
+          try {
+            const rep = await api(`/api/stories/${encodeURIComponent(story.id)}/rag-migrate`, {
+              method: "POST",
+              body: JSON.stringify({}),
+            });
+            story.lore_backend = "rag";
+            renderStoryCardsList();
+            showToast?.(`Migrated ${rep.cards_indexed} cards + ${(rep.chronicle?.npcs || 0) + (rep.chronicle?.places || 0)} NPCs/places`);
+          } catch (err) {
+            showError(err.message);
+            btn.disabled = false;
+            btn.textContent = "Migrate to RAG";
+          }
+        });
+        banner.append(msg, btn);
+        els.storyCardsList.prepend(banner);
+      }
+      return;
+    }
+    fetchAndRenderRpgRagInspector();
+  }
+
+  async function fetchAndRenderRpgRagInspector() {
+    const story = state.currentStory;
+    if (!story?.id || story.mode === "chat") return;
+    const q = (els.storyCardsSearch?.value || "").trim();
+    const params = new URLSearchParams({ limit: "200" });
+    if (q) params.set("q", q);
+    if (rpgRagState.kind) params.set("kind", rpgRagState.kind);
+    if (rpgRagState.status) params.set("status", rpgRagState.status);
+    try {
+      const data = await api(`/api/stories/${encodeURIComponent(story.id)}/rag?${params.toString()}`);
+      rpgRagState.items = data.items || [];
+      rpgRagState.stats = data.stats || {};
+      const sel = els.storyCardsTypeFilter;
+      if (sel && !sel.dataset.rpgRagBound) {
+        sel.dataset.rpgRagBound = "1";
+        sel.addEventListener("change", () => {
+          if (state.currentStory?.mode !== "chat" && state.currentStory?.lore_backend === "rag") {
+            rpgRagState.kind = sel.value;
+            fetchAndRenderRpgRagInspector();
+          }
+        });
+      }
+      if (sel) {
+        sel.innerHTML =
+          '<option value="">All Lore</option>' +
+          '<option value="card">Cards</option>' +
+          '<option value="npcs_places">NPCs &amp; Places</option>' +
+          '<option value="facts">Facts &amp; Quests</option>' +
+          '<option value="scene">Cold Scenes</option>';
+        sel.value = rpgRagState.kind;
+      }
+      const searchEl = els.storyCardsSearch;
+      if (searchEl && !searchEl.dataset.rpgRagBound) {
+        searchEl.dataset.rpgRagBound = "1";
+        let timer = null;
+        searchEl.addEventListener("input", () => {
+          if (state.currentStory?.mode === "chat" || state.currentStory?.lore_backend !== "rag") return;
+          clearTimeout(timer);
+          timer = setTimeout(() => fetchAndRenderRpgRagInspector(), 180);
+        });
+      }
+      const container = els.storyCardsList;
+      container.innerHTML = "";
+      const bar = document.createElement("div");
+      bar.className = "rpg-rag-bar";
+      const chips = document.createElement("div");
+      chips.className = "rpg-rag-chips";
+      const st = rpgRagState.stats;
+      [
+        ["active", `Active (${Math.max(0, (st.total || 0) - (st.muted || 0) - (st.superseded || 0))})`],
+        ["pinned", `Pinned (${st.pinned || 0})`],
+        ["superseded", `Superseded (${st.superseded || 0})`],
+        ["muted", `Muted (${st.muted || 0})`],
+        ["", `All (${st.total || 0})`],
+      ].forEach(([val, label]) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "rpg-rag-chip" + (rpgRagState.status === val ? " active" : "");
+        b.textContent = label;
+        b.addEventListener("click", () => {
+          rpgRagState.status = val;
+          fetchAndRenderRpgRagInspector();
+        });
+        chips.appendChild(b);
+      });
+      const reidxBtn = document.createElement("button");
+      reidxBtn.type = "button";
+      reidxBtn.className = "ghost-btn small-btn";
+      reidxBtn.style.marginLeft = "auto";
+      reidxBtn.textContent = `Reindex (${st.entity_links || 0} links)`;
+      reidxBtn.addEventListener("click", async () => {
+        reidxBtn.disabled = true;
+        try {
+          await api(`/api/stories/${encodeURIComponent(story.id)}/rag-action`, {
+            method: "POST",
+            body: JSON.stringify({ action: "reindex" }),
+          });
+          fetchAndRenderRpgRagInspector();
+        } catch (err) {
+          showError(err.message);
+        } finally {
+          reidxBtn.disabled = false;
+        }
+      });
+      chips.appendChild(reidxBtn);
+      bar.appendChild(chips);
+      container.appendChild(bar);
+
+      if (!rpgRagState.items.length) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.style.padding = "12px 2px";
+        empty.textContent = "No matching lore entries.";
+        container.appendChild(empty);
+        return;
+      }
+
+      for (const item of rpgRagState.items) {
+        const card = document.createElement("div");
+        card.className = "rpg-rag-entry" + (item.is_muted ? " muted" : "") + (item.superseded_by ? " superseded" : "");
+        const head = document.createElement("div");
+        head.className = "rpg-rag-entry-head";
+        const left = document.createElement("div");
+        left.className = "rpg-rag-badges";
+        const titleEl = document.createElement("strong");
+        titleEl.textContent = item.title || item.entry_key;
+        left.appendChild(titleEl);
+        const srcB = document.createElement("span");
+        srcB.className = `rpg-rag-badge source-${item.source_type}`;
+        srcB.textContent = item.source_type === "chronicle_delta" ? "Chronicle" : item.source_type === "auto_card" ? "Auto" : item.source_type === "scene_archive" ? "Scene" : "Manual";
+        left.appendChild(srcB);
+        if (item.story_day_from != null) {
+          const dB = document.createElement("span");
+          dB.className = "rpg-rag-badge";
+          dB.textContent = `Day ${item.story_day_from}`;
+          left.appendChild(dB);
+        }
+        if (item.is_pinned) {
+          const pB = document.createElement("span");
+          pB.className = "rpg-rag-badge pinned";
+          pB.textContent = "PINNED";
+          left.appendChild(pB);
+        }
+        if (item.superseded_by) {
+          const sB = document.createElement("span");
+          sB.className = "rpg-rag-badge superseded";
+          sB.textContent = `SUPERSEDED${item.story_day_invalid != null ? ` Day ${item.story_day_invalid}` : ""}`;
+          left.appendChild(sB);
+        }
+        const acts = document.createElement("div");
+        acts.className = "rpg-rag-actions";
+        const doOp = async (op) => {
+          try {
+            await api(`/api/stories/${encodeURIComponent(story.id)}/rag-action`, {
+              method: "POST",
+              body: JSON.stringify({ action: op, entry_key: item.entry_key }),
+            });
+            fetchAndRenderRpgRagInspector();
+          } catch (err) {
+            showError(err.message);
+          }
+        };
+        const pinBtn = document.createElement("button");
+        pinBtn.type = "button";
+        pinBtn.className = "ghost-btn small-btn";
+        pinBtn.textContent = item.is_pinned ? "Unpin" : "Pin";
+        pinBtn.addEventListener("click", () => doOp(item.is_pinned ? "unpin" : "pin"));
+        acts.appendChild(pinBtn);
+        if (item.superseded_by || item.is_muted) {
+          const resBtn = document.createElement("button");
+          resBtn.type = "button";
+          resBtn.className = "ghost-btn small-btn";
+          resBtn.textContent = "Restore";
+          resBtn.addEventListener("click", () => doOp("restore"));
+          acts.appendChild(resBtn);
+        } else {
+          const muteBtn = document.createElement("button");
+          muteBtn.type = "button";
+          muteBtn.className = "ghost-btn small-btn";
+          muteBtn.textContent = "Mute";
+          muteBtn.addEventListener("click", () => doOp("mute"));
+          acts.appendChild(muteBtn);
+        }
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "ghost-btn small-btn";
+        delBtn.textContent = "×";
+        delBtn.title = "Delete entry";
+        delBtn.addEventListener("click", () => doOp("delete"));
+        acts.appendChild(delBtn);
+        head.append(left, acts);
+        const body = document.createElement("div");
+        body.className = "rpg-rag-body";
+        body.textContent = item.entry_text || "";
+        card.append(head, body);
+        if (item.keys_text) {
+          const kw = document.createElement("div");
+          kw.className = "muted";
+          kw.style.fontSize = "0.72rem";
+          kw.textContent = `Keys: ${item.keys_text}`;
+          card.appendChild(kw);
+        }
+        container.appendChild(card);
+      }
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
+  async function fetchAndRenderRagCards(append = false) {
+    const storyId = state.currentStory?.id;
+    const container = els.storyCardsList;
+    if (!storyId || !container) return;
+    const q = (els.storyCardsSearch?.value || "").trim();
+    const filterVal = (els.storyCardsTypeFilter?.value || "").trim();
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (filterVal === "muted") {
+      params.set("only_muted", "1");
+    } else if (filterVal === "superseded") {
+      params.set("only_superseded", "1");
+    } else if (filterVal) {
+      params.set("source_type", filterVal);
+    }
+    params.set("limit", "40");
+    params.set("offset", String(append ? (state.ragCardsOffset || 0) : 0));
+
+    let resp;
+    try {
+      resp = await api(`/api/stories/${encodeURIComponent(storyId)}/rag?${params.toString()}`);
+    } catch (err) {
+      container.innerHTML = `<div class="rag-card-banner">Failed to load RAG entries: ${escapeHtmlMd(err.message)}</div>`;
+      return;
+    }
+    if (state.currentStory?.id !== storyId) return;
+
+    const hits = Array.isArray(resp.hits) ? resp.hits : [];
+    const stats = resp.stats || {};
+    state.ragCardsOffset = (append ? (state.ragCardsOffset || 0) : 0) + hits.length;
+
+    if (!append) {
+      container.innerHTML = "";
+      const banner = document.createElement("div");
+      banner.className = "rag-card-banner";
+      banner.textContent =
+        `Hybrid Bi-Temporal RAG Inspector (read-only · not stored as Story Cards) — ` +
+        `Total: ${stats.total_chunks || 0} · Embedded: ${stats.embedded_chunks || 0} · ` +
+        `Entities: ${stats.entity_count || 0} · Superseded: ${stats.superseded_chunks || 0} · Muted: ${stats.muted_chunks || 0}` +
+        (stats.embedding_configured ? " · Vec ON" : " · Vec OFF (BM25+Graph)");
+      container.appendChild(banner);
+    } else {
+      container.querySelector(".rag-load-more-btn")?.remove();
     }
 
-    renderCardEditors(els.storyCardsList, cards, {
-      search: els.storyCardsSearch.value,
-      cardType: els.storyCardsTypeFilter.value,
-      allowAiGenerate: true,
-      onInput: () => scheduleAdventureSave(),
-      onChange: () => {
-        renderStoryCardsList();
-        persistAdventureSettings().catch((err) => showError(err.message));
-      },
-    });
+    if (!append && hits.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "rag-card-empty";
+      empty.textContent = "No matching RAG entries.";
+      container.appendChild(empty);
+      return;
+    }
+
+    for (const h of hits) {
+      const card = document.createElement("div");
+      card.className = "rag-virtual-card" + (h.muted ? " is-muted" : "");
+
+      const head = document.createElement("div");
+      head.className = "rag-virtual-card-head";
+
+      const meta = document.createElement("div");
+      meta.className = "rag-virtual-card-meta";
+      const title = document.createElement("strong");
+      title.textContent = `${h.msg_ref || h.segment_id?.slice(0, 8) || "chunk"} · ${h.date_label || ""}`;
+      const badge = document.createElement("span");
+      badge.className = `rag-source-badge src-${h.source_type || "assistant_chat"}`;
+      badge.textContent = h.source_type || "assistant_chat";
+      meta.append(title, badge);
+      if (h.superseded_by) {
+        const sb = document.createElement("span");
+        sb.className = "rag-source-badge is-superseded-badge";
+        sb.textContent = "SUPERSEDED";
+        meta.appendChild(sb);
+      }
+      if (h.muted) {
+        const mb = document.createElement("span");
+        mb.className = "rag-source-badge is-muted-badge";
+        mb.textContent = "MUTED";
+        meta.appendChild(mb);
+      }
+      if (h.via) {
+        const vb = document.createElement("span");
+        vb.className = "rag-score-pill";
+        vb.textContent = h.via;
+        meta.appendChild(vb);
+      }
+      if (typeof h.score === "number") {
+        const sc = document.createElement("span");
+        sc.className = "rag-score-pill";
+        sc.textContent = `rrf ${h.score.toFixed(4)}`;
+        meta.appendChild(sc);
+      }
+
+      const muteBtn = document.createElement("button");
+      muteBtn.type = "button";
+      muteBtn.className = "ghost-btn small-btn";
+      muteBtn.textContent = h.muted ? "Unmute" : "Mute";
+      muteBtn.addEventListener("click", async () => {
+        const nextMuted = !h.muted;
+        try {
+          await api(`/api/stories/${encodeURIComponent(storyId)}/rag-mute`, {
+            method: "POST",
+            body: JSON.stringify({ chunk_id: h.id, muted: nextMuted }),
+          });
+          h.muted = nextMuted;
+          card.classList.toggle("is-muted", nextMuted);
+          muteBtn.textContent = nextMuted ? "Unmute" : "Mute";
+        } catch (err) {
+          showError(err.message || "Mute failed");
+        }
+      });
+
+      head.append(meta, muteBtn);
+
+      const body = document.createElement("div");
+      body.className = "rag-virtual-card-body";
+      body.textContent = h.text || "";
+
+      card.append(head, body);
+      container.appendChild(card);
+    }
+
+    if (!q && hits.length >= 40) {
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "secondary-btn small-btn rag-load-more-btn";
+      more.textContent = "Load more RAG entries";
+      more.addEventListener("click", () => fetchAndRenderRagCards(true));
+      container.appendChild(more);
+    }
+  }
+
+  function renderRagAsCards() {
+    const sel = els.storyCardsTypeFilter;
+    if (sel && !sel.dataset.ragBound) {
+      sel.dataset.ragBound = "1";
+      sel.addEventListener("change", () => {
+        if (state.currentStory?.mode === "chat") fetchAndRenderRagCards(false);
+      });
+    }
+    if (sel && sel.dataset.ragMode !== "1") {
+      sel.dataset.ragMode = "1";
+      sel.innerHTML =
+        '<option value="">All Sources</option>' +
+        '<option value="user_chat">user_chat (1.25× trust)</option>' +
+        '<option value="assistant_chat">assistant_chat (0.90× trust)</option>' +
+        '<option value="file_upload">file_upload (1.00× trust)</option>' +
+        '<option value="superseded">Superseded Only</option>' +
+        '<option value="muted">Muted Only</option>';
+    }
+    const searchEl = els.storyCardsSearch;
+    if (searchEl && !searchEl.dataset.ragBound) {
+      searchEl.dataset.ragBound = "1";
+      let timer = null;
+      searchEl.addEventListener("input", () => {
+        if (state.currentStory?.mode !== "chat") return;
+        clearTimeout(timer);
+        timer = setTimeout(() => fetchAndRenderRagCards(false), 180);
+      });
+    }
+    fetchAndRenderRagCards(false);
   }
 
   function renderScenarioCardsList() {
@@ -1069,6 +1470,60 @@
     syncContextLengthControls(s.settings?.context_length ?? 16384);
     els.settingAutoSummarize.checked = Boolean(s.settings?.auto_summarize);
     els.settingMemoryBank.checked = Boolean(s.settings?.memory_bank_enabled);
+    if (els.settingSceneArchive) els.settingSceneArchive.checked = Boolean(s.settings?.rag_scene_archive);
+    if (els.settingRagMode && !els.settingRagMode.dataset.bound) {
+      els.settingRagMode.dataset.bound = "1";
+      els.settingRagMode.addEventListener("change", () => {
+        api("/api/settings", {
+          method: "PATCH",
+          body: JSON.stringify({ rpg_rag: { rpg_rag_mode: els.settingRagMode.value || "hybrid" } }),
+        }).catch((err) => showError(err.message));
+      });
+    }
+    if (els.settingRagMode) {
+      api("/api/settings")
+        .then((res) => {
+          if (res?.rpg_rag?.rpg_rag_mode && els.settingRagMode) {
+            els.settingRagMode.value = res.rpg_rag.rpg_rag_mode;
+          }
+        })
+        .catch(() => {});
+    }
+    const isRag = s.lore_backend === "rag";
+    if (els.settingRagBackendStatus) {
+      els.settingRagBackendStatus.textContent = isRag ? "Backend: Hybrid RAG" : "Backend: Legacy JSON";
+    }
+    if (els.btnSettingRagMigrate) {
+      els.btnSettingRagMigrate.textContent = isRag ? "Re-sync RAG" : "Migrate to RAG";
+      if (!els.btnSettingRagMigrate.dataset.bound) {
+        els.btnSettingRagMigrate.dataset.bound = "1";
+        els.btnSettingRagMigrate.addEventListener("click", async () => {
+          const st = state.currentStory;
+          if (!st?.id) return;
+          els.btnSettingRagMigrate.disabled = true;
+          const prevLabel = els.btnSettingRagMigrate.textContent;
+          els.btnSettingRagMigrate.textContent = "Migrating...";
+          try {
+            const rep = await api(`/api/stories/${encodeURIComponent(st.id)}/rag-migrate`, {
+              method: "POST",
+              body: JSON.stringify({}),
+            });
+            st.lore_backend = "rag";
+            const chN = (rep.chronicle?.npcs || 0) + (rep.chronicle?.places || 0) + (rep.chronicle?.facts || 0);
+            if (els.settingRagBackendStatus) {
+              els.settingRagBackendStatus.textContent = `Migrated: ${rep.cards_indexed || 0} cards, ${chN} Chronicle`;
+            }
+            els.btnSettingRagMigrate.textContent = "Re-sync RAG";
+            renderStoryCardsList();
+          } catch (err) {
+            showError(err.message);
+            els.btnSettingRagMigrate.textContent = prevLabel;
+          } finally {
+            els.btnSettingRagMigrate.disabled = false;
+          }
+        });
+      }
+    }
     els.settingRawOutput.checked = Boolean(s.settings?.raw_model_output);
     els.settingFollowLatest.checked = s.settings?.follow_latest_text !== false;
     const effort = normalizeReasoningEffort(
@@ -1584,18 +2039,37 @@
     }
 
     const segs = state.currentStory?.segments || [];
+    const isChat = state.currentStory?.mode === "chat";
+    syncChatToolsBar();
     if (segs.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
-      empty.textContent = worldDesc
-        ? (state.llmReady || state.isGenerating
-            ? "Generating your opening scene, or type below to start..."
-            : "Connect an LLM or type below to start your adventure...")
-        : "Your story is a blank page. Use Story mode to set the scene, or Do / Say to jump right in.";
+      empty.textContent = isChat
+        ? "Start chatting below. Toggle Web Search or attach files anytime."
+        : worldDesc
+          ? (state.llmReady || state.isGenerating
+              ? "Generating your opening scene, or type below to start..."
+              : "Connect an LLM or type below to start your adventure...")
+          : "Your story is a blank page. Use Story mode to set the scene, or Do / Say to jump right in.";
       feed.appendChild(empty);
       renderSegmentActionBar();
       updateControlsState();
       return;
+    }
+
+    const visibleCap = isChat ? (state.chatVisibleCount || 80) : segs.length;
+    const renderStart = isChat && segs.length > visibleCap ? segs.length - visibleCap : 0;
+    const visibleSegs = renderStart > 0 ? segs.slice(renderStart) : segs;
+    if (renderStart > 0) {
+      const loadBtn = document.createElement("button");
+      loadBtn.type = "button";
+      loadBtn.className = "secondary-btn small-btn chat-load-earlier-btn";
+      loadBtn.textContent = `Load earlier messages (${renderStart} hidden)`;
+      loadBtn.addEventListener("click", () => {
+        state.chatVisibleCount = (state.chatVisibleCount || 80) + 80;
+        renderStoryFeed();
+      });
+      feed.appendChild(loadBtn);
     }
 
     let activeProseRun = null;
@@ -1609,7 +2083,7 @@
       }
     }
 
-    for (const seg of segs) {
+    for (const seg of visibleSegs) {
       const canSwipeRetry =
         !state.isGenerating &&
         state.editingSegmentId !== seg.id &&
@@ -1656,20 +2130,28 @@
           setupInlineEditor(el, seg);
           editingEl = el;
         } else {
-          const textSpan = document.createElement("span");
-          textSpan.className = "segment-text";
-          textSpan.textContent = seg.text;
+          const textSpan = document.createElement(isChat ? "div" : "span");
+          textSpan.className = "segment-text" + (isChat ? " chat-md" : "");
+          if (isChat) {
+            textSpan.innerHTML = renderChatMarkdown(seg.text);
+          } else {
+            textSpan.textContent = seg.text;
+          }
 
           el.appendChild(textSpan);
+          if (isChat) {
+            appendChatExtras(el, seg);
+          }
           bindSegmentToolbarClick(el);
         }
         feed.appendChild(el);
         continue;
       }
 
-      const el = document.createElement(isEditing ? "div" : "span");
+      const el = document.createElement(isEditing || isChat ? "div" : "span");
       el.className =
         `segment segment-inline kind-${seg.kind}` +
+        (isChat ? " chat-turn" : "") +
         (isEditing ? " segment-editing" : "") +
         (seg.id === latestAiSegId ? " latest-ai-turn" : "") +
         (!isEditing && state.activeToolbarSegmentId === seg.id ? " toolbar-open" : "") +
@@ -1681,9 +2163,13 @@
         editingEl = el;
       } else {
         let justSwiped = false;
-        const textSpan = document.createElement("span");
-        textSpan.className = "segment-text";
-        textSpan.textContent = seg.text;
+        const textSpan = document.createElement(isChat ? "div" : "span");
+        textSpan.className = "segment-text" + (isChat ? " chat-md" : "");
+        if (isChat) {
+          textSpan.innerHTML = renderChatMarkdown(seg.text);
+        } else {
+          textSpan.textContent = seg.text;
+        }
         el.appendChild(textSpan);
 
         if (canSwipeRetry) {
@@ -1763,6 +2249,9 @@
       }
       activeProseRun.appendChild(el);
       prevInlineSeg = seg;
+      if (isChat) {
+        appendChatExtras(activeProseRun, seg);
+      }
     }
 
     renderSegmentActionBar();
@@ -3605,6 +4094,33 @@
     const totalToks = data.total_tokens !== undefined ? Number(data.total_tokens) : computedTotal;
     els.contextTotalSummary.textContent = `${totalToks.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} tokens (${modeLabel})`;
 
+    if (Array.isArray(data.card_reasons) && data.card_reasons.length > 0) {
+      const ragBox = document.createElement("div");
+      ragBox.className = "context-usage-card";
+      const rHead = document.createElement("div");
+      rHead.style.fontSize = "0.78rem";
+      rHead.style.marginBottom = "4px";
+      const lat = data.rag_latency_ms != null ? `${data.rag_latency_ms}ms` : "";
+      rHead.innerHTML = `<strong>Lore Retrieval (${escapeHtml(data.rag_mode || "hybrid")})</strong> — ${Number(data.rag_used_tokens || 0)} / ${Number(data.rag_budget_tokens || 0)} tok ${lat}`;
+      ragBox.appendChild(rHead);
+      const rList = document.createElement("div");
+      rList.className = "rpg-rag-reasons";
+      for (const cr of data.card_reasons) {
+        const row = document.createElement("div");
+        row.className = "rpg-rag-reason-row";
+        const slotTag = cr.slot === "pinned_top" ? "TOP" : "TAIL";
+        const left = document.createElement("span");
+        left.textContent = `[${slotTag}] ${cr.title || cr.entry_key}`;
+        const right = document.createElement("span");
+        right.className = "muted";
+        right.textContent = `${(cr.reasons || []).join(", ")} · ${cr.tokens || 0}t`;
+        row.append(left, right);
+        rList.appendChild(row);
+      }
+      ragBox.appendChild(rList);
+      els.contextSectionsList.appendChild(ragBox);
+    }
+
     if (Array.isArray(data.warnings) && data.warnings.length > 0) {
       const warnBox = document.createElement("div");
       warnBox.className = "context-warning-banner";
@@ -4249,7 +4765,12 @@
           contentSpan.classList.remove("streaming-cursor");
           sseHadError = true;
           showError(data.message || "LLM generation error");
+        } else if (eventName === "chat_status") {
+          setChatSearchStatus(data.status || "");
+        } else if (eventName === "chat_meta") {
+          setChatSearchStatus("");
         } else if (eventName === "done" && data.story) {
+          setChatSearchStatus("");
           clearReconnectNote();
           contentSpan.classList.remove("streaming-cursor");
           receivedDone = true;
@@ -4275,12 +4796,21 @@
           const url = useAttachEndpoint
             ? `/api/stories/${encodeURIComponent(streamStoryId)}/generate/stream`
             : `/api/stories/${encodeURIComponent(streamStoryId)}/generate`;
+          const isChatReq = state.currentStory?.mode === "chat";
+          const reqBody = { mode, text, retry, retry_instructions: retryInstructions };
+          if (isChatReq) {
+            reqBody.search_enabled = Boolean(state.chatSearchEnabled);
+            reqBody.deep_recall = Boolean(state.chatDeepRecall);
+            if (Array.isArray(state.chatPendingFiles) && state.chatPendingFiles.length) {
+              reqBody.attachments = state.chatPendingFiles.slice();
+            }
+          }
           const fetchOpts = useAttachEndpoint
             ? { method: "GET", signal: myController.signal }
             : {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ mode, text, retry, retry_instructions: retryInstructions }),
+                body: JSON.stringify(reqBody),
                 signal: myController.signal,
               };
           const resp = await fetch(url, fetchOpts);
@@ -4296,10 +4826,14 @@
           postSucceeded = true;
           useAttachEndpoint = true;
 
-          if (!clearedComposer && mode && text.trim() && state.currentStory?.id === streamStoryId) {
+          if (!clearedComposer && (mode && (text.trim() || (state.chatPendingFiles || []).length)) && state.currentStory?.id === streamStoryId) {
             clearedComposer = true;
             els.playerInput.value = "";
             els.playerInput.style.height = "";
+            if (state.chatPendingFiles && state.chatPendingFiles.length) {
+              state.chatPendingFiles = [];
+              renderChatPendingFiles();
+            }
             updateModeUI();
           }
 
@@ -4825,6 +5359,7 @@
       context_length: clampContextLength(numInputVal(els.settingContextLength, 16384)),
       auto_summarize: els.settingAutoSummarize.checked,
       memory_bank_enabled: els.settingMemoryBank.checked,
+      rag_scene_archive: Boolean(els.settingSceneArchive?.checked),
       raw_model_output: els.settingRawOutput.checked,
       follow_latest_text: els.settingFollowLatest.checked,
       reasoning_effort: efforts[effortIdx]?.key || "off",
@@ -5186,10 +5721,37 @@
     showEndpointMsg("");
     els.endpointModal.classList.remove("hidden");
     try {
-      const [cfgRes, statusRes] = await Promise.all([
+      const [cfgRes, statusRes, settingsRes] = await Promise.all([
         api("/api/llm/config"),
         api("/api/llm/status"),
+        api("/api/settings").catch(() => ({})),
       ]);
+      const rpgRag = settingsRes?.rpg_rag || {};
+      const embEnEl = document.getElementById("ep-rpg-emb-enabled");
+      const embFieldsEl = document.getElementById("ep-rpg-emb-fields");
+      const embUrlEl = document.getElementById("ep-rpg-emb-url");
+      const embModelEl = document.getElementById("ep-rpg-emb-model");
+      const embKeyEl = document.getElementById("ep-rpg-emb-key");
+      const embOvEl = document.getElementById("ep-rpg-emb-override");
+      if (embEnEl) {
+        embEnEl.checked = Boolean(rpgRag.embedding_enabled);
+        if (embFieldsEl) embFieldsEl.classList.toggle("hidden", !embEnEl.checked);
+        if (!embEnEl.dataset.bound) {
+          embEnEl.dataset.bound = "1";
+          embEnEl.addEventListener("change", () => {
+            if (embFieldsEl) embFieldsEl.classList.toggle("hidden", !embEnEl.checked);
+          });
+        }
+      }
+      if (embUrlEl) embUrlEl.value = rpgRag.embedding_url || "";
+      if (embModelEl) embModelEl.value = rpgRag.embedding_model || "";
+      if (embKeyEl) {
+        embKeyEl.value = "";
+        embKeyEl.placeholder = rpgRag.embedding_api_key_set
+          ? `Saved (${rpgRag.embedding_api_key}) — type to replace`
+          : "API key (optional)";
+      }
+      if (embOvEl) embOvEl.value = state.currentStory?.settings?.embedding_override || "inherit";
       const cfg = cfgRes.config || {};
       els.epUrlInput.value = cfg.llm_url || "http://127.0.0.1:8080";
       els.epKeyInput.value = "";
@@ -6503,6 +7065,31 @@
           st.model = models[0];
         }
         applyLlmStatusUI(st);
+        const embEnEl = document.getElementById("ep-rpg-emb-enabled");
+        if (embEnEl) {
+          const embUrlEl = document.getElementById("ep-rpg-emb-url");
+          const embModelEl = document.getElementById("ep-rpg-emb-model");
+          const embKeyEl = document.getElementById("ep-rpg-emb-key");
+          const embOvEl = document.getElementById("ep-rpg-emb-override");
+          const rpgPatch = {
+            embedding_enabled: Boolean(embEnEl?.checked),
+            embedding_url: (embUrlEl?.value || "").trim(),
+            embedding_model: (embModelEl?.value || "").trim(),
+          };
+          const newEmbKey = (embKeyEl?.value || "").trim();
+          if (newEmbKey) rpgPatch.embedding_api_key = newEmbKey;
+          await api("/api/settings", {
+            method: "PATCH",
+            body: JSON.stringify({ rpg_rag: rpgPatch }),
+          }).catch(() => {});
+          if (state.currentStory && embOvEl && state.currentStory.settings) {
+            const ov = embOvEl.value || "inherit";
+            if (state.currentStory.settings.embedding_override !== ov) {
+              state.currentStory.settings.embedding_override = ov;
+              persistAdventureSettings().catch(() => {});
+            }
+          }
+        }
         if (st.state === "ready" || st.state === "loading") {
           els.endpointModal.classList.add("hidden");
         } else {
@@ -7526,6 +8113,461 @@
       }
     }
   }
+
+  function escapeHtmlMd(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safeMdUrl(url) {
+    const u = String(url || "").trim();
+    if (/^(https?:\/\/|\/)/i.test(u)) return u;
+    return "";
+  }
+
+  function renderInlineMd(escapedLine) {
+    const codes = [];
+    let s = escapedLine.replace(/`([^`\n]+)`/g, (_, code) => {
+      const idx = codes.length;
+      codes.push(`<code class="chat-md-inline-code">${code}</code>`);
+      return `\u0000CODE${idx}\u0000`;
+    });
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label, href) => {
+      const safe = safeMdUrl(href.replace(/&amp;/g, "&"));
+      if (!safe) return label;
+      return `<a href="${escapeHtmlMd(safe)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codes[Number(idx)] || "");
+    return s;
+  }
+
+  function renderChatMarkdown(raw) {
+    const src = String(raw || "").replace(/\r\n/g, "\n");
+    const blocks = [];
+    // Extract fenced code blocks first so their contents stay untouched
+    const withPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+      const idx = blocks.length;
+      const langLbl = lang ? `<span class="chat-md-lang">${escapeHtmlMd(lang)}</span>` : "";
+      const safeCode = escapeHtmlMd(code.replace(/\n$/, ""));
+      blocks.push(
+        `<div class="chat-md-codeblock">${langLbl}<button type="button" class="chat-md-copy-btn" data-copy-code="1">Copy</button><pre><code>${safeCode}</code></pre></div>`
+      );
+      return `\n\u0000BLOCK${idx}\u0000\n`;
+    });
+
+    const lines = withPlaceholders.split("\n");
+    const out = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        i += 1;
+        continue;
+      }
+
+      const bMatch = trimmed.match(/^\u0000BLOCK(\d+)\u0000$/);
+      if (bMatch) {
+        out.push(blocks[Number(bMatch[1])] || "");
+        i += 1;
+        continue;
+      }
+
+      if (/^(\*\*\*|---|___)\s*$/.test(trimmed)) {
+        out.push("<hr>");
+        i += 1;
+        continue;
+      }
+
+      const hMatch = line.match(/^(#{1,4})\s+(.*)$/);
+      if (hMatch) {
+        const lvl = hMatch[1].length;
+        out.push(`<h${lvl}>${renderInlineMd(escapeHtmlMd(hMatch[2]))}</h${lvl}>`);
+        i += 1;
+        continue;
+      }
+
+      if (trimmed.startsWith(">")) {
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        out.push(`<blockquote>${renderInlineMd(escapeHtmlMd(qLines.join("\n"))).replace(/\n/g, "<br>")}</blockquote>`);
+        continue;
+      }
+
+      // Markdown table detection
+      if (
+        trimmed.includes("|") &&
+        i + 1 < lines.length &&
+        /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1]) &&
+        lines[i + 1].includes("-")
+      ) {
+        const splitRow = (r) =>
+          r.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+        const headers = splitRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].trim().includes("|") && lines[i].trim() !== "") {
+          rows.push(splitRow(lines[i]));
+          i += 1;
+        }
+        const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMd(escapeHtmlMd(h))}</th>`).join("")}</tr></thead>`;
+        const tbody = `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInlineMd(escapeHtmlMd(c))}</td>`).join("")}</tr>`).join("")}</tbody>`;
+        out.push(`<div class="chat-md-table-wrap"><table>${thead}${tbody}</table></div>`);
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*+]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+          items.push(renderInlineMd(escapeHtmlMd(lines[i].replace(/^\s*[-*+]\s+/, ""))));
+          i += 1;
+        }
+        out.push(`<ul>${items.map((it) => `<li>${it}</li>`).join("")}</ul>`);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+          items.push(renderInlineMd(escapeHtmlMd(lines[i].replace(/^\s*\d+\.\s+/, ""))));
+          i += 1;
+        }
+        out.push(`<ol>${items.map((it) => `<li>${it}</li>`).join("")}</ol>`);
+        continue;
+      }
+
+      // Paragraph (stop before blank line, block placeholder, heading, list, quote, hr, or table)
+      const pLines = [];
+      while (i < lines.length) {
+        const l = lines[i];
+        const t = l.trim();
+        if (
+          !t ||
+          /^\u0000BLOCK\d+\u0000$/.test(t) ||
+          /^(#{1,4})\s+/.test(l) ||
+          /^(\*\*\*|---|___)\s*$/.test(t) ||
+          t.startsWith(">") ||
+          /^\s*[-*+]\s+/.test(l) ||
+          /^\s*\d+\.\s+/.test(l)
+        ) {
+          break;
+        }
+        pLines.push(renderInlineMd(escapeHtmlMd(l)));
+        i += 1;
+      }
+      if (pLines.length) {
+        out.push(`<p>${pLines.join("<br>")}</p>`);
+      } else {
+        i += 1;
+      }
+    }
+
+    return out.join("\n");
+  }
+
+  function setChatSearchStatus(text) {
+    const pill = document.getElementById("chat-search-status");
+    if (!pill) return;
+    if (!text) {
+      pill.textContent = "";
+      pill.classList.add("hidden");
+    } else {
+      pill.textContent = text;
+      pill.classList.remove("hidden");
+    }
+  }
+
+  function renderChatPendingFiles() {
+    const box = document.getElementById("chat-pending-files");
+    if (!box) return;
+    box.innerHTML = "";
+    const files = state.chatPendingFiles || [];
+    files.forEach((f, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "chat-att-chip";
+      const lbl = document.createElement("span");
+      lbl.textContent = f.name || "file";
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.textContent = "×";
+      rm.title = "Remove attachment";
+      rm.addEventListener("click", () => {
+        state.chatPendingFiles.splice(idx, 1);
+        renderChatPendingFiles();
+      });
+      chip.append(lbl, rm);
+      box.appendChild(chip);
+    });
+  }
+
+  function syncChatToolsBar() {
+    const bar = document.getElementById("chat-tools-bar");
+    const modeSwitcher = document.getElementById("mode-switcher");
+    const isChat = state.currentStory?.mode === "chat";
+    if (bar) bar.classList.toggle("hidden", !isChat);
+    if (modeSwitcher) modeSwitcher.classList.toggle("hidden", isChat);
+    if (isChat && els.playerInput && /What do you do/i.test(els.playerInput.placeholder || "")) {
+      els.playerInput.placeholder = "Message...";
+    }
+    const sBtn = document.getElementById("btn-chat-search");
+    if (sBtn) {
+      const on = Boolean(state.chatSearchEnabled);
+      sBtn.classList.toggle("active", on);
+      sBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    const dBtn = document.getElementById("btn-chat-deep-recall");
+    if (dBtn) {
+      const on = Boolean(state.chatDeepRecall);
+      dBtn.classList.toggle("active", on);
+      dBtn.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+  }
+
+  function appendChatExtras(container, seg) {
+    if (Array.isArray(seg.attachments) && seg.attachments.length) {
+      const attRow = document.createElement("div");
+      attRow.className = "chat-att-row";
+      for (const a of seg.attachments) {
+        if (a.kind === "image" && a.url && !a.missing) {
+          const link = document.createElement("a");
+          link.href = a.url;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          const img = document.createElement("img");
+          img.src = a.url;
+          img.alt = a.name || "image";
+          img.loading = "lazy";
+          img.className = "chat-att-thumb";
+          link.appendChild(img);
+          attRow.appendChild(link);
+        } else {
+          const chip = document.createElement("span");
+          chip.className = "chat-att-chip" + (a.missing ? " missing" : "");
+          chip.textContent = a.missing ? `${a.name || "doc"} (not in export)` : (a.name || "file");
+          attRow.appendChild(chip);
+        }
+      }
+      container.appendChild(attRow);
+    }
+
+    const meta = seg.meta;
+    if (!meta || typeof meta !== "object") return;
+    if (Array.isArray(meta.sources) && meta.sources.length) {
+      const det = document.createElement("details");
+      det.className = "chat-meta-details";
+      const sum = document.createElement("summary");
+      const qCount = Array.isArray(meta.search_queries) ? meta.search_queries.length : 0;
+      sum.textContent = qCount
+        ? `Searched ${qCount} quer${qCount === 1 ? "y" : "ies"} · ${meta.sources.length} sources`
+        : `${meta.sources.length} web sources`;
+      det.appendChild(sum);
+      const list = document.createElement("div");
+      list.className = "chat-meta-list";
+      meta.sources.forEach((src, i) => {
+        const item = document.createElement("div");
+        item.className = "chat-meta-item";
+        const a = document.createElement("a");
+        a.href = src.url || "#";
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = `[${i + 1}] ${src.title || src.url || "Source"}`;
+        item.appendChild(a);
+        list.appendChild(item);
+      });
+      det.appendChild(list);
+      container.appendChild(det);
+    }
+    if (Array.isArray(meta.recalled) && meta.recalled.length) {
+      const det = document.createElement("details");
+      det.className = "chat-meta-details";
+      const sum = document.createElement("summary");
+      sum.textContent = `Recalled ${meta.recalled.length} memor${meta.recalled.length === 1 ? "y" : "ies"}`;
+      det.appendChild(sum);
+      const list = document.createElement("div");
+      list.className = "chat-meta-list";
+      for (const r of meta.recalled) {
+        const item = document.createElement("div");
+        item.className = "chat-meta-item";
+        const span = document.createElement("span");
+        span.textContent = `[${r.date_label || ""} ${r.msg_ref || ""}] ${r.snippet || ""}`;
+        const muteBtn = document.createElement("button");
+        muteBtn.type = "button";
+        muteBtn.className = "ghost-btn small-btn";
+        muteBtn.textContent = r.muted ? "Unmute" : "Mute";
+        muteBtn.addEventListener("click", async () => {
+          const nextMuted = !r.muted;
+          await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}/rag-mute`, {
+            method: "POST",
+            body: JSON.stringify({ chunk_id: r.id, muted: nextMuted }),
+          });
+          r.muted = nextMuted;
+          muteBtn.textContent = nextMuted ? "Unmute" : "Mute";
+        });
+        item.append(span, muteBtn);
+        list.appendChild(item);
+      }
+      det.appendChild(list);
+      container.appendChild(det);
+    }
+  }
+
+  async function uploadChatFiles(fileList) {
+    if (!state.currentStory?.id || !fileList?.length) return;
+    if (!Array.isArray(state.chatPendingFiles)) state.chatPendingFiles = [];
+    for (const file of Array.from(fileList)) {
+      if (file.size > 15 * 1024 * 1024) {
+        showError(`File too large (max 15 MB): ${file.name}`);
+        continue;
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ""));
+        reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+        reader.readAsDataURL(file);
+      });
+      try {
+        const resp = await api(`/api/stories/${encodeURIComponent(state.currentStory.id)}/uploads`, {
+          method: "POST",
+          body: JSON.stringify({ name: file.name, mime: file.type || "", data_b64: dataUrl }),
+        });
+        if (resp?.attachment) {
+          state.chatPendingFiles.push(resp.attachment);
+          renderChatPendingFiles();
+        }
+      } catch (err) {
+        showError(err.message || `Upload failed: ${file.name}`);
+      }
+    }
+  }
+
+  function bindChatControls() {
+    const sBtn = document.getElementById("btn-chat-search");
+    const dBtn = document.getElementById("btn-chat-deep-recall");
+    const aBtn = document.getElementById("btn-chat-attach");
+    const fInput = document.getElementById("chat-file-input");
+    if (sBtn) {
+      sBtn.addEventListener("click", () => {
+        state.chatSearchEnabled = !state.chatSearchEnabled;
+        syncChatToolsBar();
+      });
+    }
+    if (dBtn) {
+      dBtn.addEventListener("click", () => {
+        state.chatDeepRecall = !state.chatDeepRecall;
+        syncChatToolsBar();
+      });
+    }
+    if (aBtn && fInput) {
+      aBtn.addEventListener("click", () => fInput.click());
+      fInput.addEventListener("change", async () => {
+        await uploadChatFiles(fInput.files);
+        fInput.value = "";
+      });
+    }
+    if (els.playerInput) {
+      els.playerInput.addEventListener("paste", async (e) => {
+        if (state.currentStory?.mode !== "chat") return;
+        const items = Array.from(e.clipboardData?.items || []);
+        const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+        if (files.length) {
+          await uploadChatFiles(files);
+        }
+      });
+    }
+    if (els.storyFeed) {
+      els.storyFeed.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-copy-code]");
+        if (!btn) return;
+        e.stopPropagation();
+        const codeEl = btn.parentElement?.querySelector("code");
+        if (!codeEl) return;
+        navigator.clipboard?.writeText(codeEl.textContent || "").then(() => {
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+        }).catch(() => {});
+      });
+    }
+  }
+
+  function bindSettingsDrawerResize() {
+    const handle = document.getElementById("settings-resize-handle");
+    const drawer = document.getElementById("drawer-settings");
+    if (!handle || !drawer) return;
+
+    const STORAGE_KEY = "ai_rpg_settings_drawer_width";
+    const mqDesktop = window.matchMedia("(min-width: 901px)");
+
+    const clampWidth = (w) => {
+      const maxW = Math.min(920, Math.round(window.innerWidth * 0.75));
+      return Math.max(320, Math.min(maxW, Math.round(w)));
+    };
+
+    const applySavedWidth = () => {
+      if (!mqDesktop.matches) {
+        drawer.style.removeProperty("--settings-drawer-width");
+        return;
+      }
+      const saved = Number(localStorage.getItem(STORAGE_KEY));
+      if (Number.isFinite(saved) && saved >= 320) {
+        drawer.style.setProperty("--settings-drawer-width", `${clampWidth(saved)}px`);
+      }
+    };
+
+    applySavedWidth();
+    window.addEventListener("resize", applySavedWidth);
+    if (mqDesktop.addEventListener) {
+      mqDesktop.addEventListener("change", applySavedWidth);
+    }
+
+    let dragging = false;
+    handle.addEventListener("pointerdown", (e) => {
+      if (!mqDesktop.matches || e.button !== 0) return;
+      dragging = true;
+      document.body.classList.add("is-resizing-drawer");
+      handle.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+    });
+
+    window.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const w = clampWidth(window.innerWidth - e.clientX);
+      drawer.style.setProperty("--settings-drawer-width", `${w}px`);
+    });
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      document.body.classList.remove("is-resizing-drawer");
+      const cur = parseInt(drawer.style.getPropertyValue("--settings-drawer-width"), 10);
+      if (Number.isFinite(cur) && cur >= 320) {
+        localStorage.setItem(STORAGE_KEY, String(cur));
+      }
+    };
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("pointercancel", endDrag);
+
+    handle.addEventListener("dblclick", () => {
+      localStorage.removeItem(STORAGE_KEY);
+      drawer.style.removeProperty("--settings-drawer-width");
+    });
+  }
+
+  bindSettingsDrawerResize();
+
+  bindChatControls();
 
   init().catch((err) => {
     showError(err.message);
