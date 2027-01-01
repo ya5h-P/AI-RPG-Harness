@@ -112,7 +112,27 @@ export async function isBlockedRequestUrlAsync(rawUrl) {
   }
 }
 
+function isPlaywrightVersionSupported(pkgPath, minMajor = 1, minMinor = 50) {
+  try {
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgPath, "package.json"), "utf8"));
+    const m = String(pkgJson?.version || "").match(/^(\d+)\.(\d+)/);
+    if (!m) return false;
+    const major = Number(m[1]);
+    const minor = Number(m[2]);
+    return major > minMajor || (major === minMajor && minor >= minMinor);
+  } catch {
+    return false;
+  }
+}
+
 function loadPlaywright() {
+  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
+  const explicitPath = String(process.env.PLAYWRIGHT_PATH || "").trim();
+  if (explicitPath && fs.existsSync(explicitPath)) {
+    if ((myUid === null || fs.statSync(explicitPath).uid === myUid) && isPlaywrightVersionSupported(explicitPath)) {
+      return require(explicitPath);
+    }
+  }
   const candidates = ["playwright", "playwright-core"];
   for (const pkg of candidates) {
     try {
@@ -122,7 +142,6 @@ function loadPlaywright() {
     }
   }
   const npxDir = path.join(os.homedir(), ".npm", "_npx");
-  const myUid = typeof process.getuid === "function" ? process.getuid() : null;
   if (fs.existsSync(npxDir)) {
     for (const entry of fs.readdirSync(npxDir)) {
       for (const pkg of candidates) {
@@ -130,6 +149,7 @@ function loadPlaywright() {
         if (fs.existsSync(pkgPath)) {
           try {
             if (myUid !== null && fs.statSync(pkgPath).uid !== myUid) continue;
+            if (!isPlaywrightVersionSupported(pkgPath)) continue;
             return require(pkgPath);
           } catch {
             // continue searching
@@ -139,7 +159,7 @@ function loadPlaywright() {
     }
   }
   throw new Error(
-    "Playwright Node package not found. Run: npm install playwright && npx playwright install firefox"
+    "Playwright Node package (>=1.50.0) not found. Run: npm install playwright@1.50.0 && npx playwright install firefox"
   );
 }
 
@@ -208,16 +228,33 @@ async function collectScenarioGraphql(page, steps, onScenario, deadline = Infini
   }
 }
 
-function mergeScenarioChunk(prev, next) {
-  if (!prev) return { ...next };
-  const merged = { ...prev, ...next };
-  if (prev.state || next.state) {
-    merged.state = { ...(prev.state || {}), ...(next.state || {}) };
-  }
-  for (const key of ["storyCards", "inheritedStoryCards", "options"]) {
-    if (!Array.isArray(next[key]) && Array.isArray(prev[key])) {
-      merged[key] = prev[key];
+export function mergeScenarioChunk(prev, next) {
+  if (!prev) return next ? { ...next } : {};
+  if (!next) return { ...prev };
+  const merged = { ...prev };
+  const arrayKeys = new Set(["storyCards", "inheritedStoryCards", "options", "tags"]);
+  for (const [k, v] of Object.entries(next)) {
+    if (k === "state") continue;
+    if (arrayKeys.has(k)) {
+      if (Array.isArray(v) && (v.length > 0 || !Array.isArray(prev[k]) || prev[k].length === 0)) {
+        merged[k] = v;
+      }
+      continue;
     }
+    if (v === null || v === undefined) continue;
+    if (typeof v === "string" && v === "" && typeof prev[k] === "string" && prev[k] !== "") continue;
+    merged[k] = v;
+  }
+  if (prev.state || next.state) {
+    const mergedState = { ...(prev.state || {}) };
+    for (const [sk, sv] of Object.entries(next.state || {})) {
+      if (sv === null || sv === undefined) continue;
+      if (typeof sv === "string" && sv === "" && typeof mergedState[sk] === "string" && mergedState[sk] !== "") {
+        continue;
+      }
+      mergedState[sk] = sv;
+    }
+    merged.state = mergedState;
   }
   return merged;
 }
@@ -247,8 +284,9 @@ async function fetchScenarioGraphql(page, shortId, deadline = Infinity) {
         isDone: () =>
           Boolean(
             playScenario &&
-              playScenario.state &&
-              (Array.isArray(playScenario.storyCards) || Array.isArray(playScenario.inheritedStoryCards))
+              ((playScenario.state &&
+                (Array.isArray(playScenario.storyCards) || Array.isArray(playScenario.inheritedStoryCards))) ||
+                (Array.isArray(playScenario.options) && playScenario.options.length > 0))
           ),
       },
     ],
@@ -258,13 +296,13 @@ async function fetchScenarioGraphql(page, shortId, deadline = Infinity) {
         details = mergeScenarioChunk(details, sc);
       }
       if (
-        sc.state &&
-        (sc.state.plotEssentials !== undefined ||
-          sc.state.authorsNote !== undefined ||
-          sc.state.instructions !== undefined ||
-          sc.storyCards !== undefined ||
-          sc.inheritedStoryCards !== undefined ||
-          sc.options !== undefined)
+        (sc.state &&
+          (sc.state.plotEssentials !== undefined ||
+            sc.state.authorsNote !== undefined ||
+            sc.state.instructions !== undefined)) ||
+        sc.storyCards !== undefined ||
+        sc.inheritedStoryCards !== undefined ||
+        sc.options !== undefined
       ) {
         playScenario = mergeScenarioChunk(playScenario, sc);
       }
@@ -304,7 +342,7 @@ async function fetchOptionScenario(page, shortId, deadline = Infinity) {
   return playScenario;
 }
 
-function dedupeStoryCards(cards) {
+export function dedupeStoryCards(cards) {
   const out = [];
   const seenIds = new Set();
   const seenBodies = new Set();
@@ -312,7 +350,7 @@ function dedupeStoryCards(cards) {
     if (!c || c.deletedAt) continue;
     const cid = c.id != null ? String(c.id).trim() : "";
     const keys = String(c.keys || "").trim().toLowerCase();
-    const entry = String(c.entry || "").trim();
+    const entry = String(c.entry ?? c.value ?? "").trim();
     if (cid && seenIds.has(cid)) continue;
     const bodyKey = `${keys}\0${entry}`;
     if ((keys || entry) && seenBodies.has(bodyKey)) continue;
@@ -323,17 +361,30 @@ function dedupeStoryCards(cards) {
   return out;
 }
 
-async function hydrateOptionsTree(page, options, visited, budget, depth = 0, parentId = null) {
+export async function hydrateOptionsTree(
+  page,
+  options,
+  visited,
+  budget,
+  depth = 0,
+  parentId = null,
+  fetchOptionFn = fetchOptionScenario
+) {
   if (!Array.isArray(options) || !options.length) return [];
+  const hasParentLinks =
+    parentId !== null && options.some((o) => o && !o.deletedAt && o.parentScenarioId != null);
+  const directOptions = hasParentLinks
+    ? options.filter((o) => o && !o.deletedAt && String(o.parentScenarioId ?? "") === String(parentId))
+    : options;
   if (depth > 8) {
-    budget.truncated = (budget.truncated || 0) + options.length;
+    const validCount = directOptions.filter((o) => {
+      if (!o || o.deletedAt) return false;
+      const sid = String(o.shortId || "").trim();
+      return SHORT_ID_RE.test(sid) && !visited.has(sid);
+    }).length;
+    budget.truncated = (budget.truncated || 0) + validCount;
     return [];
   }
-  const hasParentLinks =
-    parentId !== null && options.some((o) => o && !o.deletedAt && o.parentScenarioId !== undefined);
-  const directOptions = hasParentLinks
-    ? options.filter((o) => o && !o.deletedAt && String(o.parentScenarioId || "") === String(parentId))
-    : options;
   const out = [];
   for (const opt of directOptions) {
     if (!opt || opt.deletedAt) continue;
@@ -349,11 +400,15 @@ async function hydrateOptionsTree(page, options, visited, budget, depth = 0, par
       });
       continue;
     }
-    visited.add(optShortId);
+    const nextVisited = new Set(visited);
+    nextVisited.add(optShortId);
     budget.count += 1;
     let optPlay = null;
     try {
-      optPlay = await fetchOptionScenario(page, optShortId, budget.deadline || Infinity);
+      optPlay = await fetchOptionFn(page, optShortId, budget.deadline || Infinity);
+      if (!optPlay) {
+        budget.failed = (budget.failed || 0) + 1;
+      }
     } catch {
       budget.failed = (budget.failed || 0) + 1;
     }
@@ -361,7 +416,7 @@ async function hydrateOptionsTree(page, options, visited, budget, depth = 0, par
     const subOpts = Array.isArray(optPlay?.options) ? optPlay.options : [];
     const childParentId = optPlay?.id ?? opt.id ?? null;
     const childChoices = subOpts.length
-      ? await hydrateOptionsTree(page, subOpts, visited, budget, depth + 1, childParentId)
+      ? await hydrateOptionsTree(page, subOpts, nextVisited, budget, depth + 1, childParentId, fetchOptionFn)
       : [];
     const cards = dedupeStoryCards([
       ...(Array.isArray(optPlay?.inheritedStoryCards) ? optPlay.inheritedStoryCards : []),
@@ -450,8 +505,13 @@ async function main() {
       throw new Error("Timed out waiting for AI Dungeon scenario data.");
     }
 
-    const base = playScenario || details || {};
-    const options = Array.isArray(base.options) ? base.options : [];
+    const mergedBase = mergeScenarioChunk(details, playScenario);
+    const options =
+      Array.isArray(playScenario?.options) && playScenario.options.length
+        ? playScenario.options
+        : Array.isArray(details?.options)
+        ? details.options
+        : [];
     const budget = { count: 0, max: 100, truncated: 0, failed: 0, deadline };
     const hydratedOptions = await hydrateOptionsTree(
       page,
@@ -459,16 +519,11 @@ async function main() {
       new Set([shortId]),
       budget,
       0,
-      base.id ?? null
+      mergedBase.id ?? null
     );
 
     const mergedScenario = {
-      ...(details || {}),
-      ...(playScenario || {}),
-      state: {
-        ...(details?.state || {}),
-        ...(playScenario?.state || {}),
-      },
+      ...mergedBase,
       options: hydratedOptions,
     };
 
