@@ -311,12 +311,81 @@
     els.errorBanner.classList.remove("hidden");
   }
 
+  let _authPromptPromise = null;
+
+  function promptAppAuthLogin() {
+    if (_authPromptPromise) return _authPromptPromise;
+    _authPromptPromise = new Promise((resolve) => {
+      const overlay = document.createElement("div");
+      overlay.className = "modal-backdrop";
+      overlay.style.zIndex = "9999";
+      overlay.innerHTML = `
+        <div class="modal-card" role="dialog" aria-modal="true" aria-label="Authentication Required" style="max-width:380px;">
+          <div class="modal-header"><h3>Authentication Required</h3></div>
+          <form class="modal-body" style="display:flex;flex-direction:column;gap:10px;">
+            <p class="muted" style="margin:0;font-size:0.9rem;">Enter the server access token (<code>APP_AUTH_TOKEN</code>) to continue.</p>
+            <input type="password" autocomplete="current-password" placeholder="Access token" required style="width:100%;padding:8px 10px;" />
+            <div class="auth-err" style="color:var(--danger,#e5534b);font-size:0.85rem;min-height:1em;"></div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;">
+              <button type="button" class="btn-secondary auth-cancel">Cancel</button>
+              <button type="submit" class="btn-primary auth-submit">Sign In</button>
+            </div>
+          </form>
+        </div>
+      `;
+      const form = overlay.querySelector("form");
+      const input = overlay.querySelector("input");
+      const errEl = overlay.querySelector(".auth-err");
+      const cancelBtn = overlay.querySelector(".auth-cancel");
+      const submitBtn = overlay.querySelector(".auth-submit");
+      const finish = (ok) => {
+        overlay.remove();
+        _authPromptPromise = null;
+        resolve(ok);
+      };
+      cancelBtn.addEventListener("click", () => finish(false));
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errEl.textContent = "";
+        submitBtn.disabled = true;
+        try {
+          const r = await fetch("/api/auth/login", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: input.value.trim() }),
+          });
+          if (r.ok) {
+            finish(true);
+            return;
+          }
+          const d = await r.json().catch(() => ({}));
+          errEl.textContent = d.error || "Invalid token";
+        } catch (err) {
+          errEl.textContent = err.message || "Network error";
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+      document.body.appendChild(overlay);
+      input.focus();
+    });
+    return _authPromptPromise;
+  }
+
   async function api(path, options = {}) {
-    const { headers: optHeaders, ...restOptions } = options;
+    const { headers: optHeaders, _authRetried, ...restOptions } = options;
     const resp = await fetch(path, {
+      credentials: "same-origin",
       ...restOptions,
       headers: { "Content-Type": "application/json", ...(optHeaders || {}) },
     });
+    if (resp.status === 401 && !_authRetried && path !== "/api/auth/login") {
+      const ok = await promptAppAuthLogin();
+      if (ok) {
+        return api(path, { ...options, _authRetried: true });
+      }
+    }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       throw new Error(data.error || `Request failed (${resp.status})`);
@@ -4806,14 +4875,21 @@
             }
           }
           const fetchOpts = useAttachEndpoint
-            ? { method: "GET", signal: myController.signal }
+            ? { method: "GET", credentials: "same-origin", signal: myController.signal }
             : {
                 method: "POST",
+                credentials: "same-origin",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(reqBody),
                 signal: myController.signal,
               };
-          const resp = await fetch(url, fetchOpts);
+          let resp = await fetch(url, fetchOpts);
+          if (resp.status === 401) {
+            const ok = await promptAppAuthLogin();
+            if (ok) {
+              resp = await fetch(url, fetchOpts);
+            }
+          }
 
           if (!resp.ok) {
             const errData = await resp.json().catch(() => ({}));

@@ -4,8 +4,10 @@ import base64
 import copy
 import errno
 import gzip
+import hashlib
 import hmac
 import http.client
+import http.cookies
 import ipaddress
 import json
 import logging
@@ -194,6 +196,7 @@ def _load_rpg_rag_settings() -> dict[str, Any]:
 
 def _save_rpg_rag_settings(patch: dict[str, Any]) -> dict[str, Any]:
     cfg = _load_rpg_rag_settings()
+    old_origin = url_origin(cfg.get("embedding_url", ""))
     if "rpg_rag_mode" in patch:
         mode = str(patch.get("rpg_rag_mode") or "hybrid").strip().lower()
         cfg["rpg_rag_mode"] = mode if mode in ("hybrid", "legacy") else "hybrid"
@@ -201,16 +204,25 @@ def _save_rpg_rag_settings(patch: dict[str, Any]) -> dict[str, Any]:
         cfg["rpg_rag_scene_archive"] = bool(patch.get("rpg_rag_scene_archive"))
     if "embedding_enabled" in patch:
         cfg["embedding_enabled"] = bool(patch.get("embedding_enabled"))
+    url_changed_origin = False
     if "embedding_url" in patch:
-        cfg["embedding_url"] = str(patch.get("embedding_url") or "").strip()
+        new_url = str(patch.get("embedding_url") or "").strip()
+        if new_url:
+            new_url = validate_llm_url(new_url)
+        cfg["embedding_url"] = new_url
+        url_changed_origin = url_origin(new_url) != old_origin
     if "embedding_model" in patch:
         cfg["embedding_model"] = str(patch.get("embedding_model") or "").strip()
+    supplied_new_key = False
     if "embedding_api_key" in patch:
         new_key = str(patch.get("embedding_api_key") or "").strip()
         if new_key and not new_key.startswith("••••"):
             cfg["embedding_api_key"] = new_key
+            supplied_new_key = True
         elif new_key == "":
             cfg["embedding_api_key"] = ""
+    if url_changed_origin and not supplied_new_key:
+        cfg["embedding_api_key"] = ""
     _RPG_RAG_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     _RPG_RAG_SETTINGS_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     try:
@@ -1592,14 +1604,42 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    @staticmethod
+    def _auth_cookie_value(expected_token: str) -> str:
+        return hmac.new(
+            expected_token.encode("utf-8"),
+            b"app_auth_session_v1",
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _has_valid_auth_cookie(self, expected_token: str) -> bool:
+        raw_cookie = self.headers.get("Cookie") or ""
+        if not raw_cookie:
+            return False
+        jar = http.cookies.SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except http.cookies.CookieError:
+            return False
+        morsel = jar.get("app_auth")
+        if morsel is None:
+            return False
+        expected_cookie = self._auth_cookie_value(expected_token)
+        return hmac.compare_digest(morsel.value.encode("utf-8"), expected_cookie.encode("utf-8"))
+
     def _check_auth(self, path: str) -> bool:
         expected_token = os.environ.get("APP_AUTH_TOKEN", "").strip()
         if expected_token and path.startswith("/api/"):
+            if self.command == "POST" and path in ("/api/auth/login", "/api/auth/logout"):
+                return True
             auth_hdr = (self.headers.get("Authorization") or "").strip()
             expected_hdr = f"Bearer {expected_token}"
-            if not hmac.compare_digest(auth_hdr.encode("utf-8"), expected_hdr.encode("utf-8")):
-                self._send_error_json(401, "Unauthorized")
-                return False
+            if hmac.compare_digest(auth_hdr.encode("utf-8"), expected_hdr.encode("utf-8")):
+                return True
+            if self._has_valid_auth_cookie(expected_token):
+                return True
+            self._send_error_json(401, "Unauthorized")
+            return False
         return True
 
     def _check_csrf_and_auth(self) -> bool:
@@ -1873,6 +1913,43 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, check_llm_status())
             return
 
+        if path == "/api/auth/login":
+            expected_token = os.environ.get("APP_AUTH_TOKEN", "").strip()
+            if not expected_token:
+                self._send_json(200, {"ok": True, "auth_required": False})
+                return
+            supplied = str(body.get("token") or "").strip()
+            if not hmac.compare_digest(supplied.encode("utf-8"), expected_token.encode("utf-8")):
+                self._send_error_json(401, "Invalid authentication token")
+                return
+            cookie_val = self._auth_cookie_value(expected_token)
+            is_https = (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+            cookie_hdr = f"app_auth={cookie_val}; HttpOnly; SameSite=Strict; Path=/"
+            if is_https:
+                cookie_hdr += "; Secure"
+            payload = json.dumps({"ok": True, "auth_required": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", cookie_hdr)
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if path == "/api/auth/logout":
+            payload = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", "app_auth=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         if path == "/api/llm/config":
             self._send_json(200, {"config": public_endpoint_config(_active_endpoint())})
             return
@@ -1901,11 +1978,23 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 return
             ctype = mimetypes.guess_type(fpath.name)[0] or "application/octet-stream"
             data = fpath.read_bytes()
+            is_safe_inline_image = (
+                (ctype == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
+                or (ctype == "image/jpeg" and data.startswith(b"\xff\xd8\xff"))
+                or (ctype == "image/gif" and data[:6] in (b"GIF87a", b"GIF89a"))
+                or (ctype == "image/webp" and len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+            )
             self.send_response(200)
-            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Type", ctype if is_safe_inline_image else "application/octet-stream")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "private, max-age=86400")
-            self._send_security_headers()
+            if is_safe_inline_image:
+                self._send_security_headers()
+            else:
+                safe_dl_name = re.sub(r'[^A-Za-z0-9._-]', "_", fpath.name)[:120] or "download"
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_dl_name}"')
+                self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+                self._send_security_headers(include_csp=False)
             self.end_headers()
             self.wfile.write(data)
             return
@@ -2179,6 +2268,43 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         )
         body, ok_body = self._read_json_or_error(allow_list=allow_list_body, context="POST _read_json_body")
         if not ok_body:
+            return
+
+        if path == "/api/auth/login":
+            expected_token = os.environ.get("APP_AUTH_TOKEN", "").strip()
+            if not expected_token:
+                self._send_json(200, {"ok": True, "auth_required": False})
+                return
+            supplied = str(body.get("token") or "").strip()
+            if not hmac.compare_digest(supplied.encode("utf-8"), expected_token.encode("utf-8")):
+                self._send_error_json(401, "Invalid authentication token")
+                return
+            cookie_val = self._auth_cookie_value(expected_token)
+            is_https = (self.headers.get("X-Forwarded-Proto") or "").strip().lower() == "https"
+            cookie_hdr = f"app_auth={cookie_val}; HttpOnly; SameSite=Strict; Path=/"
+            if is_https:
+                cookie_hdr += "; Secure"
+            payload = json.dumps({"ok": True, "auth_required": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", cookie_hdr)
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if path == "/api/auth/logout":
+            payload = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", "app_auth=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(payload)
             return
 
         if path == "/api/llm/config":
@@ -2556,8 +2682,11 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(chunk_id, int) or isinstance(chunk_id, bool):
                     self._send_error_json(400, "chunk_id must be an integer")
                     return
-                ok = _get_rag_index().mute_chunk(chunk_id, muted=muted)
-                self._send_json(200, {"ok": ok, "chunk_id": chunk_id, "muted": muted})
+                ok = _get_rag_index().mute_chunk(chunk_id, muted=muted, story_id=story_id)
+                if not ok:
+                    self._send_error_json(404, "Chunk not found")
+                    return
+                self._send_json(200, {"ok": True, "chunk_id": chunk_id, "muted": muted})
                 return
             if action == "rag-embed":
                 rag = _get_rag_index()
@@ -2708,14 +2837,18 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
         if parts == ["api", "settings"]:
             raw_settings = body.get("settings") if isinstance(body.get("settings"), dict) else body
             with _SETTINGS_LOCK:
-                saved = save_default_settings(merge_story_settings(load_default_settings(), raw_settings))
                 rpg_patch = body.get("rpg_rag") if isinstance(body.get("rpg_rag"), dict) else {
                     k: body[k] for k in (
                         "rpg_rag_mode", "rpg_rag_scene_archive",
                         "embedding_enabled", "embedding_url", "embedding_model", "embedding_api_key",
                     ) if k in body
                 }
-                rpg_saved = _save_rpg_rag_settings(rpg_patch) if rpg_patch else _load_rpg_rag_settings()
+                try:
+                    rpg_saved = _save_rpg_rag_settings(rpg_patch) if rpg_patch else _load_rpg_rag_settings()
+                except ValueError as e:
+                    self._send_error_json(400, str(e))
+                    return
+                saved = save_default_settings(merge_story_settings(load_default_settings(), raw_settings))
             self._send_json(200, {"settings": asdict(saved), "rpg_rag": _public_rpg_rag_settings(rpg_saved)})
             return
 

@@ -1,3 +1,4 @@
+import dns from "node:dns";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -43,6 +44,27 @@ function isPrivateIpv4(ip) {
   return false;
 }
 
+function isBlockedIp(rawIp) {
+  const ip = String(rawIp || "").split("%")[0].trim().toLowerCase();
+  const ipVer = net.isIP(ip);
+  if (ipVer === 4) {
+    return isPrivateIpv4(ip);
+  }
+  if (ipVer === 6) {
+    if (ip === "::" || ip === "::1") return true;
+    const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+    if (mapped) return isPrivateIpv4(mapped[1]);
+    if (ip.startsWith("::ffff:")) return true;
+    if (/^(fc|fd)[0-9a-f]{2}:/i.test(ip) || /^fe[89ab][0-9a-f]:/i.test(ip)) return true;
+    if (/^ff[0-9a-f]{2}:/i.test(ip)) return true;
+    if (/^100::/i.test(ip)) return true;
+    // NAT64 well-known prefix (64:ff9b::/96), 6to4 (2002::/16), Teredo (2001::/32)
+    if (/^64:ff9b:/i.test(ip) || /^2002:/i.test(ip) || /^2001:0{0,4}:/i.test(ip)) return true;
+    return false;
+  }
+  return true;
+}
+
 export function isBlockedRequestUrl(rawUrl) {
   let u;
   try {
@@ -52,7 +74,7 @@ export function isBlockedRequestUrl(rawUrl) {
   }
   if (u.protocol === "data:" || u.protocol === "blob:") return false;
   if (u.protocol !== "https:" && u.protocol !== "http:") return true;
-  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = u.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (!host) return true;
   if (
     host === "localhost" ||
@@ -63,19 +85,31 @@ export function isBlockedRequestUrl(rawUrl) {
     return true;
   }
   const ipVer = net.isIP(host);
-  if (ipVer === 4) {
-    return isPrivateIpv4(host);
-  }
-  if (ipVer === 6) {
-    if (host === "::" || host === "::1") return true;
-    const mapped = host.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-    if (mapped) return isPrivateIpv4(mapped[1]);
-    if (host.startsWith("::ffff:")) return true;
-    if (/^(fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
-    return false;
+  if (ipVer === 4 || ipVer === 6) {
+    return isBlockedIp(host);
   }
   if (/^(0x[0-9a-f]+|0[0-7]+|\d+)$/i.test(host)) return true;
   return false;
+}
+
+export async function isBlockedRequestUrlAsync(rawUrl) {
+  if (isBlockedRequestUrl(rawUrl)) return true;
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return true;
+  }
+  if (u.protocol === "data:" || u.protocol === "blob:") return false;
+  const host = u.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (net.isIP(host)) return isBlockedIp(host);
+  try {
+    const records = await dns.promises.lookup(host, { all: true });
+    if (!Array.isArray(records) || records.length === 0) return true;
+    return records.some((rec) => isBlockedIp(rec.address));
+  } catch {
+    return true;
+  }
 }
 
 function loadPlaywright() {
@@ -403,8 +437,8 @@ async function main() {
 
   try {
     const context = await browser.newContext();
-    await context.route("**/*", (route) => {
-      if (isBlockedRequestUrl(route.request().url())) {
+    await context.route("**/*", async (route) => {
+      if (await isBlockedRequestUrlAsync(route.request().url())) {
         return route.abort("blockedbyclient");
       }
       return route.continue();

@@ -6900,6 +6900,110 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
         mock_save.assert_not_called()
         self.assertIsNone(harness.load_scenario(sc.id))
 
+    def test_batch2_security_ssrf_keys_idor_xss_and_auth_cookie(self):
+        import base64
+        # 1. (#150) PATCH /api/settings rejects unsafe embedding_url
+        for bad_url in (
+            "file:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://user:pass@127.0.0.1:8080/v1",
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as cm_u:
+                self._req("PATCH", "/api/settings", {"rpg_rag": {"embedding_url": bad_url}})
+            self.assertEqual(cm_u.exception.code, 400)
+            cm_u.exception.close()
+
+        # 2. (#192) Changing embedding_url origin clears embedding_api_key; same origin preserves it
+        st1, _ = self._req("PATCH", "/api/settings", {
+            "rpg_rag": {
+                "embedding_url": "http://127.0.0.1:8080/v1",
+                "embedding_api_key": "secret-embed-key",
+            }
+        })
+        self.assertEqual(st1, 200)
+        self.assertEqual(server._load_rpg_rag_settings()["embedding_api_key"], "secret-embed-key")
+        # Same-origin path change preserves key
+        self._req("PATCH", "/api/settings", {
+            "rpg_rag": {"embedding_url": "http://127.0.0.1:8080/v1/embeddings"}
+        })
+        self.assertEqual(server._load_rpg_rag_settings()["embedding_api_key"], "secret-embed-key")
+        # Different origin clears key
+        self._req("PATCH", "/api/settings", {
+            "rpg_rag": {"embedding_url": "http://127.0.0.1:9999/v1/embeddings"}
+        })
+        self.assertEqual(server._load_rpg_rag_settings()["embedding_api_key"], "")
+
+        # 3. (#152) Cross-story IDOR in POST /api/stories/<id>/rag-mute returns 404
+        rag_idx = server._get_rag_index()
+        rag_idx.upsert_segment("story_b_idor", "seg_b", "user", "Secret fact for story B.", time.time())
+        hits_b = rag_idx.search("story_b_idor", "Secret fact story B")
+        self.assertTrue(hits_b)
+        cid_b = hits_b[0]["id"]
+        with self.assertRaises(urllib.error.HTTPError) as cm_idor:
+            self._req("POST", "/api/stories/story_a_idor/rag-mute", {"chunk_id": cid_b, "muted": True})
+        self.assertEqual(cm_idor.exception.code, 404)
+        cm_idor.exception.close()
+        # story_b_idor chunk remains unmuted
+        self.assertTrue(rag_idx.search("story_b_idor", "Secret fact story B"))
+
+        # 4. (#149) Uploaded HTML/JS served with attachment + sandbox CSP; valid PNG served inline
+        st_up = harness.Story(id="b2_up", title="Upload XSS", scenario_id="tavern")
+        harness.save_story(st_up)
+        html_b64 = base64.b64encode(b"<script src='/api/uploads/x.js'></script>").decode("ascii")
+        st_code, up_res = self._req("POST", "/api/stories/b2_up/uploads", {
+            "name": "evil.html", "data_b64": html_b64,
+        })
+        self.assertEqual(st_code, 200)
+        up_url = up_res["attachment"]["url"]
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{up_url}", timeout=3) as resp:
+            self.assertIn("attachment", resp.headers.get("Content-Disposition", "").lower())
+            self.assertIn("sandbox", resp.headers.get("Content-Security-Policy", "").lower())
+            self.assertEqual(resp.headers.get("Content-Type"), "application/octet-stream")
+            resp.read()
+
+        # 5. (#108) POST /api/auth/login sets HttpOnly cookie accepted by _check_auth
+        with mock.patch.dict(os.environ, {"APP_AUTH_TOKEN": "batch2-secret"}):
+            with self.assertRaises(urllib.error.HTTPError) as cm_unauth:
+                self._req("GET", "/api/scenarios")
+            self.assertEqual(cm_unauth.exception.code, 401)
+            cm_unauth.exception.close()
+
+            login_req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/auth/login",
+                data=json.dumps({"token": "batch2-secret"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(login_req, timeout=3) as lresp:
+                self.assertEqual(lresp.status, 200)
+                set_cookie = lresp.headers.get("Set-Cookie", "")
+                self.assertIn("app_auth=", set_cookie)
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=Strict", set_cookie)
+                cookie_pair = set_cookie.split(";", 1)[0]
+                lresp.read()
+
+            authed_req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/scenarios",
+                headers={"Cookie": cookie_pair},
+                method="GET",
+            )
+            with urllib.request.urlopen(authed_req, timeout=3) as aresp:
+                self.assertEqual(aresp.status, 200)
+                aresp.read()
+
+        # 6. (#158) aidungeon_importer.mjs blocks trailing-dot localhost & IPv6 transition ranges
+        js_check = (
+            'import("./aidungeon_importer.mjs").then(m => {'
+            'const urls = ["http://localhost./", "http://[64:ff9b::127.0.0.1]/", '
+            '"http://[2002:7f00:0001::]/", "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/"];'
+            'const ok = urls.every(u => m.isBlockedRequestUrl(u) === true);'
+            'process.exit(ok ? 0 : 1);'
+            '})'
+        )
+        proc = subprocess.run(["node", "-e", js_check], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

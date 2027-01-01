@@ -4,6 +4,7 @@ import datetime as _dt
 import hashlib
 import html as _html
 import html.parser
+import http.client
 import ipaddress
 import json
 import math
@@ -15,6 +16,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -137,6 +139,80 @@ def extract_entities(text: str, max_entities: int = 14) -> list[str]:
     return out[:max_entities]
 
 
+_MAX_EMBED_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _connect_pinned_embed_host(host: str, port: int, timeout: Any, source_address: Any, create_conn: Any):
+    import harness as _harness
+    try:
+        ips = _harness.resolve_safe_llm_ips(host)
+    except ValueError as e:
+        raise urllib.error.URLError(str(e)) from e
+    if not ips:
+        raise OSError(f"Could not resolve host: {host}")
+    last_err: OSError | None = None
+    for ip_str in ips:
+        try:
+            return create_conn((ip_str, port), timeout, source_address)
+        except OSError as e:
+            last_err = e
+    assert last_err is not None
+    raise last_err
+
+
+class _PinnedEmbedHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _connect_pinned_embed_host(
+            self.host, self.port, self.timeout, self.source_address, self._create_connection
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedEmbedHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        self.sock = _connect_pinned_embed_host(
+            self.host, self.port, self.timeout, self.source_address, self._create_connection
+        )
+        if self._tunnel_host:
+            server_hostname = self._tunnel_host
+            self._tunnel()
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class _PinnedEmbedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedEmbedHTTPConnection, req)
+
+
+class _PinnedEmbedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedEmbedHTTPSConnection, req, context=self._context)
+
+
+class _SafeEmbedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        import harness as _harness
+        try:
+            _harness.validate_llm_url(newurl, require_dns=True)
+        except ValueError as e:
+            raise urllib.error.URLError(str(e)) from e
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and _harness.url_origin(newurl) != _harness.url_origin(req.full_url):
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+_SAFE_EMBED_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _PinnedEmbedHTTPHandler,
+    _PinnedEmbedHTTPSHandler,
+    _SafeEmbedRedirectHandler,
+)
+
+
 def fetch_embeddings(
     texts: list[str],
     *,
@@ -146,6 +222,7 @@ def fetch_embeddings(
     timeout: float = 15.0,
 ) -> list[list[float]]:
     """Call OpenAI-compatible /v1/embeddings endpoint (e.g. llama-server --embedding, Ollama)."""
+    import harness as _harness
     url_base = (base_url if base_url is not None else os.environ.get("EMBEDDING_URL", "")).strip().rstrip("/")
     if not url_base or not texts:
         return []
@@ -153,6 +230,10 @@ def fetch_embeddings(
     endpoint = url_base if url_base.endswith("/embeddings") else (
         f"{url_base}/embeddings" if url_base.endswith("/v1") else f"{url_base}/v1/embeddings"
     )
+    try:
+        _harness.validate_llm_url(endpoint, require_dns=True)
+    except ValueError:
+        return []
     payload: dict[str, Any] = {"input": texts, "model": mdl}
     key = (api_key if api_key is not None else os.environ.get("EMBEDDING_API_KEY", "")).strip()
     headers = {"Content-Type": "application/json", "User-Agent": "LocalChatHarness/1.0"}
@@ -160,8 +241,11 @@ def fetch_embeddings(
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        with _SAFE_EMBED_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read(_MAX_EMBED_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_EMBED_RESPONSE_BYTES:
+                return []
+            data = json.loads(raw.decode("utf-8", errors="replace"))
         items = sorted(data.get("data") or [], key=lambda x: int(x.get("index", 0)))
         vecs = [[float(v) for v in (it.get("embedding") or [])] for it in items]
         return vecs if len(vecs) == len(texts) else []
@@ -539,13 +623,13 @@ class ChatRAGIndex:
             finally:
                 conn.close()
 
-    def mute_chunk(self, chunk_id: int, muted: bool = True) -> bool:
+    def mute_chunk(self, chunk_id: int, muted: bool = True, *, story_id: str) -> bool:
         with _DB_LOCK:
             conn = self._connect()
             try:
                 cur = conn.execute(
-                    "UPDATE chunks SET muted = ? WHERE id = ?",
-                    (1 if muted else 0, int(chunk_id)),
+                    "UPDATE chunks SET muted = ? WHERE id = ? AND story_id = ?",
+                    (1 if muted else 0, int(chunk_id), str(story_id)),
                 )
                 conn.commit()
                 return cur.rowcount > 0
@@ -1085,6 +1169,64 @@ class _VisibleHTMLTextParser(html.parser.HTMLParser):
         return raw.strip()
 
 
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    clean = ip_str.split("%", 1)[0].strip()
+    try:
+        ip = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_WELL_KNOWN_PREFIX:
+            return False
+        elif ip.sixtofour is not None and not _is_public_ip(str(ip.sixtofour)):
+            return False
+        elif ip.teredo is not None:
+            server_ip, client_ip = ip.teredo
+            if not _is_public_ip(str(server_ip)) or not _is_public_ip(str(client_ip)):
+                return False
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    return True
+
+
+def _resolve_public_ips(host: str, port: int = 80) -> list[str]:
+    clean_host = (host or "").strip().strip("[]").rstrip(".").lower()
+    if (
+        not clean_host
+        or clean_host in ("localhost", "localhost.localdomain")
+        or clean_host.endswith((".localhost", ".local", ".internal"))
+    ):
+        raise ValueError(f"Non-public host blocked: {host}")
+    try:
+        infos = socket.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as e:
+        raise ValueError(f"Could not resolve host: {host}") from e
+    if not infos:
+        raise ValueError(f"No addresses resolved for host: {host}")
+    ips: list[str] = []
+    seen: set[str] = set()
+    for info in infos:
+        ip_str = info[4][0].split("%", 1)[0]
+        if not _is_public_ip(ip_str):
+            raise ValueError(f"Non-public IP blocked: {ip_str}")
+        if ip_str not in seen:
+            seen.add(ip_str)
+            ips.append(ip_str)
+    return ips
+
+
 def _is_public_url(url: str) -> bool:
     try:
         parsed = urllib.parse.urlparse(url)
@@ -1092,31 +1234,84 @@ def _is_public_url(url: str) -> bool:
         return False
     if parsed.scheme not in ("http", "https"):
         return False
+    if parsed.username or parsed.password:
+        return False
     host = (parsed.hostname or "").strip()
-    if not host or host.lower() in ("localhost", "localhost.localdomain"):
+    if not host:
         return False
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except socket.gaierror:
+        return bool(_resolve_public_ips(host, port))
+    except ValueError:
         return False
-    if not infos:
-        return False
-    for info in infos:
-        ip_str = info[4][0]
+
+
+def _connect_pinned_public_host(host: str, port: int, timeout: Any, source_address: Any, create_conn: Any):
+    try:
+        ips = _resolve_public_ips(host, port)
+    except ValueError as e:
+        raise urllib.error.URLError(str(e)) from e
+    last_err: OSError | None = None
+    for ip_str in ips:
         try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            return False
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            return False
-    return True
+            return create_conn((ip_str, port), timeout, source_address)
+        except OSError as e:
+            last_err = e
+    assert last_err is not None
+    raise last_err
+
+
+class _PinnedPublicHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = _connect_pinned_public_host(
+            self.host, self.port, self.timeout, self.source_address, self._create_connection
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedPublicHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        self.sock = _connect_pinned_public_host(
+            self.host, self.port, self.timeout, self.source_address, self._create_connection
+        )
+        if self._tunnel_host:
+            server_hostname = self._tunnel_host
+            self._tunnel()
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+
+
+class _PinnedPublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedPublicHTTPConnection, req)
+
+
+class _PinnedPublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedPublicHTTPSConnection, req, context=self._context)
+
+
+class _PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _is_public_url(newurl):
+            raise urllib.error.URLError(f"Blocked redirect to non-public URL: {newurl}")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            old_p = urllib.parse.urlparse(req.full_url)
+            new_p = urllib.parse.urlparse(newurl)
+            if (old_p.scheme, old_p.netloc) != (new_p.scheme, new_p.netloc):
+                redirected.remove_header("Authorization")
+        return redirected
+
+
+_PUBLIC_URL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _PinnedPublicHTTPHandler,
+    _PinnedPublicHTTPSHandler,
+    _PublicRedirectHandler,
+)
 
 
 def fetch_url_text(url: str, max_chars: int = 4500, timeout: float = 8.0) -> str:
@@ -1127,7 +1322,7 @@ def fetch_url_text(url: str, max_chars: int = 4500, timeout: float = 8.0) -> str
         headers={"User-Agent": "Mozilla/5.0 (compatible; LocalChatHarness/1.0)"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _PUBLIC_URL_OPENER.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "text/" not in ctype and "json" not in ctype and "xml" not in ctype:
                 return ""
