@@ -3237,6 +3237,11 @@
     if (!text || !answers) return text || "";
     const re = /\$\{([^{}]+)\}/g;
     let current = String(text);
+    let sentinel = "\u0000PH_OPEN\u0000";
+    while (current.includes(sentinel)) {
+      sentinel = `\u0000PH_${sentinel.length}\u0000`;
+    }
+    const maxLen = Math.max(65536, current.length * 4);
     for (let pass = 0; pass < 12; pass += 1) {
       const updated = current.replace(re, (match, key) => {
         if (
@@ -3245,14 +3250,18 @@
           answers[key] !== undefined &&
           String(answers[key]) !== ""
         ) {
-          return String(answers[key]);
+          return String(answers[key]).replaceAll("${", sentinel);
         }
         return match;
       });
       if (updated === current) break;
+      if (updated.length > maxLen) {
+        current = updated.slice(0, maxLen);
+        break;
+      }
       current = updated;
     }
-    return current;
+    return current.replaceAll(sentinel, "${");
   }
 
   function extractScenarioPlaceholderKeys(sc, choiceInput = null, answers = null) {

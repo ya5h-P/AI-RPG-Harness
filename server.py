@@ -2536,9 +2536,14 @@ class RPGRequestHandler(BaseHTTPRequestHandler):
             scenario_id = str(body.get("scenario_id") or "")
             title = body.get("title")
             choice_id = body.get("choice_id")
+            raw_ph = body.get("placeholder_answers")
             placeholder_answers = (
-                body.get("placeholder_answers")
-                if isinstance(body.get("placeholder_answers"), dict)
+                {
+                    str(k)[:200]: str(v)[:2000]
+                    for k, v in list(raw_ph.items())[:128]
+                    if v is not None
+                }
+                if isinstance(raw_ph, dict)
                 else None
             )
             selected_card_ids = (

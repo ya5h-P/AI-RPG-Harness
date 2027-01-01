@@ -2322,7 +2322,7 @@ def build_context_plan(
             else:
                 eff_t_max = compute_thinking_headroom(
                     out_toks,
-                    story.settings.reasoning_effort,
+                    effective_effort,
                     thinking_max_tokens=None,
                     ctx_limit=ctx_limit,
                 )
@@ -2400,14 +2400,31 @@ def build_context_plan(
         reserved_budget_left = 0
         return trimmed
 
-    used_last_seg = alloc_reserved(last_seg_text, keep_tail=True)
-    used_front = alloc_reserved(raw_front)
+    raw_guide_orig = guide_block
+    raw_retry_orig = retry_block
+    raw_front_orig = raw_front
     used_guide = alloc_reserved(guide_block)
     used_retry = alloc_reserved(retry_block)
+    last_seg_floor = min(estimate_tokens(last_seg_text), max(32, reserved_cap // 3)) if last_seg_text else 0
+    front_cap = max(0, reserved_budget_left - last_seg_floor)
+    if raw_front and front_cap > 0:
+        front_toks = estimate_tokens(raw_front)
+        if front_toks <= front_cap:
+            used_front = raw_front
+            reserved_budget_left -= front_toks
+        else:
+            used_front = _trim_to_token_budget(raw_front, front_cap)
+            reserved_budget_left = max(0, reserved_budget_left - estimate_tokens(used_front))
+    else:
+        used_front = ""
+    used_last_seg = alloc_reserved(last_seg_text, keep_tail=True)
     raw_front = used_front
     guide_block = used_guide
     retry_block = used_retry
     last_seg_truncated = bool(last_seg_text and len(used_last_seg) < len(last_seg_text))
+    front_truncated = bool(raw_front_orig and len(used_front) < len(raw_front_orig))
+    guide_truncated = bool(raw_guide_orig and len(used_guide) < len(raw_guide_orig))
+    retry_truncated = bool(raw_retry_orig and len(used_retry) < len(raw_retry_orig))
 
     reserved_req = (
         estimate_tokens(used_front)
@@ -2563,7 +2580,8 @@ def build_context_plan(
     )
     chron_static = chronicle_blocks.get("static_prefix") or ""
     chron_volatile = chronicle_blocks.get("volatile_tail") or ""
-    rem_for_chron_and_hist = max(0, dynamic_budget - cards_used_toks - mem_toks)
+    turn_wrapper_reserve = 48
+    rem_for_chron_and_hist = max(0, dynamic_budget - cards_used_toks - mem_toks - turn_wrapper_reserve)
     if chron_static or chron_volatile:
         chron_cap = min(max(64, int(prompt_budget * 0.35)), rem_for_chron_and_hist)
         s_toks = estimate_tokens(chron_static)
@@ -2580,7 +2598,6 @@ def build_context_plan(
     chronicle_toks = estimate_tokens(chron_static) + estimate_tokens(chron_volatile)
 
     # Reserve wrapper overhead for final turn prompt/continuation anchor
-    turn_wrapper_reserve = 48
     history_budget = max(0, dynamic_budget - cards_used_toks - mem_toks - chronicle_toks - turn_wrapper_reserve)
 
     # Select History segments from newest backward within history_budget
@@ -2810,9 +2827,13 @@ def build_context_plan(
         assembled: list[dict[str, str]] = [
             {"role": "system", "content": _build_system_content()}
         ]
+        prefix_target_idx = next(
+            (i for i, te in enumerate(turn_entries) if te["role"] == "user"),
+            0,
+        )
         for idx_t, t in enumerate(turn_entries):
             content = t["content"]
-            if idx_t == 0 and script_prefix_added:
+            if idx_t == prefix_target_idx and script_prefix_added:
                 content = script_prefix_added + content
             if idx_t == len(turn_entries) - 1:
                 if script_suffix_added:
@@ -2835,7 +2856,7 @@ def build_context_plan(
         pre_plot = _effective_plot_essentials(story)
         pre_authors = _effective_authors_note(story)
         pre_front = _effective_front_memory(story)
-        pre_cards_sig = [(c.id, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
+        pre_cards_sig = [(c.id, c.title, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
 
         mem_prefix = (sys_slots["plot"] + "\n\n") if sys_slots["plot"] else ""
         story_marker = "Recent Story:\n"
@@ -2858,7 +2879,7 @@ def build_context_plan(
         post_plot = _effective_plot_essentials(story)
         post_authors = _effective_authors_note(story)
         post_front = _effective_front_memory(story)
-        post_cards_sig = [(c.id, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
+        post_cards_sig = [(c.id, c.title, c.keys, c.entry, c.is_pinned) for c in story.story_cards]
 
         if post_plot != pre_plot:
             used_plot = _sanitize_section_text(post_plot)
@@ -2874,15 +2895,50 @@ def build_context_plan(
             raw_front = _sanitize_section_text(post_front)
             tail_slots["front_memory"] = raw_front
 
-        if post_cards_sig != pre_cards_sig and not rag_handled:
-            all_triggered_unbounded = _score_triggered_story_cards(story, scan_segments=card_scan_segments)
-            triggered_cards = _select_story_cards_within_budget(
-                all_triggered_unbounded, cards_budget, include_titles=True
-            )
-            dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
-            cards_text = "\n\n".join(_format_story_card_entry(c) for c in triggered_cards)
-            cards_used_toks = estimate_tokens(f"World Lore:\n{cards_text}") if cards_text else 0
-            tail_slots["world_lore"] = f"World Lore:\n{cards_text}" if cards_text else ""
+        if post_cards_sig != pre_cards_sig:
+            if not rag_handled:
+                all_triggered_unbounded = _score_triggered_story_cards(story, scan_segments=card_scan_segments)
+                triggered_cards = _select_story_cards_within_budget(
+                    all_triggered_unbounded, cards_budget, include_titles=True
+                )
+                dropped_cards = max(0, len(all_triggered_unbounded) - len(triggered_cards))
+                cards_text = "\n\n".join(_format_story_card_entry(c) for c in triggered_cards)
+                cards_used_toks = estimate_tokens(f"World Lore:\n{cards_text}") if cards_text else 0
+                tail_slots["world_lore"] = f"World Lore:\n{cards_text}" if cards_text else ""
+            else:
+                pre_by_id = {row[0]: row for row in pre_cards_sig}
+                post_by_id = {c.id: c for c in story.story_cards}
+                updated_triggered: list[StoryCard] = []
+                seen_ids: set[str] = set()
+                for tc in triggered_cards:
+                    if tc.id in post_by_id:
+                        updated_triggered.append(post_by_id[tc.id])
+                        seen_ids.add(tc.id)
+                    elif tc.id not in pre_by_id:
+                        updated_triggered.append(tc)
+                        seen_ids.add(tc.id)
+                for c in story.story_cards:
+                    if c.id not in seen_ids and (c.id not in pre_by_id or pre_by_id[c.id] != (c.id, c.title, c.keys, c.entry, c.is_pinned)):
+                        if (c.entry or "").strip():
+                            updated_triggered.append(c)
+                            seen_ids.add(c.id)
+                triggered_cards = updated_triggered
+                pinned_list = [c for c in triggered_cards if c.is_pinned and (c.entry or "").strip()]
+                dyn_list = [c for c in triggered_cards if not c.is_pinned and (c.entry or "").strip()]
+                pinned_cards_text = "\n".join(
+                    f"- {c.title}: {c.entry.strip()}" if (c.title or "").strip() and not c.entry.strip().lower().startswith((c.title or "").strip().lower()) else f"- {c.entry.strip()}"
+                    for c in pinned_list
+                )
+                cards_text = "\n".join(
+                    f"- {c.title}: {c.entry.strip()}" if (c.title or "").strip() and not c.entry.strip().lower().startswith((c.title or "").strip().lower()) else f"- {c.entry.strip()}"
+                    for c in dyn_list
+                )
+                sys_slots["pinned_lore"] = f"World Lore (Pinned):\n{pinned_cards_text}" if pinned_cards_text else ""
+                tail_slots["world_lore"] = f"World Lore:\n{cards_text}" if cards_text else ""
+                cards_used_toks = (
+                    (estimate_tokens(sys_slots["pinned_lore"]) if sys_slots["pinned_lore"] else 0)
+                    + (estimate_tokens(tail_slots["world_lore"]) if tail_slots["world_lore"] else 0)
+                )
 
         if isinstance(modified_ctx, str) and modified_ctx != full_ctx:
             tail_probe = body_text[-40:] if len(body_text) >= 40 else body_text
@@ -2906,6 +2962,10 @@ def build_context_plan(
                 if mem_prefix:
                     if modified_ctx.startswith(mem_prefix):
                         modified_body = modified_ctx[len(mem_prefix):]
+                    elif mem_prefix in modified_ctx:
+                        p_idx = modified_ctx.find(mem_prefix)
+                        script_prefix_added = modified_ctx[:p_idx] + script_prefix_added
+                        modified_body = modified_ctx[p_idx + len(mem_prefix):]
                     else:
                         sep_idx = -1
                         if story_marker in modified_ctx:
@@ -2918,11 +2978,16 @@ def build_context_plan(
                             if post_plot == pre_plot:
                                 used_plot = new_plot
                                 sys_slots["plot"] = new_plot
+                elif modified_body.startswith(story_marker):
+                    modified_body = modified_body[len(story_marker):]
                 elif story_marker in modified_body:
-                    before_marker, after_marker = modified_body.split(story_marker, 1)
-                    before_clean = before_marker.strip()
-                    modified_body = f"{before_clean}\n\n{after_marker}" if before_clean else after_marker
-                if modified_body.startswith(story_marker):
+                    m_idx = modified_body.find(story_marker)
+                    b_idx = modified_body.find(body_text) if body_text else -1
+                    if (b_idx >= 0 and m_idx < b_idx) or (b_idx < 0 and story_marker not in body_text):
+                        before_marker, after_marker = modified_body.split(story_marker, 1)
+                        before_clean = before_marker.strip()
+                        modified_body = f"{before_clean}\n\n{after_marker}" if before_clean else after_marker
+                if modified_body.startswith(story_marker) and not body_text.startswith(story_marker):
                     modified_body = modified_body[len(story_marker):]
 
                 def _set_turn_raw(entry: dict[str, Any], new_raw: str) -> None:
@@ -3065,13 +3130,41 @@ def build_context_plan(
                         elif slot_key == "chronicle_volatile":
                             chron_volatile = new_val
                             chronicle_trimmed = True
+                        elif slot_key == "memories":
+                            memories_text = new_val
+                            kept_pairs: list[tuple[MemoryItem, dict[str, Any]]] = []
+                            kept_mems: list[dict[str, Any]] = []
+                            for mem_obj, mem_entry in used_mem_pairs:
+                                probe = _sanitize_section_text(mem_obj.text)[:40]
+                                if probe and probe in new_val:
+                                    kept_pairs.append((mem_obj, mem_entry))
+                                    kept_mems.append(mem_entry)
+                                else:
+                                    mem_entry["used"] = False
+                                    dropped_memories += 1
+                            used_mem_pairs = kept_pairs
+                            used_memories = kept_mems
+                        elif slot_key == "world_lore":
+                            cards_text = new_val
+                            kept_cards: list[StoryCard] = []
+                            for tc in triggered_cards:
+                                probe = (tc.entry or "").strip()[:32] or (tc.title or "").strip()[:32]
+                                if probe and probe in new_val:
+                                    kept_cards.append(tc)
+                                else:
+                                    dropped_cards += 1
+                            triggered_cards = kept_cards
+                        elif slot_key == "authors_note":
+                            stripped_an = new_val.removeprefix("[Author's Note: ").removesuffix("]").strip()
+                            used_authors = stripped_an
                         elif slot_key == "front_memory":
                             raw_front = new_val
+                            front_truncated = True
                     messages = _assemble_messages()
 
             # 3. Trim optional system slots if still over budget (preserving AI Instructions floor)
             if _prompt_total_tokens(messages) > prompt_budget:
-                for slot_key in ("summary", "world_desc", "plot"):
+                for slot_key in ("pinned_lore", "summary", "world_desc", "plot"):
                     excess = _prompt_total_tokens(messages) - prompt_budget
                     if excess <= 0:
                         break
@@ -3081,7 +3174,9 @@ def build_context_plan(
                     cur_toks = estimate_tokens(val)
                     if cur_toks <= excess + 2:
                         sys_slots[slot_key] = ""
-                        if slot_key == "summary":
+                        if slot_key == "pinned_lore":
+                            pinned_cards_text = ""
+                        elif slot_key == "summary":
                             used_summary = ""
                         elif slot_key == "world_desc":
                             used_world_desc = ""
@@ -3090,7 +3185,9 @@ def build_context_plan(
                     else:
                         new_val = _trim_to_token_budget(val, cur_toks - excess - 2)
                         sys_slots[slot_key] = new_val
-                        if slot_key == "summary":
+                        if slot_key == "pinned_lore":
+                            pinned_cards_text = new_val
+                        elif slot_key == "summary":
                             used_summary = new_val
                         elif slot_key == "world_desc":
                             used_world_desc = new_val
@@ -3133,6 +3230,12 @@ def build_context_plan(
     warnings: list[str] = []
     if last_seg_truncated:
         warnings.append("Latest story segment truncated to fit context length.")
+    if front_truncated:
+        warnings.append("Front Memory truncated to fit context length.")
+    if guide_truncated:
+        warnings.append("Player Guidance truncated to fit context length.")
+    if retry_truncated:
+        warnings.append("Retry Instructions truncated to fit context length.")
     if raw_summary and len(used_summary) < len(raw_summary):
         warnings.append("Story Summary truncated to fit Required context limit.")
     if raw_instructions and len(used_instructions) < len(raw_instructions):
@@ -3874,14 +3977,20 @@ def _seed_inner_self_config_card(story: Story) -> bool:
 
 
 def apply_placeholders(text: str, answers: dict[str, str] | None) -> str:
-    """Substitute case-sensitive ${...} placeholders in text, resolving nested templates inside-out."""
+    """Substitute case-sensitive ${...} placeholders in text, resolving nested templates inside-out
+    without re-expanding user-supplied values."""
     if not text or not answers:
         return text
+
+    sentinel = "\x00PH_OPEN\x00"
+    while sentinel in text:
+        sentinel = f"\x00PH_{len(sentinel)}\x00"
+    max_len = max(65536, len(text) * 4)
 
     def _repl(match: re.Match[str]) -> str:
         key = match.group(1)
         if key in answers and answers[key] is not None and str(answers[key]) != "":
-            return str(answers[key])
+            return str(answers[key]).replace("${", sentinel)
         return match.group(0)
 
     current = text
@@ -3889,8 +3998,11 @@ def apply_placeholders(text: str, answers: dict[str, str] | None) -> str:
         updated = PLACEHOLDER_RE.sub(_repl, current)
         if updated == current:
             break
+        if len(updated) > max_len:
+            current = updated[:max_len]
+            break
         current = updated
-    return current
+    return current.replace(sentinel, "${")
 
 
 DEFAULT_TAG_LIBRARY: list[str] = [

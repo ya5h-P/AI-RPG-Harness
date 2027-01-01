@@ -7053,6 +7053,104 @@ class TestBackendIssues93To98(_IsolatedStateMixin):
         self.assertEqual(st_del, 200)
         self.assertEqual(server._get_rpg_rag_index().list_stats("b3_rpg")["total"], 0)
 
+    def test_batch7_budgets_script_sync_thinking_override_and_placeholders(self):
+        # #222: Response Budget uses effective_effort when reasoning_effort_override overrides "off"
+        st_think = harness.Story(
+            id="b7_think",
+            title="Thinking Override",
+            segments=[harness.Segment(id="s1", kind="opening", text="A storm brews.")],
+            settings=harness.StorySettings(reasoning_effort="off", enable_thinking=False, max_tokens=200),
+        )
+        plan_t = harness.build_context_plan(
+            st_think,
+            apply_context_scripts=False,
+            thinking_active=True,
+            reasoning_effort_override="medium",
+        )
+        self.assertIn("Thinking limit: ~", plan_t["messages"][0]["content"])
+
+        # #224: Long final segment must not drop guide/retry/frontMemory
+        st_res = harness.Story(
+            id="b7_reserved",
+            title="Reserved Priority",
+            segments=[harness.Segment(id="s1", kind="do", text="> " + ("long action words " * 300))],
+            settings=harness.StorySettings(context_length=600, max_tokens=100),
+            script_state={"memory": {"frontMemory": "FRONT_MARKER_KEEP"}},
+        )
+        plan_r = harness.build_context_plan(
+            st_res,
+            apply_context_scripts=False,
+            guide_text="GUIDE_MARKER_KEEP",
+            retry_instructions="RETRY_MARKER_KEEP",
+        )
+        joined_r = "\n".join(m["content"] for m in plan_r["messages"])
+        self.assertIn("GUIDE_MARKER_KEEP", joined_r)
+        self.assertIn("RETRY_MARKER_KEEP", joined_r)
+        self.assertIn("FRONT_MARKER_KEEP", joined_r)
+
+        # #224: pinned_lore is trimmed in Step 3 before Step 6 destroys AI Instructions
+        st_pin = harness.Story(
+            id="b7_pin",
+            title="Pinned Overflow",
+            ai_instructions="CRITICAL_AI_RULE_KEEP",
+            lore_backend="rag",
+            segments=[harness.Segment(id="s1", kind="do", text="> Look around.")],
+            settings=harness.StorySettings(context_length=512, max_tokens=100),
+        )
+        rpg_rag = server._get_rpg_rag_index()
+        rpg_rag.upsert_entry(
+            st_pin.id,
+            "card:huge_pin",
+            title="Huge Pin",
+            keys_text="pin",
+            entry_text="Giant pinned lore filler text. " * 200,
+            is_pinned=True,
+            is_manual=True,
+        )
+        plan_p = harness.build_context_plan(
+            st_pin, apply_context_scripts=False, rag_index=rpg_rag, rag_mode="hybrid"
+        )
+        self.assertIn("CRITICAL_AI_RULE_KEEP", plan_p["messages"][0]["content"])
+
+        # #223: Title-only script card edit & literal "Recent Story:\n" in prose
+        st_c = harness.Story(
+            id="b7_card_title",
+            title="Title Sync",
+            story_cards=[
+                harness.StoryCard(id="ct1", title="Old Title", keys="lantern", entry="A brass lantern glows.")
+            ],
+            segments=[
+                harness.Segment(id="s1", kind="story", text="She opened the journal to Recent Story:\nChapter 1 and lit the lantern.")
+            ],
+            builtin_script={
+                "enabled": True,
+                "library": "",
+                "input": "",
+                "context": (
+                    "const modifier = (text) => {\n"
+                    "  storyCards[0].title = 'Renamed Brass Lantern';\n"
+                    "  const body = text.startsWith('Recent Story:\\n') ? text.slice('Recent Story:\\n'.length) : text;\n"
+                    "  return { text: body };\n"
+                    "};\n"
+                    "modifier(text);\n"
+                ),
+                "output": "",
+            },
+        )
+        plan_c = harness.build_context_plan(st_c, apply_context_scripts=True)
+        joined_c = "\n".join(m["content"] for m in plan_c["messages"])
+        self.assertIn("Renamed Brass Lantern", joined_c)
+        self.assertIn("Recent Story:\nChapter 1", joined_c)
+
+        # #155: Exponential placeholder expansion is bounded & O(N) while nested templates still resolve
+        t0 = time.perf_counter()
+        self_ref = harness.apply_placeholders("${a}", {"a": "${a}${a}"})
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(self_ref, "${a}${a}")
+        self.assertLess(elapsed_ms, 50.0)
+        nested = harness.apply_placeholders("${Title of ${Name}}", {"Name": "Alice", "Title of Alice": "Doctor"})
+        self.assertEqual(nested, "Doctor")
+
 
 if __name__ == "__main__":
     unittest.main()
