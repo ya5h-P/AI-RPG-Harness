@@ -32,6 +32,42 @@ Local self-hosted interactive RPG engine (Python stdlib HTTP server + SQLite + v
     - Automated: `python3 -m unittest test_chronicle.py -q && node --check static/app.js`
     - Manual: 1. Open Chronicle -> ... 2. Expect ...
     ```
+- **Create detailed GitHub issues for every discovered problem (one issue per distinct problem).**
+  - Title: `[Bug] <component>: <concise symptom>` (<=72 chars).
+  - Body MUST include:
+    - **Problem:** What is broken, user/system impact, and **Expected vs. Actual** behavior.
+    - **Affected Files & Locations:** Exact file paths, symbol/function names, and line ranges (e.g., `chronicle.py:309-342` -> `refresh_obligation_statuses`).
+    - **Root Cause:** Why the code at those exact lines fails (logic bug, race condition, missing guard, schema mismatch, etc.).
+    - **Steps to Reproduce:** Minimal, deterministic repro (preconditions + exact UI steps, API request, or CLI command) and observed error/output.
+    - **Proposed Fix:** Concrete per-file code-level fix plan, edge cases to cover, and any restart/compatibility notes.
+    - **Verification:** Automated test case(s)/commands to add or run, plus manual check confirming resolution.
+  - Template:
+    ```markdown
+    ## Problem
+    <Clear description of the bug and its impact.>
+    - **Expected:** <expected behavior>
+    - **Actual:** <actual behavior / error message>
+
+    ## Affected Files & Locations
+    - `path/to/file.py:120-145` (`function_name`) — <role in bug>
+    - `static/app.js:6821-6840` (`patchChronicle`) — <role in bug>
+
+    ## Root Cause
+    <Explain specifically why the code at the lines above produces the error.>
+
+    ## Steps to Reproduce
+    1. <Precondition / starting state>
+    2. <Exact UI action, API call, or command>
+    3. <Observed failure / trace>
+
+    ## Proposed Fix
+    - `path/to/file.py` (`function_name`): <exact logic change and edge cases>
+    - `static/app.js` (`patchChronicle`): <exact logic change>
+
+    ## Verification
+    - Automated: `<unittest / node --check command + new test case to add>`
+    - Manual: 1. <step> 2. Expect <result>
+    ```
 
 ## Repository Map
 
