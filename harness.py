@@ -1282,6 +1282,11 @@ class Story:
         payload = self.to_dict()
         undo = payload.pop("undo_stack", None)
         redo = payload.pop("redo_stack", None)
+        if isinstance(payload.get("script_state"), dict):
+            ss = dict(payload["script_state"])
+            ss.pop("chronicle_checkpoints", None)
+            ss.pop("chronicle", None)
+            payload["script_state"] = ss
         payload["can_undo"] = bool(undo)
         payload["can_redo"] = bool(redo)
         return payload
